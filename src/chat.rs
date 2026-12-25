@@ -1,7 +1,10 @@
 //! The conversation: what was said, and what gets sent to the model.
 
-use crate::backend::{Backends, Call, Effort, Event, Item, Model, Output, Prompt, Stream};
+use crate::backend::{
+    Backends, Call, Effort, Event, Item, Model, Output, Prompt, Provider, Stream,
+};
 use crate::compact::{self, Compact};
+use crate::suggest;
 use crate::tools::Report;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -284,6 +287,28 @@ impl Chat {
             request,
             rating,
         })
+    }
+
+    /// The request that guesses the user's next message, once a reply is done.
+    pub fn suggestion(&self) -> Option<(Provider, Value)> {
+        let model = self.model.as_ref()?;
+        let last = self.turns.last()?;
+        if last.phase != Phase::Done {
+            return None;
+        }
+        let prompt = suggest::prompt();
+        let mut items = self.items(self.turns.len());
+        items.push(Item::User(&prompt));
+        let prompt = Prompt {
+            model: &model.id,
+            system: self.system.as_deref(),
+            items: &items,
+            tools: false,
+            effort: Effort::Off.on(model),
+            max_tokens: 64,
+        };
+        let body = Backends::body(model.provider, &prompt).ok()?;
+        Some((model.provider, body))
     }
 
     /// Records the effort picked for the live turn, whose reply starts now.
@@ -636,7 +661,6 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Provider;
 
     fn text(text: &str) -> Result<Event> {
         Ok(Event::Answer(text.into()))

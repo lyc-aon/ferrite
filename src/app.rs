@@ -10,8 +10,8 @@ use crate::chat::{Chat, Compaction, Input as ChatInput, Phase, Turn};
 use crate::compact::Compact;
 use crate::composer::Composer;
 use crate::responses::USAGE_URL;
-use crate::store;
 use crate::tools::{self, Report};
+use crate::{SETTINGS, store, suggest};
 use anyhow::Result;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ const PICKER_LIST: &str = "layer.picker.list";
 const MODEL_CHIP: &str = "dock.stack.composer.bar.model";
 const HELP: &str = "**/model** choose a model · **/login** use your ChatGPT plan · **/logout**\n\n\
     **/new** new conversation · **/compact** shorten a long one\n\n\
-    **/effort** how hard to think · **/quit** exit\n\n\
+    **/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit\n\n\
     **⇧⇥** next effort level · **⇧⏎** new line · **↑** earlier messages · **esc** stop a reply";
 
 #[derive(Clone)]
@@ -63,6 +63,10 @@ struct App<'a> {
     account: Option<String>,
     /// The open model picker's marked row.
     picker: Option<usize>,
+    /// A guess at the next message, offered while the composer is empty.
+    suggestion: Option<String>,
+    /// The guess on its way.
+    suggesting: Option<AbortHandle>,
     /// A sign-in waiting for the browser.
     login: Option<AbortHandle>,
     jobs: Receiver<Job>,
@@ -93,6 +97,7 @@ enum Job {
     LoginUrl(String),
     Login(Result<SignedIn>),
     Logout(Result<bool>),
+    Suggested(Option<String>),
     /// News of one of the live turn's tool calls.
     Called(usize, Report),
     /// The note that replaces the older part of the chat.
@@ -166,6 +171,8 @@ pub fn run(
         settings,
         account: None,
         picker: None,
+        suggestion: None,
+        suggesting: None,
         login: None,
         jobs,
         job_sender,
@@ -269,8 +276,42 @@ impl App<'_> {
                 && let Ok(plan) = self.chat.compact(false)
             {
                 self.compact(plan, None);
+            } else {
+                self.suggest();
             }
         }
+    }
+
+    /// Asks the model what the user might say next.
+    fn suggest(&mut self) {
+        let model = self.chat.model.as_ref();
+        if !self.composer.text().is_empty()
+            || !model.is_some_and(|model| self.settings.suggests(model))
+        {
+            return;
+        }
+        let Some((provider, body)) = self.chat.suggestion() else {
+            return;
+        };
+        let backends = self.backends.clone();
+        self.suggesting = Some(self.spawn(async move {
+            // Nobody asked for this, so nobody needs to hear that it failed.
+            let reply = async { backends.stream(provider, &body).await?.text().await }.await;
+            Job::Suggested(reply.ok().and_then(|(text, _)| suggest::parse(&text)))
+        }));
+    }
+
+    fn drop_suggestion(&mut self) {
+        self.suggestion = None;
+        if let Some(suggesting) = self.suggesting.take() {
+            suggesting.abort();
+        }
+    }
+
+    /// The guess to show now.
+    fn shown_suggestion(&self) -> Option<&str> {
+        let shown = self.composer.text().is_empty() && !self.is_busy();
+        self.suggestion.as_deref().filter(|_| shown)
     }
 
     /// Whether a reply or a compaction is on its way.
@@ -304,8 +345,9 @@ impl App<'_> {
                 }
             }
         }
-        if let Some(input) = next {
-            self.send(input);
+        match next {
+            Some(input) => self.send(input),
+            None => self.suggest(),
         }
     }
 
@@ -355,6 +397,12 @@ impl App<'_> {
                         Err(error) => format!("Could not sign in: {error:#}"),
                     };
                     self.notice = Some(notice);
+                }
+                Job::Suggested(guess) => {
+                    // Nothing here means the user was faster.
+                    if self.suggesting.take().is_some() {
+                        self.suggestion = guess;
+                    }
                 }
                 Job::Called(index, report) => {
                     // Nothing here means it was stopped just now.
@@ -481,12 +529,38 @@ impl App<'_> {
             }
             return;
         };
-        self.settings.model = Some((model.provider, model.id.clone()));
+        let last = Some((model.provider, model.id.clone()));
         self.chat.model = Some(model);
-        let saved =
-            store::path("settings.json").and_then(|path| store::write(&path, &self.settings));
+        self.remember(|settings| settings.model = last.clone());
+    }
+
+    /// Turns suggestions on or off for all models.
+    fn toggle_suggestions(&mut self) {
+        let model = self.chat.model.as_ref();
+        let on = !model.is_some_and(|model| self.settings.suggests(model));
+        self.notice = Some(if on {
+            "Suggestions are on: a guess at your next message after each reply. **⇥** takes it."
+                .to_owned()
+        } else {
+            "Suggestions are off.".to_owned()
+        });
+        self.remember(|settings| settings.suggest = Some(on));
+        if on {
+            self.suggest();
+        }
+    }
+
+    /// Changes the settings, here and for the next time.
+    fn remember(&mut self, change: impl Fn(&mut Settings)) {
+        change(&mut self.settings);
+        // This run may have started with others than those saved.
+        let saved = store::path(SETTINGS).and_then(|path| {
+            let mut saved = store::read(&path)?;
+            change(&mut saved);
+            store::write(&path, &saved)
+        });
         if let Err(error) = saved {
-            self.notice = Some(format!("Could not remember the model: {error:#}"));
+            self.notice = Some(format!("Could not save the settings: {error:#}"));
         }
     }
 
@@ -512,6 +586,13 @@ impl App<'_> {
     fn key(&mut self, key: &Key) -> bool {
         if self.picker_key(key) {
             return true;
+        }
+        if key.is("tab") || key.is("right") {
+            // Into the composer, to be sent or changed.
+            if let Some(suggestion) = self.shown_suggestion().map(str::to_owned) {
+                self.composer.insert(&suggestion);
+                return true;
+            }
         }
         let busy = self.is_busy();
         let empty = self.composer.text().is_empty();
@@ -572,6 +653,7 @@ impl App<'_> {
     fn submit(&mut self, text: String) -> bool {
         let text = text.trim();
         self.notice = None;
+        self.drop_suggestion();
         match text.split_once(' ').unwrap_or((text, "")) {
             ("/quit" | "/exit", "") => return false,
             ("/help", "") => self.notice = Some(HELP.to_owned()),
@@ -585,6 +667,7 @@ impl App<'_> {
                 Ok(plan) => self.compact(plan, None),
                 Err(error) => self.notice = Some(format!("Nothing done: {error}.")),
             },
+            ("/suggest", "") => self.toggle_suggestions(),
             ("/model", "") => self.open_picker(),
             ("/login", "") => self.sign_in(false),
             ("/login", "new") => self.sign_in(true),
@@ -785,6 +868,10 @@ impl App<'_> {
             .text(self.composer.text())
             .cursor(self.composer.cursor())
             .placeholder("Message")
+            .ghost(
+                self.shown_suggestion()
+                    .map_or(String::new(), |guess| format!("{guess}  ⇥")),
+            )
             .max_lines(12u32)
             .sendable(!busy)
             .on_edit(|edit| Msg::Edit(edit.clone()))

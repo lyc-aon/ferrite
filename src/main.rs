@@ -9,6 +9,7 @@ mod responses;
 mod shell;
 mod sse;
 mod store;
+mod suggest;
 mod tools;
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +20,7 @@ use std::io::Write;
 use std::time::Duration;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:30000";
+const SETTINGS: &str = "settings.json";
 const OPENAI_API: &str = "https://api.openai.com/v1";
 const OPENAI_ISSUER: &str = "https://auth.openai.com";
 
@@ -108,11 +110,11 @@ fn main() -> Result<()> {
         ),
         chatgpt: responses::Client::new(http, api, auth),
     };
-    let settings = match options.url {
+    let mut settings: Settings = store::read(&store::path(SETTINGS)?)?;
+    if options.url.is_some() {
         // Naming a server means wanting its models, not the last one used.
-        Some(_) => Settings::default(),
-        None => store::read(&store::path("settings.json")?)?,
-    };
+        settings.model = None;
+    }
 
     let mut chat = Chat::new();
     chat.system = Some(match options.system {

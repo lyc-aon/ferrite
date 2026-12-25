@@ -14,6 +14,7 @@ A small, experimental agent harness in Rust, drawn natively in the [Tern](https:
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
+- **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. On by default for local models only, as each guess is an extra request.
 - **Effort levels** that match what each model really has, plus `auto`, where the model first rates how hard the question is.
 
 ## Install
@@ -42,6 +43,7 @@ The model server defaults to `http://127.0.0.1:30000`. For OpenAI, type `/login`
 | `/model` | choose a model |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
 | `/compact` | shorten a long chat now |
+| `/suggest` | suggested messages on or off |
 | `/new` | start over |
 | `/login`, `/logout` | your ChatGPT plan |
 | `/help`, `/quit` | |

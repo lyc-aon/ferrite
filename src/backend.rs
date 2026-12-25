@@ -182,6 +182,15 @@ pub struct Catalog {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Settings {
     pub model: Option<(Provider, String)>,
+    /// Whether to suggest the next message. Unless the user has said so, only
+    /// where the extra requests cost nothing.
+    pub suggest: Option<bool>,
+}
+
+impl Settings {
+    pub fn suggests(&self, model: &Model) -> bool {
+        self.suggest.unwrap_or(model.provider == Provider::Server)
+    }
 }
 
 impl Catalog {
