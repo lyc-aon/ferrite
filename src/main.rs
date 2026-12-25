@@ -1,0 +1,162 @@
+mod anthropic;
+mod app;
+mod auth;
+mod backend;
+mod chat;
+mod compact;
+mod composer;
+mod responses;
+mod sse;
+mod store;
+
+use anyhow::{Context, Result, bail};
+use backend::{Backends, Event, Settings};
+use chat::{Chat, Phase};
+use std::io::Write;
+use std::time::Duration;
+
+const DEFAULT_URL: &str = "http://127.0.0.1:30000";
+const OPENAI_API: &str = "https://api.openai.com/v1";
+const OPENAI_ISSUER: &str = "https://auth.openai.com";
+
+const HELP: &str = "\
+ferrite: chat with a model, in Tern
+
+Uses an Anthropic-compatible model server, and OpenAI on your ChatGPT plan
+once you type /login in the chat.
+
+usage: ferrite [options] [prompt...]
+
+Without a prompt, opens a chat (in the Tern terminal). With one, prints the
+reply and exits (in any terminal).
+
+options:
+  --url URL        server address [FERRITE_URL, default http://127.0.0.1:30000]
+  --model ID       model [FERRITE_MODEL, default: the last one picked]
+  --system TEXT    system prompt
+  --effort LEVEL   how hard to think: auto, off, low, medium, high (default),
+                   xhigh or max, as far as the model has them
+  -h, --help       show this help
+
+FERRITE_API_KEY is sent as x-api-key when set.
+
+To reach the model on Bunker:
+  ssh -fN -L 30000:127.0.0.1:30000 bunker";
+
+struct Options {
+    url: Option<String>,
+    model: Option<String>,
+    system: Option<String>,
+    effort: Option<String>,
+    prompt: String,
+}
+
+/// `None` means help was requested.
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
+    let env = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let mut options = Options {
+        url: env("FERRITE_URL"),
+        model: env("FERRITE_MODEL"),
+        system: None,
+        effort: None,
+        prompt: String::new(),
+    };
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--url" => options.url = Some(value()?),
+            "--model" => options.model = Some(value()?),
+            "--system" => options.system = Some(value()?),
+            "--effort" => options.effort = Some(value()?),
+            "-h" | "--help" => return Ok(None),
+            flag if flag.starts_with('-') => bail!("unknown option {flag} (see --help)"),
+            _ => {
+                options.prompt = arg;
+                for word in args.by_ref() {
+                    options.prompt.push(' ');
+                    options.prompt.push_str(&word);
+                }
+            }
+        }
+    }
+    Ok(Some(options))
+}
+
+fn main() -> Result<()> {
+    let Some(options) = parse_args(std::env::args().skip(1))? else {
+        println!("{HELP}");
+        return Ok(());
+    };
+    // The chat's own loop blocks on the terminal, so replies need a thread.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+    let (api, issuer) = openai_urls();
+    let auth = auth::Auth::new(http.clone(), issuer, store::path("chatgpt.json")?);
+    let backends = Backends {
+        server: anthropic::Client::new(
+            http.clone(),
+            options.url.as_deref().unwrap_or(DEFAULT_URL),
+            std::env::var("FERRITE_API_KEY").ok(),
+        ),
+        chatgpt: responses::Client::new(http, api, auth),
+    };
+    let settings = match options.url {
+        // Naming a server means wanting its models, not the last one used.
+        Some(_) => Settings::default(),
+        None => store::read(&store::path("settings.json")?)?,
+    };
+
+    let mut chat = Chat::new();
+    chat.system = options.system;
+    if !options.prompt.is_empty() {
+        return runtime.block_on(async {
+            let catalog = backends.catalog().await;
+            chat.model = Some(catalog.choose(options.model.as_deref(), &settings)?);
+            if let Some(effort) = &options.effort {
+                chat.set_effort(effort)?;
+            }
+            print_reply(&backends, chat, options.prompt).await
+        });
+    }
+    if let Some(effort) = &options.effort {
+        chat.set_effort(effort)?;
+    }
+    if !app::run(&runtime, backends, chat, options.model, settings)? {
+        bail!("the chat needs the Tern terminal; `ferrite \"a question\"` works anywhere");
+    }
+    Ok(())
+}
+
+/// OpenAI's API and sign-in addresses. Debug builds can use a stand-in.
+fn openai_urls() -> (String, String) {
+    if cfg!(debug_assertions)
+        && let Ok(url) = std::env::var("FERRITE_OPENAI_URL")
+    {
+        return (format!("{url}/v1"), url);
+    }
+    (OPENAI_API.to_owned(), OPENAI_ISSUER.to_owned())
+}
+
+/// Streams one answer to stdout.
+async fn print_reply(backends: &Backends, mut chat: Chat, prompt: String) -> Result<()> {
+    let (mut stream, _) = chat.ask(prompt)?.send(backends).await?;
+    let mut out = std::io::stdout().lock();
+    while chat.is_live() {
+        let event = stream.next().await?;
+        if let Event::Answer(text) = &event {
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+        chat.receive(Ok(event));
+    }
+    writeln!(out)?;
+    if chat.turns.last().map(|turn| &turn.phase) == Some(&Phase::CutOff) {
+        bail!("the reply was cut off at the length limit");
+    }
+    Ok(())
+}
