@@ -13,7 +13,7 @@ use crate::responses::USAGE_URL;
 use crate::resume::{self, Outcome, Resume};
 use crate::session::{self, Session as Saved};
 use crate::tools::{self, Report};
-use crate::{SETTINGS, store, suggest};
+use crate::{SETTINGS, naming, store, suggest};
 use anyhow::Result;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -32,7 +32,7 @@ const EDITOR: &str = "dock.stack.composer.line.editor";
 const PICKER_LIST: &str = "layer.picker.list";
 const MODEL_CHIP: &str = "dock.stack.composer.bar.model";
 const HELP: &str = "**/model** choose a model · **/login** use your ChatGPT plan · **/logout**\n\n\
-    **/new** new conversation · **/resume** go on with an earlier one · **/compact** shorten a long one\n\n\
+    **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · **/compact** shorten a long one\n\n\
     **/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit\n\n\
     **⇧⇥** next effort level · **⇧⏎** new line · **↑** earlier messages · **esc** stop a reply";
 
@@ -83,8 +83,10 @@ struct App<'a> {
     unsaved: bool,
     /// The open list of earlier chats.
     resume: Option<Resume>,
-    /// The chat's title on its way.
-    titling: Option<AbortHandle>,
+    /// The chat's name on its way.
+    naming: Option<AbortHandle>,
+    /// What the tab says.
+    tab: Option<String>,
     /// A guess at the next message, offered while the composer is empty.
     suggestion: Option<String>,
     /// The guess on its way.
@@ -118,7 +120,7 @@ enum Job {
     Login(Result<SignedIn>),
     Logout(Result<bool>),
     Suggested(Option<String>),
-    Titled(Option<String>),
+    Named(Option<String>),
     /// News of one of the live turn's tool calls.
     Called(usize, Report),
     /// The note that replaces the older part of the chat.
@@ -196,7 +198,8 @@ pub fn run(
         saved: Saved::default(),
         unsaved: false,
         resume: None,
-        titling: None,
+        naming: None,
+        tab: None,
         suggestion: None,
         suggesting: None,
         login: None,
@@ -263,9 +266,14 @@ pub fn run(
         }
         app.save();
         session.render(surface, app.view())?;
+        if let Some(title) = app.tab_title() {
+            session.write_raw(title.as_bytes())?;
+        }
     }
     app.stop();
     app.save();
+    // Gives the tab back to the shell.
+    session.write_raw(b"\x1b]0;\x07")?;
     session.close()?;
     Ok(true)
 }
@@ -322,27 +330,75 @@ impl App<'_> {
     /// Uses the pause after a reply.
     fn follow_up(&mut self) {
         self.suggest();
-        if self.saved.title.is_none() && self.titling.is_none() {
-            self.titling = self.ask_aside(session::TITLE_PROMPT, Job::Titled);
+        self.name();
+    }
+
+    /// Asks for a name for the chat, or whether the one it has still fits.
+    fn name(&mut self) {
+        let (Some(current), Some(last)) = (&self.chat.model, self.chat.turns.last()) else {
+            return;
+        };
+        let prompts = session::prompts(&self.chat.turns);
+        if last.phase != Phase::Done || self.naming.is_some() || !self.saved.wants_name(prompts) {
+            return;
+        }
+        let model = naming::model(current, &self.catalog.models);
+        let name = self.saved.name.as_deref();
+        if let Some(body) = naming::request(model, &self.chat.digest(), name) {
+            let named = |reply: Option<String>| Job::Named(reply.and_then(|r| naming::parse(&r)));
+            self.naming = Some(self.ask_aside(model.provider, body, named));
         }
     }
 
     /// Asks the model what the user might say next.
     fn suggest(&mut self) {
         if self.settings.suggests() && self.composer.text().is_empty() {
-            self.suggesting = self.ask_aside(&suggest::prompt(), Job::Suggested);
+            self.suggesting = self.chat.aside(&suggest::prompt()).map(|(provider, body)| {
+                self.ask_aside(provider, body, |reply| {
+                    Job::Suggested(reply.and_then(|reply| suggest::parse(&reply)))
+                })
+            });
         }
     }
 
-    /// Asks the model for one line about the chat.
-    fn ask_aside(&self, question: &str, done: fn(Option<String>) -> Job) -> Option<AbortHandle> {
-        let (provider, body) = self.chat.aside(question)?;
+    /// Asks for something the user did not ask for.
+    fn ask_aside(
+        &self,
+        provider: Provider,
+        body: serde_json::Value,
+        done: fn(Option<String>) -> Job,
+    ) -> AbortHandle {
         let backends = self.backends.clone();
-        Some(self.spawn(async move {
-            // Nobody asked for this, so nobody needs to hear that it failed.
+        self.spawn(async move {
+            // So nobody needs to hear that it failed.
             let reply = async { backends.stream(provider, &body).await?.text().await }.await;
-            done(reply.ok().and_then(|(text, _)| suggest::parse(&text)))
-        }))
+            done(reply.ok().map(|(text, _)| text))
+        })
+    }
+
+    /// Gives the chat the user's own name for it.
+    fn rename(&mut self, name: &str) {
+        let Some(name) = naming::clean(name) else {
+            self.notice = Some("Write the name after it, as in **/rename Porto trip**".to_owned());
+            return;
+        };
+        if let Some(naming) = self.naming.take() {
+            naming.abort();
+        }
+        if let Err(error) = self.saved.set_name(name, true) {
+            self.not_saved(&error);
+        }
+    }
+
+    /// The bytes that put the chat's name on the tab, if it says something
+    /// else.
+    fn tab_title(&mut self) -> Option<String> {
+        let name = self.saved.name.as_deref().unwrap_or("ferrite");
+        if self.tab.as_deref() == Some(name) {
+            return None;
+        }
+        self.tab = Some(name.to_owned());
+        Some(format!("\x1b]0;{name}\x07"))
     }
 
     fn save(&mut self) {
@@ -363,8 +419,8 @@ impl App<'_> {
         self.stop();
         self.save();
         self.drop_suggestion();
-        if let Some(titling) = self.titling.take() {
-            titling.abort();
+        if let Some(naming) = self.naming.take() {
+            naming.abort();
         }
         self.saved = Saved::default();
         self.unsaved = false;
@@ -546,10 +602,10 @@ impl App<'_> {
                         self.suggestion = guess;
                     }
                 }
-                Job::Titled(title) => {
-                    if self.titling.take().is_some()
-                        && let Some(title) = title
-                        && let Err(error) = self.saved.set_title(title)
+                Job::Named(name) => {
+                    if self.naming.take().is_some()
+                        && let Some(name) = name
+                        && let Err(error) = self.saved.set_name(name, false)
                     {
                         self.not_saved(&error);
                     }
@@ -812,6 +868,7 @@ impl App<'_> {
             ("/quit" | "/exit", "") => return false,
             ("/help", "") => self.notice = Some(HELP.to_owned()),
             ("/new", "") => self.leave_chat(),
+            ("/rename", name) => self.rename(name),
             ("/resume", "") => self.open_resume(),
             ("/compact", "") => match self.chat.compact(false) {
                 Ok(plan) => self.compact(plan, None),

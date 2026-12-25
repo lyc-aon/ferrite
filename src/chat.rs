@@ -25,6 +25,10 @@ const NOTE_REPLY: &str = "Understood. I'll continue from there.";
 /// Follows the note when it covers the start of a task still going on.
 const REQUEST_INTRO: &str = "Go on with this request; the note says how far you got:\n\n";
 
+/// How many exchanges a digest has from the beginning and the end.
+const DIGEST_FIRST: usize = 2;
+const DIGEST_LAST: usize = 6;
+
 /// Estimates tokens on the high side.
 fn estimate(bytes: usize) -> u32 {
     (bytes / 3) as u32
@@ -334,6 +338,32 @@ impl Chat {
         };
         let body = Backends::body(model.provider, &prompt).ok()?;
         Some((model.provider, body))
+    }
+
+    /// The chat in short, to name it by: how it began and what it came to,
+    /// without the work in between.
+    pub fn digest(&self) -> String {
+        let starts = (0..self.turns.len()).filter(|&at| self.turns[at].prompt().is_some());
+        let starts: Vec<_> = starts.collect();
+        let cut = |text: &str, len| text.trim().chars().take(len).collect::<String>();
+        let mut digest = String::new();
+        for (index, &start) in starts.iter().enumerate() {
+            if index >= DIGEST_FIRST && index + DIGEST_LAST < starts.len() {
+                if index == DIGEST_FIRST {
+                    digest += "[…]\n\n";
+                }
+                continue;
+            }
+            let end = starts.get(index + 1).map_or(self.turns.len(), |&next| next);
+            let prompt = self.turns[start].prompt().unwrap_or_default();
+            let answer = &self.turns[end - 1].answer;
+            digest += &format!(
+                "User: {}\nAssistant: {}\n\n",
+                cut(prompt, 400),
+                cut(answer, 200)
+            );
+        }
+        digest
     }
 
     fn system(&self) -> String {
@@ -941,6 +971,25 @@ pub mod tests {
         chat.ask(prompt("again")).unwrap();
         let items = sent(&chat);
         assert_eq!(items[items.len() - 2], "c: so far\n[the user stopped this]");
+    }
+
+    #[test]
+    fn digests_skip_the_middle() {
+        let mut chat = chat_with_note();
+        assert_eq!(
+            chat.digest(),
+            "User: first\nAssistant: one\n\nUser: second\nAssistant: two\n\n"
+        );
+        for number in 3..=10 {
+            chat.ask(prompt(&format!("p{number} {}", "x".repeat(500))))
+                .unwrap();
+            chat.receive(text("a"));
+            chat.stop();
+        }
+        let digest = chat.digest();
+        assert!(digest.contains("second") && digest.contains("[…]\n\nUser: p5"));
+        assert!(!digest.contains("p3") && !digest.contains("p4") && digest.contains("p10"));
+        assert!(digest.len() < 4_000);
     }
 
     #[test]

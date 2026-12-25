@@ -5,6 +5,7 @@ mod backend;
 mod chat;
 mod compact;
 mod composer;
+mod naming;
 mod responses;
 mod resume;
 mod session;

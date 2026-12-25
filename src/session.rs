@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FOLDER: &str = "sessions";
+/// How many prompts until a model checks again whether the name fits.
+const NAME_EVERY: usize = 5;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,7 +27,10 @@ enum Entry<T, C> {
         used: u32,
     },
     Compaction(C),
+    /// The name a model gave the chat.
     Title(String),
+    /// The name the user gave it.
+    Renamed(String),
 }
 
 type Line = Entry<Turn, Compaction>;
@@ -36,7 +41,11 @@ pub struct Session {
     /// Set once there is something to save. Locked, so that no other ferrite
     /// writes to it.
     file: Option<(PathBuf, File)>,
-    pub title: Option<String>,
+    pub name: Option<String>,
+    /// The user chose the name, so it stays.
+    own_name: bool,
+    /// How many prompts there were when a model last thought about the name.
+    named_at: usize,
     saved: Seen,
 }
 
@@ -66,20 +75,48 @@ impl Session {
             let mut first = Vec::new();
             let folder = std::env::current_dir()?;
             add_line(&mut first, &Entry::<&Turn, &Compaction>::Folder(folder))?;
+            if let Some(name) = self.name.clone() {
+                add_line(&mut first, &self.name_entry(name))?;
+            }
             lines.splice(..0, first);
             self.file = Some(created);
         }
         self.write(&lines)
     }
 
-    pub fn set_title(&mut self, title: String) -> Result<()> {
+    /// Whether it is time for a model to think about the name, with this many
+    /// prompts in the chat. If so, the next time is a while off.
+    pub fn wants_name(&mut self, prompts: usize) -> bool {
+        let due = self.name.is_none() || prompts >= self.named_at + NAME_EVERY;
+        if due && !self.own_name {
+            self.named_at = prompts;
+        }
+        due && !self.own_name
+    }
+
+    /// Sets the name. One from the user (`own`) is never changed again by a
+    /// model.
+    pub fn set_name(&mut self, name: String, own: bool) -> Result<()> {
+        if self.name.as_ref() == Some(&name) && self.own_name == own {
+            return Ok(());
+        }
+        self.own_name = own;
+        self.name = Some(name.clone());
+        if self.file.is_none() {
+            // It goes in with the first turn.
+            return Ok(());
+        }
         let mut line = Vec::new();
-        add_line(
-            &mut line,
-            &Entry::<&Turn, &Compaction>::Title(title.clone()),
-        )?;
-        self.title = Some(title);
+        add_line(&mut line, &self.name_entry(name))?;
         self.write(&line)
+    }
+
+    fn name_entry<'a>(&self, name: String) -> Entry<&'a Turn, &'a Compaction> {
+        if self.own_name {
+            Entry::Renamed(name)
+        } else {
+            Entry::Title(name)
+        }
     }
 
     fn write(&mut self, lines: &[u8]) -> Result<()> {
@@ -183,7 +220,14 @@ pub fn open(path: &Path) -> Result<Loaded> {
                 loaded.used = compaction.after;
                 loaded.compactions.push(compaction);
             }
-            Entry::Title(title) => loaded.session.title = Some(title),
+            Entry::Title(name) => {
+                loaded.session.named_at = prompts(&loaded.turns);
+                loaded.session.name = Some(name);
+            }
+            Entry::Renamed(name) => {
+                loaded.session.name = Some(name);
+                loaded.session.own_name = true;
+            }
         }
     }
     ensure!(!loaded.turns.is_empty(), "{} is empty", path.display());
@@ -193,6 +237,11 @@ pub fn open(path: &Path) -> Result<Loaded> {
     };
     loaded.session.file = Some((path.to_owned(), file));
     Ok(loaded)
+}
+
+/// How many prompts there are in `turns`.
+pub fn prompts(turns: &[Turn]) -> usize {
+    turns.iter().filter(|turn| turn.prompt().is_some()).count()
 }
 
 /// Deletes a chat for good.
@@ -240,7 +289,7 @@ fn summarize(path: PathBuf) -> Result<Option<Summary>> {
     for line in data.split(|&byte| byte == b'\n') {
         match serde_json::from_slice::<Entry<Brief, IgnoredAny>>(line) {
             Ok(Entry::Folder(path)) => folder = Some(path),
-            Ok(Entry::Title(text)) => title = Some(text),
+            Ok(Entry::Title(text) | Entry::Renamed(text)) => title = Some(text),
             Ok(Entry::Turn { turn, .. }) => {
                 if let Input::Prompt(prompt) = turn.input {
                     prompts.push(prompt);
@@ -267,16 +316,6 @@ fn summarize(path: PathBuf) -> Result<Option<Summary>> {
     }))
 }
 
-/// Asks for a name to find the chat by.
-pub const TITLE_PROMPT: &str = "<name-this-conversation>\n\
-    This is not from the user. Name the conversation so far, so that the user finds it again in \
-    a list.\n\
-    - 3 to 7 words on what it is about, as specific as possible. Not a sentence about the user, \
-    and without words like chat or conversation.\n\
-    - In the language the user's messages above are written in. Only the first word and names start with a capital.\n\
-    - Reply with the name only: no quotes, no full stop, no explanation.\n\
-    </name-this-conversation>";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,7 +327,7 @@ mod tests {
         let mut chat = chat_with_note();
         let mut session = Session::default();
         session.save(&chat).unwrap();
-        session.set_title("A name".into()).unwrap();
+        session.set_name("A name".into(), false).unwrap();
         let path = session.path().unwrap().to_owned();
         // Nothing new, nothing written; and a live turn is not saved.
         let size = fs::metadata(&path).unwrap().len();
@@ -314,7 +353,7 @@ mod tests {
         let mut copy = Chat::new();
         copy.model = chat.model.clone();
         let mut session = loaded.session;
-        assert_eq!(session.title.as_deref(), Some("A name"));
+        assert_eq!(session.name.as_deref(), Some("A name"));
         copy.restore(loaded.turns, loaded.compactions, loaded.used);
         assert_eq!(copy.overview(), chat.overview());
 
@@ -336,5 +375,27 @@ mod tests {
         drop(loaded.session);
         delete(&path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_users_name_stays() {
+        let chat = chat_with_note();
+        let mut session = Session::default();
+        // Before anything is on disk.
+        assert!(session.wants_name(1));
+        session.set_name("Model's".into(), false).unwrap();
+        assert!(!session.wants_name(1 + NAME_EVERY - 1));
+        assert!(session.wants_name(1 + NAME_EVERY));
+        assert!(!session.wants_name(1 + NAME_EVERY));
+        session.set_name("Mine".into(), true).unwrap();
+        assert!(!session.wants_name(100));
+        session.save(&chat).unwrap();
+        let path = session.path().unwrap().to_owned();
+        drop(session);
+        let mut session = open(&path).unwrap().session;
+        assert_eq!(session.name.as_deref(), Some("Mine"));
+        assert!(!session.wants_name(100));
+        drop(session);
+        delete(&path).unwrap();
     }
 }
