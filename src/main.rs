@@ -41,8 +41,8 @@ options:
 
 FERRITE_API_KEY is sent as x-api-key when set.
 
-To reach the model on Bunker:
-  ssh -fN -L 30000:127.0.0.1:30000 bunker";
+To reach a model server on another machine:
+  ssh -fN -L 30000:127.0.0.1:30000 HOST";
 
 struct Options {
     url: Option<String>,

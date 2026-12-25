@@ -1,0 +1,62 @@
+# ferrite
+
+A small, experimental agent harness in Rust, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal. It talks to local models and to OpenAI models on your ChatGPT plan.
+
+![ferrite reading its own source to explain how compaction works](docs/chat.png)
+
+It is early: the model can read files, but not yet search, edit or run commands.
+
+## What it does
+
+- **Local models** on any server that speaks the Anthropic Messages API. Tested with SGLang and Qwen4 35B.
+- **OpenAI models** through [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source). Usage counts toward your plan.
+- **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
+- **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
+- **Effort levels** that match what each model really has, plus `auto`, where the model first rates how hard the question is.
+
+## Install
+
+You need Rust 1.101 or newer, and Tern for the chat window.
+
+```sh
+git clone https://github.com/lyc-aon/ferrite
+cd ferrite
+cargo build --release
+ln -s "$PWD/target/release/ferrite" ~/.local/bin/ferrite   # or any folder on your PATH
+```
+
+## Use
+
+```sh
+ferrite                          # chat, in Tern
+ferrite "What does this do?"     # one answer, in any terminal
+ferrite --url http://HOST:PORT   # another model server
+```
+
+The model server defaults to `http://127.0.0.1:30000`. For OpenAI, type `/login` in the chat.
+
+| Command | |
+|---|---|
+| `/model` | choose a model |
+| `/effort` | how hard to think; ⇧⇥ moves to the next level |
+| `/compact` | shorten a long chat now |
+| `/new` | start over |
+| `/login`, `/logout` | your ChatGPT plan |
+| `/help`, `/quit` | |
+
+Esc stops a reply.
+
+## Good to know
+
+- The model can read any text file your user account can, without asking. What it reads goes to whichever model you picked.
+- Your ChatGPT sign-in is kept in `~/.config/ferrite`, readable only by you.
+- Chats are not saved yet.
+
+## Tests
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+They need no network access, model or account.
