@@ -8,10 +8,11 @@ mod composer;
 mod responses;
 mod sse;
 mod store;
+mod tools;
 
 use anyhow::{Context, Result, bail};
 use backend::{Backends, Event, Settings};
-use chat::{Chat, Phase};
+use chat::{Chat, Input, Phase};
 use std::io::Write;
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ reply and exits (in any terminal).
 options:
   --url URL        server address [FERRITE_URL, default http://127.0.0.1:30000]
   --model ID       model [FERRITE_MODEL, default: the last one picked]
-  --system TEXT    system prompt
+  --system TEXT    system prompt, instead of ferrite's own
   --effort LEVEL   how hard to think: auto, off, low, medium, high (default),
                    xhigh or max, as far as the model has them
   -h, --help       show this help
@@ -112,7 +113,10 @@ fn main() -> Result<()> {
     };
 
     let mut chat = Chat::new();
-    chat.system = options.system;
+    chat.system = Some(match options.system {
+        Some(system) => system,
+        None => system_prompt()?,
+    });
     if !options.prompt.is_empty() {
         return runtime.block_on(async {
             let catalog = backends.catalog().await;
@@ -132,6 +136,18 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn system_prompt() -> Result<String> {
+    Ok(format!(
+        "You are ferrite, an agent harness in the user's terminal. You can read files and \
+         folders with the read tool; you cannot change anything or run commands. When a \
+         question is about files, read them instead of guessing.\n\n\
+         Working directory: {}\n\
+         Your own source code: {} (start with src/main.rs)",
+        std::env::current_dir()?.display(),
+        env!("CARGO_MANIFEST_DIR"),
+    ))
+}
+
 /// OpenAI's API and sign-in addresses. Debug builds can use a stand-in.
 fn openai_urls() -> (String, String) {
     if cfg!(debug_assertions)
@@ -142,21 +158,37 @@ fn openai_urls() -> (String, String) {
     (OPENAI_API.to_owned(), OPENAI_ISSUER.to_owned())
 }
 
-/// Streams one answer to stdout.
+/// Answers one prompt on stdout, using tools as needed.
 async fn print_reply(backends: &Backends, mut chat: Chat, prompt: String) -> Result<()> {
-    let (mut stream, _) = chat.ask(prompt)?.send(backends).await?;
     let mut out = std::io::stdout().lock();
-    while chat.is_live() {
-        let event = stream.next().await?;
-        if let Event::Answer(text) = &event {
-            out.write_all(text.as_bytes())?;
-            out.flush()?;
+    let mut input = Input::Prompt(prompt);
+    loop {
+        if chat.is_full(&input)
+            && let Ok((compact, until)) = chat.compact(false)
+        {
+            chat.compacted(&compact.run(backends).await?, until);
         }
-        chat.receive(Ok(event));
+        let (mut stream, _) = chat.ask(input)?.send(backends).await?;
+        while chat.is_live() && chat.pending_calls().is_none() {
+            let event = stream.next().await?;
+            if let Event::Answer(text) = &event {
+                out.write_all(text.as_bytes())?;
+                out.flush()?;
+            }
+            chat.receive(Ok(event));
+        }
+        let last = chat.turns.last();
+        if last.is_some_and(|turn| !turn.answer.is_empty()) {
+            writeln!(out)?;
+        }
+        if last.map(|turn| &turn.phase) == Some(&Phase::CutOff) {
+            bail!("the reply was cut off at the length limit");
+        }
+        let (Some(calls), Some(model)) = (chat.pending_calls(), &chat.model) else {
+            return Ok(());
+        };
+        let outputs = tools::run(calls, model);
+        chat.called(outputs);
+        input = Input::Results;
     }
-    writeln!(out)?;
-    if chat.turns.last().map(|turn| &turn.phase) == Some(&Phase::CutOff) {
-        bail!("the reply was cut off at the length limit");
-    }
-    Ok(())
 }

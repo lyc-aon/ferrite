@@ -1,6 +1,6 @@
 //! The conversation: what was said, and what gets sent to the model.
 
-use crate::backend::{Backends, Effort, Event, Message, Model, Prompt, Role, Stream};
+use crate::backend::{Backends, Call, Effort, Event, Item, Model, Output, Prompt, Stream};
 use crate::compact::{self, Compact};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -18,6 +18,8 @@ const MIN_COMPACT: usize = 3_000;
 const NOTE_INTRO: &str = "This conversation was getting long. You wrote this note to replace its \
                           earlier part:\n\n";
 const NOTE_REPLY: &str = "Understood. I'll continue from there.";
+/// Follows the note when it covers the start of a task still going on.
+const REQUEST_INTRO: &str = "Go on with this request; the note says how far you got:\n\n";
 
 /// Estimates tokens on the high side.
 fn estimate(bytes: usize) -> u32 {
@@ -91,6 +93,8 @@ pub struct Compaction {
     message: String,
     /// It replaces the turns before this one.
     until: usize,
+    /// The request being worked on, if the note cuts into its turns.
+    request: Option<String>,
     pub before: u32,
     pub after: u32,
 }
@@ -101,11 +105,24 @@ impl Compaction {
     }
 }
 
-/// A prompt and its reply.
+/// What a turn replies to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Prompt(String),
+    /// The output of the calls in the turn before.
+    Results,
+}
+
+/// One reply of the model, and what led to it.
 pub struct Turn {
-    pub prompt: String,
+    pub input: Input,
     pub thoughts: String,
+    /// The same in a form only the service can read.
+    sealed: Vec<Value>,
     pub answer: String,
+    pub calls: Vec<Call>,
+    /// The model that wrote it.
+    model: String,
     pub phase: Phase,
     /// How long the model reasoned, once it has stopped.
     pub thought_for: Option<Duration>,
@@ -122,6 +139,8 @@ pub enum Phase {
     Waiting,
     Thinking,
     Answering,
+    /// The reply is complete, its tool calls are running.
+    Calling,
     Done,
     /// The reply hit a length limit.
     CutOff,
@@ -131,7 +150,10 @@ pub enum Phase {
 
 impl Phase {
     pub fn is_live(&self) -> bool {
-        matches!(self, Self::Waiting | Self::Thinking | Self::Answering)
+        matches!(
+            self,
+            Self::Waiting | Self::Thinking | Self::Answering | Self::Calling
+        )
     }
 }
 
@@ -193,50 +215,63 @@ impl Chat {
     }
 
     /// Starts a turn and returns what to send for its reply.
-    pub fn ask(&mut self, prompt: String) -> Result<Ask> {
+    pub fn ask(&mut self, input: Input) -> Result<Ask> {
         let model = self.model.clone().context("no model chosen; use /model")?;
-        let max_tokens = self.reply_budget(&model, &prompt);
+        // Tool output is counted already.
+        let max_tokens = self.reply_budget(&model, &input);
+        // A task goes on with the effort picked for its prompt.
+        let picked = match input {
+            Input::Results => self.turns.last().and_then(|turn| turn.picked),
+            Input::Prompt(_) => None,
+        };
         let now = Instant::now();
         self.turns.push(Turn {
-            prompt,
+            input,
             thoughts: String::new(),
+            sealed: Vec::new(),
             answer: String::new(),
+            calls: Vec::new(),
+            model: model.id.clone(),
             phase: Phase::Waiting,
             thought_for: None,
             speed: None,
-            picked: None,
+            picked,
             phase_began: now,
             began: now,
         });
-        let mut messages = self.messages(self.turns.len());
+        let mut items = self.items(self.turns.len());
         let request = Backends::body(
             model.provider,
             &Prompt {
                 model: &model.id,
                 system: self.system.as_deref(),
-                messages: &messages,
+                items: &items,
+                tools: true,
                 // For auto, the rating replaces this.
-                effort: self.wanted.on(&model),
+                effort: match (self.wanted, picked) {
+                    (Effort::Auto, Some(picked)) => picked,
+                    (wanted, _) => wanted,
+                }
+                .on(&model),
                 max_tokens,
             },
         )?;
         let mut rating = None;
         if self.wanted == Effort::Auto
-            && let Some(last) = self.turns.last()
+            && picked.is_none()
+            && let Some(Input::Prompt(prompt)) = self.turns.last().map(|turn| &turn.input)
         {
             // The rest of the conversation stays as it is, so the server can
             // reuse what it has cached of it.
-            let prompt = rating_prompt(&last.prompt);
-            messages.pop();
-            messages.push(Message {
-                role: Role::User,
-                content: &prompt,
-            });
+            let prompt = rating_prompt(prompt);
+            items.pop();
+            items.push(Item::User(&prompt));
             let effort = Effort::Off.on(&model);
             let body = Prompt {
                 model: &model.id,
                 system: self.system.as_deref(),
-                messages: &messages,
+                items: &items,
+                tools: false,
                 effort,
                 // One word, unless the model cannot help thinking first.
                 max_tokens: if effort == Effort::Off { 8 } else { max_tokens },
@@ -268,6 +303,8 @@ impl Chat {
                 turn.enter(Phase::Thinking);
                 turn.thoughts.push_str(&text);
             }
+            Ok(Event::Sealed(item)) => turn.sealed.push(item),
+            Ok(Event::Call(call)) => turn.calls.push(call),
             Ok(Event::Answer(text)) => {
                 turn.enter(Phase::Answering);
                 turn.answer.push_str(&text);
@@ -278,65 +315,119 @@ impl Chat {
                 reasoning_tokens,
                 cut_off,
             }) => {
-                turn.enter(if cut_off { Phase::CutOff } else { Phase::Done });
                 turn.speed = Some(output_tokens as f32 / turn.began.elapsed().as_secs_f32());
-                // Reasoning is not sent back. Where the service does not count
-                // it, its share of the text has to do.
-                let reasoning = reasoning_tokens.unwrap_or_else(|| {
-                    let thoughts = turn.thoughts.len() as f32;
-                    let share = thoughts / (thoughts + turn.answer.len() as f32).max(1.0);
-                    (output_tokens as f32 * share) as u32
-                });
+                if cut_off {
+                    // The last call may be incomplete.
+                    turn.calls.clear();
+                    turn.enter(Phase::CutOff);
+                } else if turn.calls.is_empty() {
+                    turn.enter(Phase::Done);
+                } else {
+                    turn.enter(Phase::Calling);
+                }
+                // Reasoning is only sent back while the task goes on. Where the
+                // service does not count it, its share of the text has to do.
+                let reasoning = if turn.phase == Phase::Calling {
+                    0
+                } else {
+                    reasoning_tokens.unwrap_or_else(|| {
+                        let thoughts = turn.thoughts.len() as f32;
+                        let share = thoughts / (thoughts + turn.answer.len() as f32).max(1.0);
+                        (output_tokens as f32 * share) as u32
+                    })
+                };
                 self.used = input_tokens + output_tokens.saturating_sub(reasoning);
             }
             Err(error) => turn.enter(Phase::Failed(format!("{error:#}"))),
         }
     }
 
+    /// The calls the live turn waits for.
+    pub fn pending_calls(&self) -> Option<&[Call]> {
+        let turn = self.turns.last()?;
+        (turn.phase == Phase::Calling).then_some(&turn.calls)
+    }
+
+    /// Completes the live turn with the output of its calls.
+    pub fn called(&mut self, outputs: Vec<Output>) {
+        if let Some(turn) = self.turns.last_mut() {
+            for (call, output) in turn.calls.iter_mut().zip(outputs) {
+                self.used += estimate(output.text.len());
+                call.output = Some(output);
+            }
+            turn.enter(Phase::Done);
+        }
+    }
+
     /// Ends the live turn early, keeping what arrived.
     pub fn stop(&mut self) {
         if let Some(turn) = self.turns.last_mut() {
+            // The model must get an answer to each of its calls.
+            for call in &mut turn.calls {
+                call.output = Some(Output {
+                    text: "The user stopped this before it finished.".into(),
+                    summary: "stopped".into(),
+                    failed: true,
+                    took: Duration::ZERO,
+                });
+            }
             turn.enter(Phase::Stopped);
             self.used += estimate(turn.size());
         }
     }
 
-    /// Removes the live turn and returns its prompt.
-    pub fn take_back(&mut self) -> Option<String> {
+    /// Removes the live turn and returns what it was to reply to.
+    pub fn take_back(&mut self) -> Option<Input> {
         let turn = self.turns.pop_if(|turn| turn.phase.is_live())?;
-        Some(turn.prompt)
+        Some(turn.input)
     }
 
-    /// The turns the model still sees as they are.
+    /// The first turn the model still sees as it is.
     fn first_turn(&self) -> usize {
         self.compactions.last().map_or(0, |last| last.until)
     }
 
     /// What the model sees of the turns before `end`: the note on the older
-    /// ones, then the others. Turns that failed or produced no answer are left
-    /// out: roles must alternate and content may not be empty.
-    fn messages(&self, end: usize) -> Vec<Message<'_>> {
-        let user = |content| Message {
-            role: Role::User,
-            content,
-        };
-        let assistant = |content| Message {
-            role: Role::Assistant,
-            content,
-        };
-        let turns = &self.turns[self.first_turn()..end];
-        let mut messages = Vec::with_capacity(turns.len() * 2 + 2);
+    /// ones, then the others. Turns that failed or produced nothing are left
+    /// out.
+    fn items(&self, end: usize) -> Vec<Item<'_>> {
+        let first = self.first_turn();
+        let turns = &self.turns[first..end];
+        let mut items = Vec::with_capacity(turns.len() * 2 + 3);
         if let Some(last) = self.compactions.last() {
-            messages.extend([user(&last.message), assistant(NOTE_REPLY)]);
+            items.extend([Item::User(&last.message), Item::Assistant(NOTE_REPLY)]);
+            items.extend(last.request.as_deref().map(Item::User));
         }
-        for turn in turns {
-            if turn.is_usable() {
-                messages.extend([user(&turn.prompt), assistant(&turn.answer)]);
-            } else if turn.phase.is_live() {
-                messages.push(user(&turn.prompt));
+        // Earlier reasoning only matters within the task at hand.
+        let task = turns.iter().rposition(|turn| turn.input != Input::Results);
+        let model = self.model.as_ref().map(|model| &model.id);
+        for (index, turn) in turns.iter().enumerate() {
+            let usable = turn.is_usable();
+            if (usable || turn.phase.is_live())
+                && let Input::Prompt(prompt) = &turn.input
+            {
+                items.push(Item::User(prompt));
             }
+            if !usable {
+                continue;
+            }
+            // Other models cannot read it, and finished turns do without.
+            if task.is_none_or(|task| index >= task)
+                && !turn.calls.is_empty()
+                && model == Some(&turn.model)
+            {
+                items.push(Item::Thoughts {
+                    text: &turn.thoughts,
+                    sealed: &turn.sealed,
+                });
+            }
+            if !turn.answer.is_empty() {
+                items.push(Item::Assistant(&turn.answer));
+            }
+            items.extend(turn.calls.iter().map(Item::Call));
+            items.extend(turn.calls.iter().map(Item::Output));
         }
-        messages
+        items
     }
 
     /// The size at which the chat gets compacted on its own.
@@ -345,12 +436,12 @@ impl Chat {
         Some(len / 5 * 4)
     }
 
-    /// Whether the chat should be compacted before `prompt` is added to it.
-    pub fn is_full(&self, prompt: &str) -> bool {
+    /// Whether the chat should be compacted before it goes on with `input`.
+    pub fn is_full(&self, input: &Input) -> bool {
         // A note and the turns kept beside it take less than a third, so
         // below that a long prompt is what fills it.
         self.compact_at().is_some_and(|limit| {
-            self.used + estimate(prompt.len()) > limit && self.used > limit * 5 / 12
+            self.used + estimate(input.size()) > limit && self.used > limit * 5 / 12
         })
     }
 
@@ -367,20 +458,20 @@ impl Chat {
         let mut kept = 0;
         let mut cut = end;
         while cut > start {
-            kept += self.turns[cut - 1].size();
-            if estimate(kept) > keep {
+            let turn = &self.turns[cut - 1];
+            // The model has yet to see what its last calls returned.
+            let unseen = cut == end && !turn.calls.is_empty();
+            if estimate(kept + turn.size()) > keep && !unseen {
                 break;
             }
+            kept += turn.size();
             cut -= 1;
         }
 
         let earlier = self.compactions.last().map(|last| last.note().to_owned());
         let mut text = String::new();
-        for turn in self.turns[start..cut]
-            .iter()
-            .filter(|turn| turn.is_usable())
-        {
-            text += &format!("User:\n{}\n\nAssistant:\n{}\n\n", turn.prompt, turn.answer);
+        for turn in self.turns[start..cut].iter().filter(|t| t.is_usable()) {
+            turn.write_to(&mut text);
         }
         ensure!(
             text.len() >= MIN_COMPACT,
@@ -391,19 +482,17 @@ impl Chat {
         // The chat has been this long before, so asking at its end will fit.
         let fits = model
             .context_len
-            .is_none_or(|len| self.used + room + 1024 <= len);
+            .is_none_or(|len| self.used - self.used.min(estimate(kept)) + room + 1024 <= len);
         let mut handoff = None;
         if fits && !too_long {
             let prompt = compact::handoff_prompt(&model);
-            let mut messages = self.messages(cut);
-            messages.push(Message {
-                role: Role::User,
-                content: &prompt,
-            });
+            let mut items = self.items(cut);
+            items.push(Item::User(&prompt));
             let prompt = Prompt {
                 model: &model.id,
                 system: self.system.as_deref(),
-                messages: &messages,
+                items: &items,
+                tools: false,
                 effort: Effort::Off.on(&model),
                 max_tokens: room,
             };
@@ -421,11 +510,16 @@ impl Chat {
     /// Puts `note` in place of the turns before `until`.
     pub fn compacted(&mut self, note: &str, until: usize) {
         let size = |chat: &Self| -> usize {
-            let messages = chat.messages(chat.turns.len());
-            messages.iter().map(|message| message.content.len()).sum()
+            let items = chat.items(chat.turns.len());
+            items.iter().map(|item| item_size(item)).sum()
         };
         let (before, old_size) = (self.used, size(self));
+        let goes_on = self.turns.get(until).map(|turn| &turn.input) == Some(&Input::Results);
+        let prompt = self.turns[..until].iter().rev().find_map(Turn::prompt);
+        let request = prompt.filter(|_| goes_on);
+        let request = request.map(|prompt| format!("{REQUEST_INTRO}{prompt}"));
         self.compactions.push(Compaction {
+            request,
             message: format!("{NOTE_INTRO}{note}"),
             until,
             before,
@@ -442,28 +536,72 @@ impl Chat {
     /// Servers reject a request whose input plus `max_tokens` exceeds the
     /// context, so shrink the reply limit as the conversation fills up. The
     /// new prompt is estimated. Some servers hang when it fills up exactly.
-    fn reply_budget(&self, model: &Model, prompt: &str) -> u32 {
+    fn reply_budget(&self, model: &Model, input: &Input) -> u32 {
         let Some(len) = model.context_len else {
             return MAX_REPLY_TOKENS;
         };
-        let input = self.used + estimate(prompt.len()) + 256;
+        let input = self.used + estimate(input.size()) + 256;
         len.saturating_sub(input)
             .clamp(MIN_REPLY_TOKENS, MAX_REPLY_TOKENS)
     }
 }
 
+/// The bytes an item adds to the conversation.
+fn item_size(item: &Item<'_>) -> usize {
+    match item {
+        Item::User(text) | Item::Assistant(text) => text.len(),
+        Item::Thoughts { text, .. } => text.len(),
+        Item::Call(call) => call.arguments.len(),
+        Item::Output(call) => call.result().len(),
+    }
+}
+
+impl Input {
+    /// What it adds to the conversation, in bytes. Tool output counts with the
+    /// turn that asked for it.
+    fn size(&self) -> usize {
+        match self {
+            Self::Prompt(prompt) => prompt.len(),
+            Self::Results => 0,
+        }
+    }
+}
+
 impl Turn {
+    pub fn prompt(&self) -> Option<&str> {
+        match &self.input {
+            Input::Prompt(prompt) => Some(prompt),
+            Input::Results => None,
+        }
+    }
+
     /// Whether it can be sent back to the model.
     fn is_usable(&self) -> bool {
-        !self.answer.is_empty() && !matches!(self.phase, Phase::Failed(_))
+        let empty = self.answer.is_empty() && self.calls.is_empty();
+        !empty && !matches!(self.phase, Phase::Failed(_))
     }
 
     /// What it adds to the conversation, in bytes.
     fn size(&self) -> usize {
-        if self.is_usable() {
-            self.prompt.len() + self.answer.len()
-        } else {
-            0
+        if !self.is_usable() {
+            return 0;
+        }
+        let calls = self.calls.iter();
+        let calls = calls.map(|call| call.arguments.len() + call.result().len());
+        self.input.size() + self.answer.len() + calls.sum::<usize>()
+    }
+
+    /// Writes it out for a summary.
+    fn write_to(&self, text: &mut String) {
+        if let Some(prompt) = self.prompt() {
+            *text += &format!("User:\n{prompt}\n\n");
+        }
+        if !self.answer.is_empty() {
+            *text += &format!("Assistant:\n{}\n\n", self.answer);
+        }
+        for call in &self.calls {
+            let (name, arguments, result) = (&call.name, &call.arguments, call.result());
+            *text += &format!("Assistant used {name} {arguments}, which returned:\n{result}\n\n");
         }
     }
 
@@ -488,6 +626,23 @@ mod tests {
         Ok(Event::Answer(text.into()))
     }
 
+    fn prompt(text: &str) -> Input {
+        Input::Prompt(text.into())
+    }
+
+    /// What the model sees, with a mark for whose it is.
+    fn sent(chat: &Chat) -> Vec<String> {
+        let items = chat.items(chat.turns.len());
+        let sent = items.iter().map(|item| match item {
+            Item::User(text) => format!("> {text}"),
+            Item::Assistant(text) => format!("< {text}"),
+            Item::Thoughts { text, .. } => format!("({text})"),
+            Item::Call(call) => format!("call {}", call.id),
+            Item::Output(call) => format!("{}: {}", call.id, call.result()),
+        });
+        sent.collect()
+    }
+
     #[test]
     fn unusable_turns_are_not_sent_back() {
         let mut chat = Chat::new();
@@ -499,24 +654,19 @@ mod tests {
             efforts: vec![Effort::High],
         });
 
-        chat.ask("fails".into()).unwrap();
+        chat.ask(prompt("fails")).unwrap();
         chat.receive(text("partial"));
         chat.receive(Err(anyhow::anyhow!("connection lost")));
 
-        chat.ask("stopped before answering".into()).unwrap();
+        chat.ask(prompt("stopped before answering")).unwrap();
         chat.stop();
 
-        chat.ask("stopped midway".into()).unwrap();
+        chat.ask(prompt("stopped midway")).unwrap();
         chat.receive(text("one two"));
         chat.stop();
 
-        chat.ask("now".into()).unwrap();
-        let sent: Vec<_> = chat
-            .messages(chat.turns.len())
-            .iter()
-            .map(|m| m.content)
-            .collect();
-        assert_eq!(sent, ["stopped midway", "one two", "now"]);
+        chat.ask(prompt("now")).unwrap();
+        assert_eq!(sent(&chat), ["> stopped midway", "< one two", "> now"]);
     }
 
     #[test]
@@ -530,7 +680,7 @@ mod tests {
             efforts: vec![Effort::Off, Effort::High],
         });
         let turn = |chat: &mut Chat, name: &str, used: u32| {
-            chat.ask(format!("{name}?")).unwrap();
+            chat.ask(prompt(&format!("{name}?"))).unwrap();
             chat.receive(text(&name.repeat(2_000)));
             chat.receive(Ok(Event::Done {
                 input_tokens: used - 100,
@@ -543,9 +693,9 @@ mod tests {
         turn(&mut chat, "second", 3_500);
         turn(&mut chat, "third", 5_000);
         assert_eq!(chat.used, 5_000);
-        assert!(!chat.is_full(""));
+        assert!(!chat.is_full(&Input::Results));
         turn(&mut chat, "4", 27_000);
-        assert!(chat.is_full(""));
+        assert!(chat.is_full(&Input::Results));
 
         let (compact, cut) = chat.compact(false).unwrap();
         assert!(compact.handoff.is_some());
@@ -553,22 +703,100 @@ mod tests {
         assert_eq!(cut, 2);
         assert!(compact.text.contains("second?") && !compact.text.contains("third?"));
         chat.compacted("the note", cut);
-        assert!(!chat.is_full(""));
+        assert!(!chat.is_full(&Input::Results));
         assert_eq!(chat.compactions[0].note(), "the note");
-        let sent = chat.messages(chat.turns.len());
-        assert!(sent[0].content.ends_with("the note"));
-        assert_eq!(sent[2].content, "third?");
-        assert_eq!(sent.len(), 6);
+        let items = sent(&chat);
+        assert!(items[0].ends_with("the note"));
+        assert_eq!(items[2], "> third?");
+        assert_eq!(items.len(), 6);
 
         // The next one builds on it, and never covers a live turn.
         turn(&mut chat, &"fifth".repeat(4), 32_000);
-        chat.ask("live".into()).unwrap();
+        chat.ask(prompt("live")).unwrap();
         let (compact, cut) = chat.compact(false).unwrap();
         assert!(compact.handoff.is_none(), "it would not fit");
         assert_eq!(compact.earlier.as_deref(), Some("the note"));
         assert!(!compact.text.contains("second?") && !compact.text.contains("live"));
         assert_eq!(cut, 5);
-        assert_eq!(chat.take_back().as_deref(), Some("live"));
+        assert_eq!(chat.take_back(), Some(prompt("live")));
+    }
+
+    #[test]
+    fn a_task_goes_on_through_tools_and_compaction() {
+        let mut chat = Chat::new();
+        chat.model = Some(Model {
+            provider: Provider::Server,
+            id: "m".into(),
+            name: "m".into(),
+            context_len: Some(32_768),
+            efforts: vec![Effort::Off, Effort::High],
+        });
+        let done = |used| {
+            Ok(Event::Done {
+                input_tokens: used,
+                output_tokens: 0,
+                reasoning_tokens: None,
+                cut_off: false,
+            })
+        };
+        let read = |chat: &mut Chat, id: &str, used, result: &str| {
+            chat.receive(Ok(Event::Thinking(format!("why {id}"))));
+            chat.receive(Ok(Event::Call(Call::new(
+                id.into(),
+                "read".into(),
+                "{}".into(),
+            ))));
+            assert!(chat.pending_calls().is_none(), "the reply is not complete");
+            chat.receive(done(used));
+            assert_eq!(chat.pending_calls().unwrap().len(), 1);
+            chat.called(vec![Output {
+                text: result.into(),
+                summary: String::new(),
+                failed: false,
+                took: Duration::ZERO,
+            }]);
+            assert!(!chat.is_live());
+        };
+        chat.ask(prompt("task")).unwrap();
+        read(&mut chat, "a", 100, "A");
+        chat.ask(Input::Results).unwrap();
+        // Reasoning goes back while the task lasts, and only then.
+        assert_eq!(sent(&chat), ["> task", "(why a)", "call a", "a: A"]);
+        chat.receive(text("half"));
+        read(&mut chat, "b", 20_000, &"B".repeat(21_000));
+        assert_eq!(chat.used, 27_000);
+        assert!(chat.is_full(&Input::Results));
+
+        // What was just read stays, and so does the request.
+        chat.turns[0].calls[0].output.as_mut().unwrap().text = "A".repeat(9_000);
+        let (compact, cut) = chat.compact(false).unwrap();
+        assert_eq!(cut, 1);
+        assert!(compact.handoff.is_some());
+        assert!(compact.text.contains("task") && compact.text.contains("AAA"));
+        chat.compacted("the note", cut);
+        chat.ask(Input::Results).unwrap();
+        let items = sent(&chat);
+        assert!(items[0].ends_with("the note"));
+        assert!(items[2].starts_with("> ") && items[2].ends_with("\n\ntask"));
+        assert_eq!(items[3..6], ["(why b)", "< half", "call b"]);
+        assert_eq!(items.len(), 7);
+
+        chat.receive(text("answer"));
+        chat.receive(done(9_000));
+        chat.ask(prompt("next")).unwrap();
+        assert!(!sent(&chat).contains(&"(why b)".to_owned()));
+
+        // Every call gets an answer, even if stopped.
+        chat.receive(Ok(Event::Call(Call::new(
+            "c".into(),
+            "read".into(),
+            "{}".into(),
+        ))));
+        chat.receive(done(9_000));
+        chat.stop();
+        chat.ask(prompt("again")).unwrap();
+        let items = sent(&chat);
+        assert!(items[items.len() - 2].starts_with("c: The user stopped"));
     }
 
     #[test]

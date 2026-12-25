@@ -77,24 +77,66 @@ impl Effort {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    User,
-    Assistant,
+/// One entry of what the model sees.
+#[derive(Clone, Copy)]
+pub enum Item<'a> {
+    User(&'a str),
+    /// Reasoning from earlier in the same task.
+    Thoughts {
+        text: &'a str,
+        sealed: &'a [Value],
+    },
+    Assistant(&'a str),
+    /// The model used a tool.
+    Call(&'a Call),
+    /// What came of it.
+    Output(&'a Call),
 }
 
-#[derive(Serialize)]
-pub struct Message<'a> {
-    pub role: Role,
-    pub content: &'a str,
+/// The model's use of a tool.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    /// JSON, as the model wrote it.
+    pub arguments: String,
+    /// Once it has run.
+    pub output: Option<Output>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    /// What the model gets to see.
+    pub text: String,
+    /// A few words for the user.
+    pub summary: String,
+    pub failed: bool,
+    pub took: Duration,
+}
+
+impl Call {
+    pub fn new(id: String, name: String, arguments: String) -> Self {
+        Self {
+            id,
+            name,
+            arguments,
+            output: None,
+        }
+    }
+
+    pub fn result(&self) -> &str {
+        self.output.as_ref().map_or("", |output| &output.text)
+    }
 }
 
 /// One request, before it takes a service's format.
 pub struct Prompt<'a> {
     pub model: &'a str,
     pub system: Option<&'a str>,
-    pub messages: &'a [Message<'a>],
+    pub items: &'a [Item<'a>],
+    /// Whether the model may use tools. It is told about them regardless, as
+    /// services want to know the tools a conversation used.
+    pub tools: bool,
     /// One the model has.
     pub effort: Effort,
     /// A limit for the reply, where the service takes one.
@@ -105,7 +147,10 @@ pub struct Prompt<'a> {
 pub enum Event {
     /// More reasoning. Empty when a service only says that it has begun.
     Thinking(String),
+    /// Reasoning only the service can read, to be sent back to it.
+    Sealed(Value),
     Answer(String),
+    Call(Call),
     /// The reply is complete.
     Done {
         input_tokens: u32,
@@ -238,7 +283,7 @@ impl Stream {
         loop {
             match self.next().await? {
                 Event::Answer(text) => answer.push_str(&text),
-                Event::Thinking(_) => {}
+                Event::Thinking(_) | Event::Sealed(_) | Event::Call(_) => {}
                 Event::Done { cut_off, .. } => return Ok((answer, cut_off)),
             }
         }

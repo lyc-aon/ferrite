@@ -1,8 +1,9 @@
 //! The Anthropic Messages API, as local model servers speak it.
 
 use crate::backend::{
-    self, ApiError, Effort, Event, MODELS_TIMEOUT, Message, Model, Prompt, Provider,
+    self, ApiError, Call, Effort, Event, Item, MODELS_TIMEOUT, Model, Prompt, Provider,
 };
+use crate::tools;
 use anyhow::{Result, anyhow};
 use reqwest::{RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
@@ -94,8 +95,22 @@ pub fn body(prompt: &Prompt<'_>) -> Result<Value> {
         thinking: Option<Thinking>,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_config: Option<OutputConfig>,
-        messages: &'a [Message<'a>],
+        messages: Vec<Message<'a>>,
+        tools: Vec<Tool>,
+        tool_choice: ToolChoice,
         stream: bool,
+    }
+    #[derive(Serialize)]
+    struct Tool {
+        name: &'static str,
+        description: &'static str,
+        input_schema: Value,
+    }
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum ToolChoice {
+        Auto,
+        None,
     }
     #[derive(Serialize)]
     #[serde(tag = "type", rename_all = "lowercase")]
@@ -115,13 +130,103 @@ pub fn body(prompt: &Prompt<'_>) -> Result<Value> {
         output_config: (!off).then_some(OutputConfig {
             effort: prompt.effort.name(),
         }),
-        messages: prompt.messages,
+        messages: messages(prompt.items),
+        tools: tools::all()
+            .into_iter()
+            .map(|tool| Tool {
+                name: tool.name,
+                description: tool.description,
+                input_schema: tool.parameters,
+            })
+            .collect(),
+        tool_choice: if prompt.tools {
+            ToolChoice::Auto
+        } else {
+            ToolChoice::None
+        },
         stream: true,
     })?)
 }
 
+#[derive(Serialize)]
+struct Message<'a> {
+    role: &'static str,
+    content: Vec<Block<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Block<'a> {
+    Text {
+        text: &'a str,
+    },
+    Thinking {
+        thinking: &'a str,
+        signature: &'static str,
+    },
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: &'a str,
+        content: &'a str,
+        is_error: bool,
+    },
+}
+
+/// Roles must alternate, so what one side says in a row becomes one message.
+fn messages<'a>(items: &[Item<'a>]) -> Vec<Message<'a>> {
+    let mut messages: Vec<Message> = Vec::new();
+    for item in items {
+        let (role, block) = match *item {
+            Item::User(text) => ("user", Block::Text { text }),
+            Item::Assistant(text) => ("assistant", Block::Text { text }),
+            Item::Thoughts { text: "", .. } => continue,
+            Item::Thoughts { text, .. } => (
+                "assistant",
+                Block::Thinking {
+                    thinking: text,
+                    signature: "",
+                },
+            ),
+            Item::Call(call) => (
+                "assistant",
+                Block::ToolUse {
+                    id: &call.id,
+                    name: &call.name,
+                    // Only an object will do, whatever the model wrote.
+                    input: serde_json::from_str(&call.arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| Value::Object(Default::default())),
+                },
+            ),
+            Item::Output(call) => (
+                "user",
+                Block::ToolResult {
+                    tool_use_id: &call.id,
+                    content: call.result(),
+                    is_error: call.output.as_ref().is_some_and(|output| output.failed),
+                },
+            ),
+        };
+        match messages.last_mut() {
+            Some(last) if last.role == role => last.content.push(block),
+            _ => messages.push(Message {
+                role,
+                content: vec![block],
+            }),
+        }
+    }
+    messages
+}
+
 #[derive(Default)]
 pub struct Decoder {
+    /// The tool use being written.
+    call: Option<Call>,
     input_tokens: u32,
     output_tokens: u32,
     cut_off: bool,
@@ -136,9 +241,13 @@ impl Decoder {
             MessageStart {
                 message: Start,
             },
+            ContentBlockStart {
+                content_block: Content,
+            },
             ContentBlockDelta {
                 delta: Delta,
             },
+            ContentBlockStop,
             MessageDelta {
                 delta: Stop,
                 usage: Output,
@@ -154,6 +263,16 @@ impl Decoder {
         #[derive(Deserialize)]
         struct Start {
             usage: Input,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Content {
+            ToolUse {
+                id: String,
+                name: String,
+            },
+            #[serde(other)]
+            Other,
         }
         #[derive(Deserialize)]
         struct Input {
@@ -174,15 +293,27 @@ impl Decoder {
             Text { text: String },
             #[serde(rename = "thinking_delta")]
             Thinking { thinking: String },
+            #[serde(rename = "input_json_delta")]
+            Json { partial_json: String },
             #[serde(other)]
             Other,
         }
         match backend::parse(data)? {
             Wire::MessageStart { message } => self.input_tokens = message.usage.input_tokens,
+            Wire::ContentBlockStart {
+                content_block: Content::ToolUse { id, name },
+            } => self.call = Some(Call::new(id, name, String::new())),
+            Wire::ContentBlockStop => return Ok(self.call.take().map(Event::Call)),
             Wire::ContentBlockDelta { delta } => {
                 return Ok(match delta {
                     Delta::Text { text } => Some(Event::Answer(text)),
                     Delta::Thinking { thinking } => Some(Event::Thinking(thinking)),
+                    Delta::Json { partial_json } => {
+                        if let Some(call) = &mut self.call {
+                            call.arguments.push_str(&partial_json);
+                        }
+                        None
+                    }
                     Delta::Other => None,
                 });
             }
@@ -199,7 +330,7 @@ impl Decoder {
                 }));
             }
             Wire::Error { error } => return Err(error.explain(|_| None, None)),
-            Wire::Other => {}
+            Wire::ContentBlockStart { .. } | Wire::Other => {}
         }
         Ok(None)
     }
@@ -224,7 +355,8 @@ mod tests {
         let body = body(&Prompt {
             model: "m",
             system: None,
-            messages: &[],
+            items: &[],
+            tools: false,
             effort: Effort::Off,
             max_tokens: 1,
         })?;
@@ -267,6 +399,52 @@ mod tests {
         let events = replay("200 OK", &reply).await.unwrap();
         assert_eq!(events[0], Event::Answer("hi".into()));
         assert_eq!(events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tool_use_goes_both_ways() {
+        let reply = [
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c1","name":"read","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"a\"}"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_stop"}"#,
+        ]
+        .map(|event| format!("data: {event}\n\n"))
+        .concat();
+        let events = replay("200 OK", &reply).await.unwrap();
+        let mut call = Call::new("c1".into(), "read".into(), r#"{"path":"a"}"#.into());
+        assert_eq!(events[0], Event::Call(call.clone()));
+
+        call.output = Some(crate::backend::Output {
+            text: "17".into(),
+            summary: String::new(),
+            failed: false,
+            took: Default::default(),
+        });
+        let thoughts = Item::Thoughts {
+            text: "hm",
+            sealed: &[],
+        };
+        let sent = messages(&[
+            Item::User("add"),
+            thoughts,
+            Item::Call(&call),
+            Item::Output(&call),
+            Item::User("and?"),
+        ]);
+        assert_eq!(
+            serde_json::to_value(sent).unwrap(),
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "text", "text": "add"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hm", "signature": ""},
+                    {"type": "tool_use", "id": "c1", "name": "read", "input": {"path": "a"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "17", "is_error": false},
+                    {"type": "text", "text": "and?"}]}
+            ])
+        );
     }
 
     #[tokio::test]

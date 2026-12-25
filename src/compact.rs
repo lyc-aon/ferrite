@@ -1,7 +1,7 @@
 //! Compaction: the model writes a note that stands in for the older part of
 //! the chat.
 
-use crate::backend::{Backends, Effort, Message, Model, Prompt, Role, TooLong};
+use crate::backend::{Backends, Effort, Item, Model, Prompt, TooLong};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
@@ -43,7 +43,7 @@ fn rules(model: &Model) -> String {
          ## Goal\nWhat the user wants.\n\
          ## Preferences\nHow they want things done, and what they ruled out.\n\
          ## Decisions\nWhat was settled, and why.\n\
-         ## Done\nWhat was worked out or finished, with the results.\n\
+         ## Done\nWhat was worked out, read or finished, with the results.\n\
          ## Open\nUnanswered questions and what comes next.\n\
          ## Details\nEvery other fact, however small: names, numbers, dates, places, paths, \
          commands, code, and what the user said about themselves.\n\n\
@@ -96,10 +96,8 @@ impl Compact {
                 &Prompt {
                     model: &self.model.id,
                     system: None,
-                    messages: &[Message {
-                        role: Role::User,
-                        content: &prompt,
-                    }],
+                    items: &[Item::User(&prompt)],
+                    tools: false,
                     effort: Effort::Off.on(&self.model),
                     max_tokens: room,
                 },
@@ -170,7 +168,7 @@ mod tests {
                     }
                 };
                 let last = body["messages"].as_array().unwrap().last().unwrap();
-                let prompt = last["content"].as_str().unwrap().to_owned();
+                let prompt = last["content"][0]["text"].as_str().unwrap().to_owned();
                 let events = match answer(&prompt) {
                     Ok(text) => vec![
                         serde_json::json!({"type": "content_block_delta",
@@ -193,7 +191,8 @@ mod tests {
             server: anthropic::Client::new(http.clone(), &url, None),
             chatgpt: responses::Client::new(http, String::new(), auth),
         };
-        let handoff = serde_json::json!({"messages": [{"role": "user", "content": "handoff"}]});
+        let handoff =
+            serde_json::json!({"messages": [{"role": "user", "content": [{"text": "handoff"}]}]});
         let compact = Compact {
             model: Model {
                 provider: Provider::Server,

@@ -5,19 +5,19 @@
 //! like omp's and follows the user's chat settings (style, width, folding).
 
 use crate::auth::SignedIn;
-use crate::backend::{Backends, Catalog, Effort, Event, Provider, Settings, TooLong};
-use crate::chat::{Chat, Compaction, Phase, Turn};
+use crate::backend::{Backends, Call, Catalog, Effort, Event, Output, Provider, Settings, TooLong};
+use crate::chat::{Chat, Compaction, Input as ChatInput, Phase, Turn};
 use crate::compact::Compact;
 use crate::composer::Composer;
 use crate::responses::USAGE_URL;
-use crate::store;
+use crate::{store, tools};
 use anyhow::Result;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use tern_sdk::ui::{
-    self, Align, Anchor, Gap, Icon, MeterMark, MeterStyle, OverlaySize, Side, SpinnerStyle,
-    Thresholds, Tone, View,
+    self, Align, Anchor, Gap, Icon, MeterMark, MeterStyle, OverlaySize, Side, SpinnerStyle, Status,
+    TargetKind, Thresholds, Tone, View,
 };
 use tern_sdk::wire::{Edit, feature};
 use tern_sdk::{Font, Input, Key, Node, Options, Session, SurfaceOptions, Waker, nodes};
@@ -71,6 +71,8 @@ struct App<'a> {
     notice: Option<String>,
     reply: Option<Reply>,
     compacting: Option<Compacting>,
+    /// The tool calls of the live turn, while they run.
+    calling: Option<AbortHandle>,
     /// The last message was sent again after a compaction made room for it.
     resent: bool,
     waker: Waker,
@@ -90,6 +92,8 @@ enum Job {
     LoginUrl(String),
     Login(Result<SignedIn>),
     Logout(Result<bool>),
+    /// The output of the live turn's tool calls.
+    Called(Vec<Output>),
     /// The note that replaces the older part of the chat.
     Compacted(Result<String>),
 }
@@ -98,8 +102,8 @@ enum Job {
 struct Compacting {
     /// The first turn it keeps.
     until: usize,
-    /// The message to send afterwards.
-    next: Option<String>,
+    /// What to go on with afterwards.
+    next: Option<ChatInput>,
     task: AbortHandle,
 }
 
@@ -168,6 +172,7 @@ pub fn run(
         notice: None,
         reply: None,
         compacting: None,
+        calling: None,
         resent: false,
         waker: session.waker().expect("a real terminal has a waker"),
         finished: Vec::new(),
@@ -242,9 +247,17 @@ impl App<'_> {
                 Update::Event(event) => self.chat.receive(event),
             }
         }
-        if !self.chat.is_live() {
+        if let (Some(calls), Some(model)) = (self.chat.pending_calls(), &self.chat.model) {
+            let (calls, model) = (calls.to_vec(), model.clone());
             self.reply = None;
-            if self.chat.is_full("")
+            self.resent = false;
+            self.calling = Some(self.spawn(async move {
+                let run = tokio::task::spawn_blocking(move || tools::run(&calls, &model));
+                Job::Called(run.await.expect("tools do not panic"))
+            }));
+        } else if !self.chat.is_live() {
+            self.reply = None;
+            if self.chat.is_full(&ChatInput::Results)
                 && let Ok(plan) = self.chat.compact(false)
             {
                 self.compact(plan, None);
@@ -258,7 +271,7 @@ impl App<'_> {
     }
 
     /// Starts a compaction; `next` is sent once it is done.
-    fn compact(&mut self, (compact, until): (Compact, usize), next: Option<String>) {
+    fn compact(&mut self, (compact, until): (Compact, usize), next: Option<ChatInput>) {
         let backends = self.backends.clone();
         self.compacting = Some(Compacting {
             until,
@@ -283,15 +296,15 @@ impl App<'_> {
                 }
             }
         }
-        if let Some(prompt) = next {
-            self.send(prompt);
+        if let Some(input) = next {
+            self.send(input);
         }
     }
 
     /// Returns an unsent message to the composer, unless a new one is there.
     /// The history has it too.
-    fn give_back(&mut self, prompt: Option<String>) {
-        if let Some(prompt) = prompt
+    fn give_back(&mut self, input: Option<ChatInput>) {
+        if let Some(ChatInput::Prompt(prompt)) = input
             && self.composer.text().is_empty()
         {
             self.composer.insert(&prompt);
@@ -334,6 +347,13 @@ impl App<'_> {
                         Err(error) => format!("Could not sign in: {error:#}"),
                     };
                     self.notice = Some(notice);
+                }
+                Job::Called(outputs) => {
+                    // Nothing here means it was stopped just as it finished.
+                    if self.calling.take().is_some() {
+                        self.chat.called(outputs);
+                        self.go_on(ChatInput::Results);
+                    }
                 }
                 Job::Compacted(result) => self.finish_compacting(result),
                 Job::Logout(result) => {
@@ -505,7 +525,8 @@ impl App<'_> {
     }
 
     fn stop(&mut self) {
-        if self.reply.take().is_some() {
+        // Reading cannot be interrupted, but nobody waits for it anymore.
+        if self.reply.take().is_some() | self.calling.take().is_some() {
             self.chat.stop();
         }
         if let Some(mut stopped) = self.compacting.take() {
@@ -522,7 +543,7 @@ impl App<'_> {
         }
         if let Some(compacting) = &mut self.compacting {
             if compacting.next.is_none() && !text.starts_with('/') {
-                compacting.next = Some(text.to_owned());
+                compacting.next = Some(ChatInput::Prompt(text.to_owned()));
                 self.resent = false;
                 self.composer.take();
             }
@@ -577,16 +598,21 @@ impl App<'_> {
             return self.composer.insert(&prompt);
         }
         self.resent = false;
-        if self.chat.is_full(&prompt)
-            && let Ok(plan) = self.chat.compact(false)
-        {
-            return self.compact(plan, Some(prompt));
-        }
-        self.send(prompt);
+        self.go_on(ChatInput::Prompt(prompt));
     }
 
-    fn send(&mut self, prompt: String) {
-        let ask = match self.chat.ask(prompt) {
+    /// Continues the chat, after making room if it is nearly full.
+    fn go_on(&mut self, input: ChatInput) {
+        if self.chat.is_full(&input)
+            && let Ok(plan) = self.chat.compact(false)
+        {
+            return self.compact(plan, Some(input));
+        }
+        self.send(input);
+    }
+
+    fn send(&mut self, input: ChatInput) {
+        let ask = match self.chat.ask(input) {
             Ok(ask) => ask,
             Err(error) => return self.chat.receive(Err(error)),
         };
@@ -640,7 +666,9 @@ impl App<'_> {
         let mut transcript = self.finished.clone();
         if let Some(turn) = self.chat.turns.get(done) {
             transcript.extend(turn_view(done, turn));
-        } else if let Some(next) = self.compacting.as_ref().and_then(|c| c.next.as_ref()) {
+        } else if let Some(compacting) = &self.compacting
+            && let Some(ChatInput::Prompt(next)) = &compacting.next
+        {
             transcript.push(prompt_view(done, next));
         }
         if transcript.is_empty() {
@@ -901,7 +929,9 @@ impl App<'_> {
 /// with tool calls.
 fn turn_view(index: usize, turn: &Turn) -> Vec<Node<Msg>> {
     let mut nodes = Vec::with_capacity(3);
-    nodes.push(prompt_view(index, &turn.prompt));
+    if let Some(prompt) = turn.prompt() {
+        nodes.push(prompt_view(index, prompt));
+    }
     if turn.phase == Phase::Thinking || turn.thought_for.is_some() {
         nodes.push(
             ui::col()
@@ -918,26 +948,57 @@ fn turn_view(index: usize, turn: &Turn) -> Vec<Node<Msg>> {
         Phase::Failed(error) => Some((error.clone(), "error")),
         _ => None,
     };
-    if turn.answer.is_empty() && ending.is_none() {
-        return nodes;
+    if !turn.answer.is_empty() || ending.is_some() {
+        let mut reply = ui::col()
+            .key(format!("reply{index}"))
+            .role("omp.assistant")
+            .gap(Gap::Md)
+            .prop("interrupted", turn.phase == Phase::Stopped);
+        if !turn.answer.is_empty() {
+            reply = reply.child(
+                ui::md(turn.answer.clone())
+                    .key("answer")
+                    .stream(turn.phase == Phase::Answering),
+            );
+        }
+        if let Some((text, style)) = ending {
+            reply = reply.child(ui::text(ui::span(text).style(style)).key("ending"));
+        }
+        nodes.push(reply.into());
     }
-    let mut reply = ui::col()
-        .key(format!("reply{index}"))
-        .role("omp.assistant")
-        .gap(Gap::Md)
-        .prop("interrupted", turn.phase == Phase::Stopped);
-    if !turn.answer.is_empty() {
-        reply = reply.child(
-            ui::md(turn.answer.clone())
-                .key("answer")
-                .stream(turn.phase == Phase::Answering),
-        );
-    }
-    if let Some((text, style)) = ending {
-        reply = reply.child(ui::text(ui::span(text).style(style)).key("ending"));
-    }
-    nodes.push(reply.into());
+    let calls = turn.calls.iter().enumerate();
+    nodes.extend(calls.map(|(call, view)| call_view(format!("call{index}-{call}"), view)));
     nodes
+}
+
+/// A tool call, unfolding to what it returned.
+fn call_view(key: String, call: &Call) -> Node<Msg> {
+    // Shown as written if it is not what it should be.
+    let path = serde_json::from_str::<serde_json::Value>(&call.arguments)
+        .ok()
+        .and_then(|arguments| Some(arguments["path"].as_str()?.to_owned()))
+        .unwrap_or_else(|| call.arguments.clone());
+    let tool = ui::tool(&call.name)
+        .key(key)
+        .title("Read")
+        .target(path)
+        .target_kind(TargetKind::Path)
+        .prop("access", "read")
+        .collapsible(true)
+        .collapsed(true);
+    match &call.output {
+        None => tool.status(Status::Running).age(0),
+        Some(output) => tool
+            .status(if output.failed {
+                Status::Error
+            } else {
+                Status::Done
+            })
+            .meta(vec![output.summary.as_str().into()])
+            .took(output.took.as_millis() as u64)
+            .child(ui::code(output.text.clone()).key("output")),
+    }
+    .into()
 }
 
 fn prompt_view(index: usize, prompt: &str) -> Node<Msg> {
