@@ -2,6 +2,7 @@
 
 use crate::backend::{Backends, Call, Effort, Event, Item, Model, Output, Prompt, Stream};
 use crate::compact::{self, Compact};
+use crate::tools::Report;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -348,30 +349,45 @@ impl Chat {
         (turn.phase == Phase::Calling).then_some(&turn.calls)
     }
 
-    /// Completes the live turn with the output of its calls.
-    pub fn called(&mut self, outputs: Vec<Output>) {
-        if let Some(turn) = self.turns.last_mut() {
-            for (call, output) in turn.calls.iter_mut().zip(outputs) {
+    /// Takes news of one of the live turn's calls. The turn is complete once
+    /// all of them are.
+    pub fn called(&mut self, index: usize, report: Report) {
+        let Some(turn) = self.turns.last_mut() else {
+            return;
+        };
+        match report {
+            Report::Live(text) => turn.calls[index].live = text,
+            Report::Done(output) => {
                 self.used += estimate(output.text.len());
-                call.output = Some(output);
+                turn.calls[index].output = Some(output);
+                if turn.calls.iter().all(|call| call.output.is_some()) {
+                    turn.enter(Phase::Done);
+                }
             }
-            turn.enter(Phase::Done);
         }
     }
 
     /// Ends the live turn early, keeping what arrived.
     pub fn stop(&mut self) {
-        if let Some(turn) = self.turns.last_mut() {
-            // The model must get an answer to each of its calls.
-            for call in &mut turn.calls {
-                call.output = Some(Output {
-                    text: "The user stopped this before it finished.".into(),
-                    summary: "stopped".into(),
-                    failed: true,
-                    took: Duration::ZERO,
-                });
+        let Some(turn) = self.turns.last_mut() else {
+            return;
+        };
+        let counted = turn.phase == Phase::Calling;
+        // The model must get an answer to each of its calls.
+        for call in turn.calls.iter_mut().filter(|call| call.output.is_none()) {
+            let text = format!("{}\n[the user stopped this]", call.live.trim_end());
+            if counted {
+                self.used += estimate(text.len());
             }
-            turn.enter(Phase::Stopped);
+            call.output = Some(Output {
+                text: text.trim_start().to_owned(),
+                summary: "stopped".into(),
+                failed: true,
+                took: Duration::ZERO,
+            });
+        }
+        turn.enter(Phase::Stopped);
+        if !counted {
             self.used += estimate(turn.size());
         }
     }
@@ -749,12 +765,13 @@ mod tests {
             assert!(chat.pending_calls().is_none(), "the reply is not complete");
             chat.receive(done(used));
             assert_eq!(chat.pending_calls().unwrap().len(), 1);
-            chat.called(vec![Output {
+            let output = Output {
                 text: result.into(),
                 summary: String::new(),
                 failed: false,
                 took: Duration::ZERO,
-            }]);
+            };
+            chat.called(0, Report::Done(output));
             assert!(!chat.is_live());
         };
         chat.ask(prompt("task")).unwrap();
@@ -793,10 +810,11 @@ mod tests {
             "{}".into(),
         ))));
         chat.receive(done(9_000));
+        chat.called(0, Report::Live("so far".into()));
         chat.stop();
         chat.ask(prompt("again")).unwrap();
         let items = sent(&chat);
-        assert!(items[items.len() - 2].starts_with("c: The user stopped"));
+        assert_eq!(items[items.len() - 2], "c: so far\n[the user stopped this]");
     }
 
     #[test]

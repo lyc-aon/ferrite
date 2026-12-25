@@ -5,19 +5,20 @@
 //! like omp's and follows the user's chat settings (style, width, folding).
 
 use crate::auth::SignedIn;
-use crate::backend::{Backends, Call, Catalog, Effort, Event, Output, Provider, Settings, TooLong};
+use crate::backend::{Backends, Call, Catalog, Effort, Event, Provider, Settings, TooLong};
 use crate::chat::{Chat, Compaction, Input as ChatInput, Phase, Turn};
 use crate::compact::Compact;
 use crate::composer::Composer;
 use crate::responses::USAGE_URL;
-use crate::{store, tools};
+use crate::store;
+use crate::tools::{self, Report};
 use anyhow::Result;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use tern_sdk::ui::{
     self, Align, Anchor, Gap, Icon, MeterMark, MeterStyle, OverlaySize, Side, SpinnerStyle, Status,
-    TargetKind, Thresholds, Tone, View,
+    TargetKind, Thresholds, Tone, ToolPreview, View,
 };
 use tern_sdk::wire::{Edit, feature};
 use tern_sdk::{Font, Input, Key, Node, Options, Session, SurfaceOptions, Waker, nodes};
@@ -92,8 +93,8 @@ enum Job {
     LoginUrl(String),
     Login(Result<SignedIn>),
     Logout(Result<bool>),
-    /// The output of the live turn's tool calls.
-    Called(Vec<Output>),
+    /// News of one of the live turn's tool calls.
+    Called(usize, Report),
     /// The note that replaces the older part of the chat.
     Compacted(Result<String>),
 }
@@ -251,10 +252,17 @@ impl App<'_> {
             let (calls, model) = (calls.to_vec(), model.clone());
             self.reply = None;
             self.resent = false;
-            self.calling = Some(self.spawn(async move {
-                let run = tokio::task::spawn_blocking(move || tools::run(&calls, &model));
-                Job::Called(run.await.expect("tools do not panic"))
-            }));
+            let sender = self.job_sender.clone();
+            let waker = self.waker.clone();
+            let task = self.runtime.spawn(async move {
+                tools::run(&calls, &model, |index, report| {
+                    if sender.send(Job::Called(index, report)).is_ok() {
+                        waker.wake();
+                    }
+                })
+                .await;
+            });
+            self.calling = Some(task.abort_handle());
         } else if !self.chat.is_live() {
             self.reply = None;
             if self.chat.is_full(&ChatInput::Results)
@@ -348,10 +356,14 @@ impl App<'_> {
                     };
                     self.notice = Some(notice);
                 }
-                Job::Called(outputs) => {
-                    // Nothing here means it was stopped just as it finished.
-                    if self.calling.take().is_some() {
-                        self.chat.called(outputs);
+                Job::Called(index, report) => {
+                    // Nothing here means it was stopped just now.
+                    if self.calling.is_none() {
+                        continue;
+                    }
+                    self.chat.called(index, report);
+                    if !self.chat.is_live() {
+                        self.calling = None;
                         self.go_on(ChatInput::Results);
                     }
                 }
@@ -525,8 +537,11 @@ impl App<'_> {
     }
 
     fn stop(&mut self) {
-        // Reading cannot be interrupted, but nobody waits for it anymore.
-        if self.reply.take().is_some() | self.calling.take().is_some() {
+        let calling = self.calling.take();
+        if let Some(calling) = &calling {
+            calling.abort();
+        }
+        if self.reply.take().is_some() || calling.is_some() {
             self.chat.stop();
         }
         if let Some(mut stopped) = self.compacting.take() {
@@ -948,55 +963,79 @@ fn turn_view(index: usize, turn: &Turn) -> Vec<Node<Msg>> {
         Phase::Failed(error) => Some((error.clone(), "error")),
         _ => None,
     };
-    if !turn.answer.is_empty() || ending.is_some() {
-        let mut reply = ui::col()
-            .key(format!("reply{index}"))
+    let stopped = turn.phase == Phase::Stopped;
+    let reply = |key: String| {
+        ui::col()
+            .key(key)
             .role("omp.assistant")
             .gap(Gap::Md)
-            .prop("interrupted", turn.phase == Phase::Stopped);
-        if !turn.answer.is_empty() {
-            reply = reply.child(
-                ui::md(turn.answer.clone())
-                    .key("answer")
-                    .stream(turn.phase == Phase::Answering),
-            );
+            .prop("interrupted", stopped)
+    };
+    let mut ending =
+        ending.map(|(text, style)| ui::text(ui::span(text).style(style)).key("ending"));
+    let answer = (!turn.answer.is_empty()).then(|| {
+        ui::md(turn.answer.clone())
+            .key("answer")
+            .stream(turn.phase == Phase::Answering)
+    });
+    // The ending goes last, which is after the calls if there are any.
+    let first = ending.take_if(|_| turn.calls.is_empty());
+    if answer.is_some() || first.is_some() {
+        let mut node = reply(format!("reply{index}"));
+        if let Some(answer) = answer {
+            node = node.child(answer);
         }
-        if let Some((text, style)) = ending {
-            reply = reply.child(ui::text(ui::span(text).style(style)).key("ending"));
+        if let Some(ending) = first {
+            node = node.child(ending);
         }
-        nodes.push(reply.into());
+        nodes.push(node.into());
     }
-    let calls = turn.calls.iter().enumerate();
-    nodes.extend(calls.map(|(call, view)| call_view(format!("call{index}-{call}"), view)));
+    for (call, view) in turn.calls.iter().enumerate() {
+        nodes.push(call_view(format!("call{index}-{call}"), view, stopped));
+    }
+    if let Some(ending) = ending {
+        nodes.push(reply(format!("ended{index}")).child(ending).into());
+    }
     nodes
 }
 
-/// A tool call, unfolding to what it returned.
-fn call_view(key: String, call: &Call) -> Node<Msg> {
+/// A tool call, unfolding to its output.
+fn call_view(key: String, call: &Call, stopped: bool) -> Node<Msg> {
+    let (title, argument, kind, access) = match call.name.as_str() {
+        "read" => ("Read", "path", TargetKind::Path, "read"),
+        "bash" => ("Run", "command", TargetKind::Command, "execute"),
+        name => (name, "", TargetKind::Text, "read"),
+    };
     // Shown as written if it is not what it should be.
-    let path = serde_json::from_str::<serde_json::Value>(&call.arguments)
+    let target = serde_json::from_str::<serde_json::Value>(&call.arguments)
         .ok()
-        .and_then(|arguments| Some(arguments["path"].as_str()?.to_owned()))
+        .and_then(|arguments| Some(arguments[argument].as_str()?.to_owned()))
         .unwrap_or_else(|| call.arguments.clone());
     let tool = ui::tool(&call.name)
         .key(key)
-        .title("Read")
-        .target(path)
-        .target_kind(TargetKind::Path)
-        .prop("access", "read")
+        .title(title)
+        .target(target)
+        .target_kind(kind)
+        .prop("access", access)
         .collapsible(true)
-        .collapsed(true);
+        .collapsed(true)
+        .preview(ToolPreview::Tail(8));
+    let output = |text: &str| ui::ansi(text).key("output");
     match &call.output {
-        None => tool.status(Status::Running).age(0),
-        Some(output) => tool
-            .status(if output.failed {
-                Status::Error
-            } else {
-                Status::Done
+        None if call.live.is_empty() => tool.status(Status::Running).age(0),
+        None => tool
+            .status(Status::Running)
+            .age(0)
+            .child(output(&call.live)),
+        Some(done) => tool
+            .status(match done.failed {
+                true if stopped => Status::Cancelled,
+                true => Status::Error,
+                false => Status::Done,
             })
-            .meta(vec![output.summary.as_str().into()])
-            .took(output.took.as_millis() as u64)
-            .child(ui::code(output.text.clone()).key("output")),
+            .meta(vec![done.summary.as_str().into()])
+            .took(done.took.as_millis() as u64)
+            .child(output(&done.text)),
     }
     .into()
 }

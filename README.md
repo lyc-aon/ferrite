@@ -4,12 +4,14 @@ A small, experimental agent harness in Rust, drawn natively in the [Tern](https:
 
 ![ferrite reading its own source to explain how compaction works](docs/chat.png)
 
-It is early: the model can read files, but not yet search, edit or run commands.
+> [!WARNING]
+> The model runs shell commands without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that.
 
 ## What it does
 
 - **Local models** on any server that speaks the Anthropic Messages API. Tested with SGLang and Qwen4 35B.
 - **OpenAI models** through [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source). Usage counts toward your plan.
+- **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
 - **Effort levels** that match what each model really has, plus `auto`, where the model first rates how hard the question is.
@@ -44,11 +46,11 @@ The model server defaults to `http://127.0.0.1:30000`. For OpenAI, type `/login`
 | `/login`, `/logout` | your ChatGPT plan |
 | `/help`, `/quit` | |
 
-Esc stops a reply.
+Esc stops a reply or a command.
 
 ## Good to know
 
-- The model can read any text file your user account can, without asking. What it reads goes to whichever model you picked.
+- What the model reads, and what its commands print, goes to whichever model you picked.
 - Your ChatGPT sign-in is kept in `~/.config/ferrite`, readable only by you.
 - Chats are not saved yet.
 
@@ -60,3 +62,7 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 They need no network access, model or account.
+
+## License
+
+[MIT](LICENSE)

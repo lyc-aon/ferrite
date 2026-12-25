@@ -100,6 +100,8 @@ pub struct Call {
     pub name: String,
     /// JSON, as the model wrote it.
     pub arguments: String,
+    /// The end of its output while it runs.
+    pub live: String,
     /// Once it has run.
     pub output: Option<Output>,
 }
@@ -120,6 +122,7 @@ impl Call {
             id,
             name,
             arguments,
+            live: String::new(),
             output: None,
         }
     }

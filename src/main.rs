@@ -6,6 +6,7 @@ mod chat;
 mod compact;
 mod composer;
 mod responses;
+mod shell;
 mod sse;
 mod store;
 mod tools;
@@ -13,6 +14,7 @@ mod tools;
 use anyhow::{Context, Result, bail};
 use backend::{Backends, Event, Settings};
 use chat::{Chat, Input, Phase};
+use std::cell::RefCell;
 use std::io::Write;
 use std::time::Duration;
 
@@ -124,7 +126,11 @@ fn main() -> Result<()> {
             if let Some(effort) = &options.effort {
                 chat.set_effort(effort)?;
             }
-            print_reply(&backends, chat, options.prompt).await
+            tokio::select! {
+                result = print_reply(&backends, chat, options.prompt) => result,
+                // Ends commands too, which do not hear Ctrl+C themselves.
+                _ = tokio::signal::ctrl_c() => bail!("stopped"),
+            }
         });
     }
     if let Some(effort) = &options.effort {
@@ -139,8 +145,10 @@ fn main() -> Result<()> {
 fn system_prompt() -> Result<String> {
     Ok(format!(
         "You are ferrite, an agent harness in the user's terminal. You can read files and \
-         folders with the read tool; you cannot change anything or run commands. When a \
-         question is about files, read them instead of guessing.\n\n\
+         folders, and run bash commands. Look things up instead of guessing: search with \
+         grep, then read what you need. Commands run at once, without the user being asked, \
+         so only delete, overwrite, install, publish or send things when the user wants \
+         that.\n\n\
          Working directory: {}\n\
          Your own source code: {} (start with src/main.rs)",
         std::env::current_dir()?.display(),
@@ -187,8 +195,12 @@ async fn print_reply(backends: &Backends, mut chat: Chat, prompt: String) -> Res
         let (Some(calls), Some(model)) = (chat.pending_calls(), &chat.model) else {
             return Ok(());
         };
-        let outputs = tools::run(calls, model);
-        chat.called(outputs);
+        let (calls, model) = (calls.to_vec(), model.clone());
+        let chat = RefCell::new(&mut chat);
+        tools::run(&calls, &model, |index, report| {
+            chat.borrow_mut().called(index, report);
+        })
+        .await;
         input = Input::Results;
     }
 }

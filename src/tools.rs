@@ -1,8 +1,9 @@
-//! What the model can do besides talking. For now it can read.
+//! What the model can do besides talking.
 
 use crate::backend::{Call, Model, Output};
-use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use crate::shell;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -21,59 +22,107 @@ pub struct Tool {
 }
 
 pub fn all() -> Vec<Tool> {
-    vec![Tool {
-        name: "read",
-        description: "Reads a text file, or lists a folder. Lines come numbered as `12: text`; \
+    vec![
+        Tool {
+            name: "read",
+            description: "Reads a text file, or lists a folder. Lines come numbered as `12: text`; \
                       the numbers are not part of the file. Long files come in parts: the last \
                       line then says which offset to go on from. Read only the parts you need.",
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "File or folder, absolute or relative to the working directory"
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File or folder, absolute or relative to the working directory"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "First line to read, counting from 1"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many lines to read"
+                    }
                 },
-                "offset": {
-                    "type": "integer",
-                    "description": "First line to read, counting from 1"
+                "required": ["path"]
+            }),
+        },
+        Tool {
+            name: "bash",
+            description: "Runs a bash command in the working directory and returns its output, stdout \
+                      and stderr together. Every call starts a new shell, so `cd` and variables \
+                      do not carry over. There is no input and no terminal. Of long output only \
+                      the beginning and the end come back; narrow it down, or write it to a file \
+                      and read that. To leave something running, send its output to a file and \
+                      end the command with &.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Seconds before it is stopped; 120 if left out"
+                    }
                 },
-                "limit": {
-                    "type": "integer",
-                    "description": "How many lines to read"
-                }
-            },
-            "required": ["path"]
-        }),
-    }]
+                "required": ["command"]
+            }),
+        },
+    ]
 }
 
-/// Runs a reply's calls, in order. Together their output takes at most a
-/// quarter of the model's context.
-pub fn run(calls: &[Call], model: &Model) -> Vec<Output> {
+/// What a tool gives back.
+pub struct Returned {
+    /// For the model.
+    pub text: String,
+    /// A few words for the user.
+    pub summary: String,
+    pub failed: bool,
+}
+
+/// News of a running call.
+pub enum Report {
+    /// The end of its output so far.
+    Live(String),
+    Done(Output),
+}
+
+/// Runs a reply's calls, in order, reporting on each by its index. Together
+/// their output takes at most a quarter of the model's context. Dropping the
+/// future stops them.
+pub async fn run(calls: &[Call], model: &Model, report: impl Fn(usize, Report)) {
     let room = model.context_len.unwrap_or(32_768) as usize / 4 * 3 / calls.len().max(1);
     let room = room.clamp(MIN_OUTPUT, MAX_OUTPUT);
-    calls
-        .iter()
-        .map(|call| {
-            let began = Instant::now();
-            let result = match call.name.as_str() {
-                "read" => serde_json::from_str(&call.arguments)
-                    .context("bad arguments")
-                    .and_then(|args| read(&args, room)),
-                name => Err(anyhow::anyhow!("there is no tool called {name}")),
-            };
-            let (text, summary, failed) = match result {
-                Ok((text, summary)) => (text, summary, false),
-                Err(error) => (format!("Error: {error:#}"), String::new(), true),
-            };
-            Output {
-                text,
-                summary,
-                failed,
-                took: began.elapsed(),
-            }
-        })
-        .collect()
+    for (index, call) in calls.iter().enumerate() {
+        let began = Instant::now();
+        let returned = run_one(call, room, &|news| report(index, news)).await;
+        let returned = returned.unwrap_or_else(|error| Returned {
+            text: format!("Error: {error:#}"),
+            summary: String::new(),
+            failed: true,
+        });
+        let output = Output {
+            text: returned.text,
+            summary: returned.summary,
+            failed: returned.failed,
+            took: began.elapsed(),
+        };
+        report(index, Report::Done(output));
+    }
+}
+
+async fn run_one(call: &Call, room: usize, report: &impl Fn(Report)) -> Result<Returned> {
+    match call.name.as_str() {
+        "read" => {
+            let args = arguments(call)?;
+            tokio::task::spawn_blocking(move || read(&args, room)).await?
+        }
+        "bash" => shell::run(&arguments(call)?, room, report).await,
+        name => Err(anyhow!("there is no tool called {name}")),
+    }
+}
+
+fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
+    serde_json::from_str(&call.arguments).context("bad arguments")
 }
 
 #[derive(Deserialize)]
@@ -83,8 +132,7 @@ struct Read {
     limit: Option<usize>,
 }
 
-/// Returns the text for the model and a summary for the user.
-fn read(args: &Read, room: usize) -> Result<(String, String)> {
+fn read(args: &Read, room: usize) -> Result<Returned> {
     let path = resolve(&args.path)?;
     let kind = fs::metadata(&path)
         .with_context(|| path.display().to_string())?
@@ -121,7 +169,7 @@ fn read(args: &Read, room: usize) -> Result<(String, String)> {
         line.clear();
     }
     if number == 0 {
-        return Ok(("[the file is empty]".into(), "empty".into()));
+        return Ok(returned("[the file is empty]".into(), "empty".into()));
     }
     ensure!(
         first <= number,
@@ -137,10 +185,10 @@ fn read(args: &Read, room: usize) -> Result<(String, String)> {
     if last < number {
         text += &format!("[{summary}; go on with offset {}]", last + 1);
     }
-    Ok((text, summary))
+    Ok(returned(text, summary))
 }
 
-fn list(path: &Path, room: usize) -> Result<(String, String)> {
+fn list(path: &Path, room: usize) -> Result<Returned> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -166,14 +214,22 @@ fn list(path: &Path, room: usize) -> Result<(String, String)> {
         })
         .count();
     let summary = match entries.len() {
-        0 => return Ok(("[the folder is empty]".into(), "empty".into())),
+        0 => return Ok(returned("[the folder is empty]".into(), "empty".into())),
         1 => "1 entry".to_owned(),
         count => format!("{count} entries"),
     };
     if shown < entries.len() {
         text += &format!("[{} more entries]", entries.len() - shown);
     }
-    Ok((text, summary))
+    Ok(returned(text, summary))
+}
+
+fn returned(text: String, summary: String) -> Returned {
+    Returned {
+        text,
+        summary,
+        failed: false,
+    }
 }
 
 fn resolve(path: &str) -> Result<PathBuf> {
@@ -203,6 +259,10 @@ mod tests {
             offset,
             limit,
         }
+    }
+
+    fn read(args: &Read, room: usize) -> Result<(String, String)> {
+        super::read(args, room).map(|returned| (returned.text, returned.summary))
     }
 
     #[test]
