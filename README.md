@@ -14,7 +14,7 @@ A small, experimental agent harness in Rust, drawn natively in the [Tern](https:
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
-- **Saved chats.** `/resume` lists them. Each gets a name from a model, which also shows on the tab: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
+- **Saved chats.** `/resume` lists them. Each gets a name and an icon from a model, which also show on the tab: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
 - **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request; `/suggest` turns them off.
 - **Effort levels** that match what each model really has, plus `auto`, where the model first rates how hard the question is.
 
@@ -70,4 +70,4 @@ They need no network access, model or account.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The list of icons comes from [Nerd Fonts](https://github.com/ryanoasis/nerd-fonts), also MIT.

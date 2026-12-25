@@ -120,7 +120,7 @@ enum Job {
     Login(Result<SignedIn>),
     Logout(Result<bool>),
     Suggested(Option<String>),
-    Named(Option<String>),
+    Named(Option<naming::Label>),
     /// News of one of the live turn's tool calls.
     Called(usize, Report),
     /// The note that replaces the older part of the chat.
@@ -335,16 +335,24 @@ impl App<'_> {
 
     /// Asks for a name for the chat, or whether the one it has still fits.
     fn name(&mut self) {
-        let (Some(current), Some(last)) = (&self.chat.model, self.chat.turns.last()) else {
+        let prompts = session::prompts(&self.chat.turns);
+        let done = self
+            .chat
+            .turns
+            .last()
+            .is_some_and(|turn| turn.phase == Phase::Done);
+        if done && self.naming.is_none() && self.saved.wants_name(prompts) {
+            self.ask_name();
+        }
+    }
+
+    fn ask_name(&mut self) {
+        let Some(current) = &self.chat.model else {
             return;
         };
-        let prompts = session::prompts(&self.chat.turns);
-        if last.phase != Phase::Done || self.naming.is_some() || !self.saved.wants_name(prompts) {
-            return;
-        }
         let model = naming::model(current, &self.catalog.models);
         let name = self.saved.name.as_deref();
-        if let Some(body) = naming::request(model, &self.chat.digest(), name) {
+        if let Some(body) = naming::request(model, &self.chat.digest(), name, self.saved.own_name) {
             let named = |reply: Option<String>| Job::Named(reply.and_then(|r| naming::parse(&r)));
             self.naming = Some(self.ask_aside(model.provider, body, named));
         }
@@ -388,6 +396,8 @@ impl App<'_> {
         if let Err(error) = self.saved.set_name(name, true) {
             self.not_saved(&error);
         }
+        // For the icon.
+        self.ask_name();
     }
 
     /// The bytes that put the chat's name on the tab, if it says something
@@ -602,10 +612,12 @@ impl App<'_> {
                         self.suggestion = guess;
                     }
                 }
-                Job::Named(name) => {
+                Job::Named(label) => {
+                    let own = self.saved.own_name;
                     if self.naming.take().is_some()
-                        && let Some(name) = name
-                        && let Err(error) = self.saved.set_name(name, false)
+                        && let Some(label) = label
+                        && let Some(name) = label.name(self.saved.name.as_deref(), own)
+                        && let Err(error) = self.saved.set_name(name, own)
                     {
                         self.not_saved(&error);
                     }

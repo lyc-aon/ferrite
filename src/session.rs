@@ -43,7 +43,7 @@ pub struct Session {
     file: Option<(PathBuf, File)>,
     pub name: Option<String>,
     /// The user chose the name, so it stays.
-    own_name: bool,
+    pub own_name: bool,
     /// How many prompts there were when a model last thought about the name.
     named_at: usize,
     saved: Seen,
