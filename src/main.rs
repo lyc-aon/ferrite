@@ -6,6 +6,8 @@ mod chat;
 mod compact;
 mod composer;
 mod responses;
+mod resume;
+mod session;
 mod shell;
 mod sse;
 mod store;
@@ -13,6 +15,7 @@ mod suggest;
 mod tools;
 
 use anyhow::{Context, Result, bail};
+use app::Start;
 use backend::{Backends, Event, Settings};
 use chat::{Chat, Input, Phase};
 use std::cell::RefCell;
@@ -36,6 +39,8 @@ Without a prompt, opens a chat (in the Tern terminal). With one, prints the
 reply and exits (in any terminal).
 
 options:
+  -c, --continue   go on with the last chat in this folder
+  -r, --resume     pick an earlier chat to go on with
   --url URL        server address [FERRITE_URL, default http://127.0.0.1:30000]
   --model ID       model [FERRITE_MODEL, default: the last one picked]
   --system TEXT    system prompt, instead of ferrite's own
@@ -49,6 +54,7 @@ To reach a model server on another machine:
   ssh -fN -L 30000:127.0.0.1:30000 HOST";
 
 struct Options {
+    start: Start,
     url: Option<String>,
     model: Option<String>,
     system: Option<String>,
@@ -60,6 +66,7 @@ struct Options {
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>> {
     let env = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
     let mut options = Options {
+        start: Start::New,
         url: env("FERRITE_URL"),
         model: env("FERRITE_MODEL"),
         system: None,
@@ -69,6 +76,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>>
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
+            "-c" | "--continue" => options.start = Start::Continue,
+            "-r" | "--resume" => options.start = Start::Resume,
             "--url" => options.url = Some(value()?),
             "--model" => options.model = Some(value()?),
             "--system" => options.system = Some(value()?),
@@ -117,10 +126,7 @@ fn main() -> Result<()> {
     }
 
     let mut chat = Chat::new();
-    chat.system = Some(match options.system {
-        Some(system) => system,
-        None => system_prompt()?,
-    });
+    chat.system = options.system;
     if !options.prompt.is_empty() {
         return runtime.block_on(async {
             let catalog = backends.catalog().await;
@@ -138,14 +144,22 @@ fn main() -> Result<()> {
     if let Some(effort) = &options.effort {
         chat.set_effort(effort)?;
     }
-    if !app::run(&runtime, backends, chat, options.model, settings)? {
+    if !app::run(
+        &runtime,
+        backends,
+        chat,
+        options.model,
+        settings,
+        options.start,
+    )? {
         bail!("the chat needs the Tern terminal; `ferrite \"a question\"` works anywhere");
     }
     Ok(())
 }
 
-fn system_prompt() -> Result<String> {
-    Ok(format!(
+fn system_prompt() -> String {
+    let folder = std::env::current_dir().unwrap_or_default();
+    format!(
         "You are ferrite, an agent harness in the user's terminal. You can read files and \
          folders, and run bash commands. Look things up instead of guessing: search with \
          grep, then read what you need. Commands run at once, without the user being asked, \
@@ -153,9 +167,9 @@ fn system_prompt() -> Result<String> {
          that.\n\n\
          Working directory: {}\n\
          Your own source code: {} (start with src/main.rs)",
-        std::env::current_dir()?.display(),
+        folder.display(),
         env!("CARGO_MANIFEST_DIR"),
-    ))
+    )
 }
 
 /// OpenAI's API and sign-in addresses. Debug builds can use a stand-in.

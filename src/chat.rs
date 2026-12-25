@@ -4,9 +4,9 @@ use crate::backend::{
     Backends, Call, Effort, Event, Item, Model, Output, Prompt, Provider, Stream,
 };
 use crate::compact::{self, Compact};
-use crate::suggest;
 use crate::tools::Report;
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -81,6 +81,7 @@ fn parse_rating(reply: &str) -> Effort {
 
 pub struct Chat {
     pub model: Option<Model>,
+    /// Replaces ferrite's own system prompt.
     pub system: Option<String>,
     /// The level asked for, kept while a model without it runs another.
     wanted: Effort,
@@ -92,7 +93,10 @@ pub struct Chat {
 }
 
 /// A note that stands in for the older turns.
+#[derive(Serialize, Deserialize)]
 pub struct Compaction {
+    /// How many turns there were when it was made.
+    at: usize,
     /// What the model sees: the intro and the note.
     message: String,
     /// It replaces the turns before this one.
@@ -105,12 +109,28 @@ pub struct Compaction {
 
 impl Compaction {
     pub fn note(&self) -> &str {
-        &self.message[NOTE_INTRO.len()..]
+        self.message
+            .strip_prefix(NOTE_INTRO)
+            .unwrap_or(&self.message)
     }
 }
 
+/// How much of a chat has been dealt with.
+#[derive(Clone, Copy, Default)]
+pub struct Seen {
+    pub turns: usize,
+    pub compactions: usize,
+}
+
+/// Something that happened in a chat, with its index among its kind.
+pub enum Step<'a> {
+    Turn(usize, &'a Turn),
+    Compaction(usize, &'a Compaction),
+}
+
 /// What a turn replies to.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Input {
     Prompt(String),
     /// The output of the calls in the turn before.
@@ -118,6 +138,7 @@ pub enum Input {
 }
 
 /// One reply of the model, and what led to it.
+#[derive(Serialize, Deserialize)]
 pub struct Turn {
     pub input: Input,
     pub thoughts: String,
@@ -126,7 +147,7 @@ pub struct Turn {
     pub answer: String,
     pub calls: Vec<Call>,
     /// The model that wrote it.
-    model: String,
+    pub model: (Provider, String),
     pub phase: Phase,
     /// How long the model reasoned, once it has stopped.
     pub thought_for: Option<Duration>,
@@ -134,11 +155,14 @@ pub struct Turn {
     pub speed: Option<f32>,
     /// The effort picked for this turn, if it was automatic.
     pub picked: Option<Effort>,
+    #[serde(skip, default = "Instant::now")]
     phase_began: Instant,
+    #[serde(skip, default = "Instant::now")]
     began: Instant,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     Waiting,
     Thinking,
@@ -223,6 +247,7 @@ impl Chat {
         let model = self.model.clone().context("no model chosen; use /model")?;
         // Tool output is counted already.
         let max_tokens = self.reply_budget(&model, &input);
+        let system = self.system();
         // A task goes on with the effort picked for its prompt.
         let picked = match input {
             Input::Results => self.turns.last().and_then(|turn| turn.picked),
@@ -235,7 +260,7 @@ impl Chat {
             sealed: Vec::new(),
             answer: String::new(),
             calls: Vec::new(),
-            model: model.id.clone(),
+            model: (model.provider, model.id.clone()),
             phase: Phase::Waiting,
             thought_for: None,
             speed: None,
@@ -248,7 +273,7 @@ impl Chat {
             model.provider,
             &Prompt {
                 model: &model.id,
-                system: self.system.as_deref(),
+                system: Some(&system),
                 items: &items,
                 tools: true,
                 // For auto, the rating replaces this.
@@ -273,7 +298,7 @@ impl Chat {
             let effort = Effort::Off.on(&model);
             let body = Prompt {
                 model: &model.id,
-                system: self.system.as_deref(),
+                system: Some(&system),
                 items: &items,
                 tools: false,
                 effort,
@@ -289,19 +314,19 @@ impl Chat {
         })
     }
 
-    /// The request that guesses the user's next message, once a reply is done.
-    pub fn suggestion(&self) -> Option<(Provider, Value)> {
+    /// A request that asks something about the chat without becoming part of
+    /// it, once a reply is done.
+    pub fn aside(&self, question: &str) -> Option<(Provider, Value)> {
         let model = self.model.as_ref()?;
         let last = self.turns.last()?;
         if last.phase != Phase::Done {
             return None;
         }
-        let prompt = suggest::prompt();
         let mut items = self.items(self.turns.len());
-        items.push(Item::User(&prompt));
+        items.push(Item::User(question));
         let prompt = Prompt {
             model: &model.id,
-            system: self.system.as_deref(),
+            system: Some(&self.system()),
             items: &items,
             tools: false,
             effort: Effort::Off.on(model),
@@ -309,6 +334,34 @@ impl Chat {
         };
         let body = Backends::body(model.provider, &prompt).ok()?;
         Some((model.provider, body))
+    }
+
+    fn system(&self) -> String {
+        self.system.clone().unwrap_or_else(crate::system_prompt)
+    }
+
+    /// Takes up a saved chat.
+    pub fn restore(&mut self, turns: Vec<Turn>, compactions: Vec<Compaction>, used: u32) {
+        self.turns = turns;
+        self.compactions = compactions;
+        self.used = used;
+    }
+
+    /// The next thing that happened after what `seen` covers, leaving out the
+    /// live turn.
+    pub fn next_step(&self, seen: &mut Seen) -> Option<Step<'_>> {
+        if let Some(next) = self.compactions.get(seen.compactions)
+            && next.at <= seen.turns
+        {
+            seen.compactions += 1;
+            return Some(Step::Compaction(seen.compactions - 1, next));
+        }
+        let turn = self.turns.get(seen.turns)?;
+        if turn.phase.is_live() {
+            return None;
+        }
+        seen.turns += 1;
+        Some(Step::Turn(seen.turns - 1, turn))
     }
 
     /// Records the effort picked for the live turn, whose reply starts now.
@@ -441,7 +494,10 @@ impl Chat {
         }
         // Earlier reasoning only matters within the task at hand.
         let task = turns.iter().rposition(|turn| turn.input != Input::Results);
-        let model = self.model.as_ref().map(|model| &model.id);
+        let model = self.model.as_ref();
+        let wrote = |turn: &Turn| {
+            model.is_some_and(|model| turn.model.0 == model.provider && turn.model.1 == model.id)
+        };
         for (index, turn) in turns.iter().enumerate() {
             let usable = turn.is_usable();
             if (usable || turn.phase.is_live())
@@ -453,10 +509,7 @@ impl Chat {
                 continue;
             }
             // Other models cannot read it, and finished turns do without.
-            if task.is_none_or(|task| index >= task)
-                && !turn.calls.is_empty()
-                && model == Some(&turn.model)
-            {
+            if task.is_none_or(|task| index >= task) && !turn.calls.is_empty() && wrote(turn) {
                 items.push(Item::Thoughts {
                     text: &turn.thoughts,
                     sealed: &turn.sealed,
@@ -525,13 +578,14 @@ impl Chat {
             .context_len
             .is_none_or(|len| self.used - self.used.min(estimate(kept)) + room + 1024 <= len);
         let mut handoff = None;
+        let system = self.system();
         if fits && !too_long {
             let prompt = compact::handoff_prompt(&model);
             let mut items = self.items(cut);
             items.push(Item::User(&prompt));
             let prompt = Prompt {
                 model: &model.id,
-                system: self.system.as_deref(),
+                system: Some(&system),
                 items: &items,
                 tools: false,
                 effort: Effort::Off.on(&model),
@@ -560,6 +614,7 @@ impl Chat {
         let request = prompt.filter(|_| goes_on);
         let request = request.map(|prompt| format!("{REQUEST_INTRO}{prompt}"));
         self.compactions.push(Compaction {
+            at: self.turns.len(),
             request,
             message: format!("{NOTE_INTRO}{note}"),
             until,
@@ -659,7 +714,7 @@ impl Turn {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn text(text: &str) -> Result<Event> {
@@ -681,6 +736,53 @@ mod tests {
             Item::Output(call) => format!("{}: {}", call.id, call.result()),
         });
         sent.collect()
+    }
+
+    impl Chat {
+        /// Everything about it that matters, to compare.
+        pub fn overview(&self) -> (Vec<String>, u32, usize) {
+            (sent(self), self.used, self.turns.len())
+        }
+    }
+
+    /// A chat with tool use, a compaction and a turn after it.
+    pub fn chat_with_note() -> Chat {
+        let mut chat = Chat::new();
+        chat.model = Some(Model {
+            provider: Provider::Server,
+            id: "m".into(),
+            name: "m".into(),
+            context_len: Some(32_768),
+            efforts: vec![Effort::Off, Effort::High],
+        });
+        let done = || {
+            Ok(Event::Done {
+                input_tokens: 500,
+                output_tokens: 50,
+                reasoning_tokens: Some(20),
+                cut_off: false,
+            })
+        };
+        chat.ask(prompt("first")).unwrap();
+        chat.receive(Ok(Event::Thinking("hm".into())));
+        let call = Call::new("a".into(), "read".into(), "{}".into());
+        chat.receive(Ok(Event::Call(call)));
+        chat.receive(done());
+        let output = Output {
+            text: "A".into(),
+            summary: "1 line".into(),
+            failed: false,
+            took: Duration::from_millis(3),
+        };
+        chat.called(0, Report::Done(output));
+        chat.ask(Input::Results).unwrap();
+        chat.receive(text("one"));
+        chat.receive(done());
+        chat.compacted("the note", 1);
+        chat.ask(prompt("second")).unwrap();
+        chat.receive(text("two"));
+        chat.receive(done());
+        chat
     }
 
     #[test]

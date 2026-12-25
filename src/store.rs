@@ -9,11 +9,29 @@ use std::path::{Path, PathBuf};
 
 /// Where the file `name` belongs: `~/.config/ferrite`.
 pub fn path(name: &str) -> Result<PathBuf> {
+    #[cfg(test)]
+    let config = std::env::temp_dir().join(format!("ferrite-test-{}", std::process::id()));
+    #[cfg(not(test))]
     let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
     };
     Ok(config.join("ferrite").join(name))
+}
+
+/// The folder `name` next to those files, made if need be.
+pub fn folder(name: &str) -> Result<PathBuf> {
+    let folder = path(name)?;
+    make_folder(&folder)?;
+    Ok(folder)
+}
+
+fn make_folder(folder: &Path) -> Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .with_context(|| format!("cannot make {}", folder.display()))
 }
 
 /// Reads a JSON file. A missing one gives the default.
@@ -46,7 +64,7 @@ pub fn lock(path: &Path) -> Result<File> {
 
 fn create(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        make_folder(dir)?;
     }
     OpenOptions::new()
         .write(true)

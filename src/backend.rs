@@ -30,7 +30,8 @@ pub struct Model {
 }
 
 /// How much the model reasons before it answers.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Effort {
     /// The model rates each message and picks low, high or max.
     Auto,
@@ -94,19 +95,20 @@ pub enum Item<'a> {
 }
 
 /// The model's use of a tool.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Call {
     pub id: String,
     pub name: String,
     /// JSON, as the model wrote it.
     pub arguments: String,
     /// The end of its output while it runs.
+    #[serde(skip)]
     pub live: String,
     /// Once it has run.
     pub output: Option<Output>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Output {
     /// What the model gets to see.
     pub text: String,
@@ -182,14 +184,13 @@ pub struct Catalog {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Settings {
     pub model: Option<(Provider, String)>,
-    /// Whether to suggest the next message. Unless the user has said so, only
-    /// where the extra requests cost nothing.
+    /// Whether to suggest the next message; yes if never set.
     pub suggest: Option<bool>,
 }
 
 impl Settings {
-    pub fn suggests(&self, model: &Model) -> bool {
-        self.suggest.unwrap_or(model.provider == Provider::Server)
+    pub fn suggests(&self) -> bool {
+        self.suggest.unwrap_or(true)
     }
 }
 

@@ -6,13 +6,16 @@
 
 use crate::auth::SignedIn;
 use crate::backend::{Backends, Call, Catalog, Effort, Event, Provider, Settings, TooLong};
-use crate::chat::{Chat, Compaction, Input as ChatInput, Phase, Turn};
+use crate::chat::{Chat, Compaction, Input as ChatInput, Phase, Seen, Step, Turn};
 use crate::compact::Compact;
 use crate::composer::Composer;
 use crate::responses::USAGE_URL;
+use crate::resume::{self, Outcome, Resume};
+use crate::session::{self, Session as Saved};
 use crate::tools::{self, Report};
 use crate::{SETTINGS, store, suggest};
 use anyhow::Result;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,12 +32,21 @@ const EDITOR: &str = "dock.stack.composer.line.editor";
 const PICKER_LIST: &str = "layer.picker.list";
 const MODEL_CHIP: &str = "dock.stack.composer.bar.model";
 const HELP: &str = "**/model** choose a model · **/login** use your ChatGPT plan · **/logout**\n\n\
-    **/new** new conversation · **/compact** shorten a long one\n\n\
+    **/new** new conversation · **/resume** go on with an earlier one · **/compact** shorten a long one\n\n\
     **/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit\n\n\
     **⇧⇥** next effort level · **⇧⏎** new line · **↑** earlier messages · **esc** stop a reply";
 
+/// Which chat to start with.
+pub enum Start {
+    New,
+    /// The last one in this folder.
+    Continue,
+    /// One the user picks.
+    Resume,
+}
+
 #[derive(Clone)]
-enum Msg {
+pub enum Msg {
     Edit(Edit),
     Undo,
     Send(String),
@@ -44,6 +56,8 @@ enum Msg {
     ClosePicker,
     /// A row of the model picker.
     Pick(usize),
+    /// In the list of earlier chats.
+    Resume(resume::Do),
     /// The composer's buttons.
     SendDraft,
     Stop,
@@ -63,6 +77,14 @@ struct App<'a> {
     account: Option<String>,
     /// The open model picker's marked row.
     picker: Option<usize>,
+    /// Where the chat is saved.
+    saved: Saved,
+    /// Saving failed, and the user knows.
+    unsaved: bool,
+    /// The open list of earlier chats.
+    resume: Option<Resume>,
+    /// The chat's title on its way.
+    titling: Option<AbortHandle>,
     /// A guess at the next message, offered while the composer is empty.
     suggestion: Option<String>,
     /// The guess on its way.
@@ -84,10 +106,8 @@ struct App<'a> {
     /// Finished turns as rendered. Clones share their content, so Tern's diff
     /// skips them however long the conversation gets.
     finished: Vec<Node<Msg>>,
-    /// How many turns `finished` holds.
-    settled: usize,
-    /// How many compactions `finished` shows.
-    dividers: usize,
+    /// What `finished` holds.
+    drawn: Seen,
 }
 
 /// Something that finished in the background.
@@ -98,6 +118,7 @@ enum Job {
     Login(Result<SignedIn>),
     Logout(Result<bool>),
     Suggested(Option<String>),
+    Titled(Option<String>),
     /// News of one of the live turn's tool calls.
     Called(usize, Report),
     /// The note that replaces the older part of the chat.
@@ -144,6 +165,7 @@ pub fn run(
     chat: Chat,
     wanted: Option<String>,
     settings: Settings,
+    start: Start,
 ) -> Result<bool> {
     let options = Options::new()
         .app("ferrite")
@@ -171,6 +193,10 @@ pub fn run(
         settings,
         account: None,
         picker: None,
+        saved: Saved::default(),
+        unsaved: false,
+        resume: None,
+        titling: None,
         suggestion: None,
         suggesting: None,
         login: None,
@@ -184,9 +210,13 @@ pub fn run(
         resent: false,
         waker: session.waker().expect("a real terminal has a waker"),
         finished: Vec::new(),
-        settled: 0,
-        dividers: 0,
+        drawn: Seen::default(),
     };
+    match start {
+        Start::New => {}
+        Start::Continue => app.continue_last(),
+        Start::Resume => app.open_resume(),
+    }
     app.load_catalog();
     session.render(surface, app.view())?;
     session.focus(surface, Some(EDITOR))?;
@@ -211,6 +241,10 @@ pub fn run(
                 },
                 Msg::ClosePicker => app.picker = None,
                 Msg::Pick(row) => app.pick(row),
+                Msg::Resume(action) => {
+                    let outcome = app.resume.as_mut().map(|resume| resume.act(action));
+                    app.resumed(outcome);
+                }
                 Msg::Stop => app.stop(),
                 Msg::SendDraft => {
                     if !app.send_draft() {
@@ -227,8 +261,11 @@ pub fn run(
             Some(Input::Event(_) | Input::Clipboard(_)) => continue,
             None => {}
         }
+        app.save();
         session.render(surface, app.view())?;
     }
+    app.stop();
+    app.save();
     session.close()?;
     Ok(true)
 }
@@ -277,28 +314,133 @@ impl App<'_> {
             {
                 self.compact(plan, None);
             } else {
-                self.suggest();
+                self.follow_up();
             }
+        }
+    }
+
+    /// Uses the pause after a reply.
+    fn follow_up(&mut self) {
+        self.suggest();
+        if self.saved.title.is_none() && self.titling.is_none() {
+            self.titling = self.ask_aside(session::TITLE_PROMPT, Job::Titled);
         }
     }
 
     /// Asks the model what the user might say next.
     fn suggest(&mut self) {
-        let model = self.chat.model.as_ref();
-        if !self.composer.text().is_empty()
-            || !model.is_some_and(|model| self.settings.suggests(model))
-        {
-            return;
+        if self.settings.suggests() && self.composer.text().is_empty() {
+            self.suggesting = self.ask_aside(&suggest::prompt(), Job::Suggested);
         }
-        let Some((provider, body)) = self.chat.suggestion() else {
-            return;
-        };
+    }
+
+    /// Asks the model for one line about the chat.
+    fn ask_aside(&self, question: &str, done: fn(Option<String>) -> Job) -> Option<AbortHandle> {
+        let (provider, body) = self.chat.aside(question)?;
         let backends = self.backends.clone();
-        self.suggesting = Some(self.spawn(async move {
+        Some(self.spawn(async move {
             // Nobody asked for this, so nobody needs to hear that it failed.
             let reply = async { backends.stream(provider, &body).await?.text().await }.await;
-            Job::Suggested(reply.ok().and_then(|(text, _)| suggest::parse(&text)))
-        }));
+            done(reply.ok().and_then(|(text, _)| suggest::parse(&text)))
+        }))
+    }
+
+    fn save(&mut self) {
+        if !self.unsaved
+            && let Err(error) = self.saved.save(&self.chat)
+        {
+            self.not_saved(&error);
+        }
+    }
+
+    fn not_saved(&mut self, error: &anyhow::Error) {
+        self.unsaved = true;
+        self.notice = Some(format!("This chat is not being saved: {error:#}"));
+    }
+
+    /// Leaves the chat, which stays on disk, for an empty one.
+    fn leave_chat(&mut self) {
+        self.stop();
+        self.save();
+        self.drop_suggestion();
+        if let Some(titling) = self.titling.take() {
+            titling.abort();
+        }
+        self.saved = Saved::default();
+        self.unsaved = false;
+        self.chat.clear();
+        self.finished.clear();
+        self.drawn = Seen::default();
+    }
+
+    fn open_resume(&mut self) {
+        match Resume::new(self.saved.path()) {
+            Ok(resume) => self.resume = Some(resume),
+            Err(error) => self.notice = Some(format!("Could not list the chats: {error:#}")),
+        }
+    }
+
+    fn resumed(&mut self, outcome: Option<Result<Outcome>>) {
+        match outcome {
+            None | Some(Ok(Outcome::Stay)) => {}
+            Some(Ok(Outcome::Close)) => self.resume = None,
+            Some(Ok(Outcome::Open(path))) => {
+                self.resume = None;
+                if self.saved.path() != Some(&path) {
+                    self.open_chat(&path);
+                }
+            }
+            Some(Err(error)) => {
+                self.resume = None;
+                self.notice = Some(format!("Could not do that: {error:#}"));
+            }
+        }
+    }
+
+    fn continue_last(&mut self) {
+        let folder = std::env::current_dir().ok();
+        let chats = session::list().unwrap_or_default();
+        match chats
+            .iter()
+            .find(|chat| Some(&chat.folder) == folder.as_ref())
+        {
+            Some(chat) => self.open_chat(&chat.path),
+            None => self.notice = Some("There is no earlier chat in this folder.".to_owned()),
+        }
+    }
+
+    /// Goes on with a saved chat, in its folder and with its model.
+    fn open_chat(&mut self, path: &Path) {
+        let loaded = match session::open(path) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.notice = Some(format!("Could not open the chat: {error:#}"));
+                return;
+            }
+        };
+        self.leave_chat();
+        self.notice = None;
+        if std::env::current_dir().ok().as_ref() != Some(&loaded.folder) {
+            let folder = resume::short_path(&loaded.folder);
+            self.notice = Some(match std::env::set_current_dir(&loaded.folder) {
+                Ok(()) => format!("Now working in {folder}, where this chat was."),
+                Err(_) => format!("This chat was in {folder}, which is gone."),
+            });
+        }
+        if let Some((provider, id)) = loaded.model() {
+            let mut models = self.catalog.models.iter();
+            let model = models.find(|model| model.provider == *provider && model.id == *id);
+            if let Some(model) = model {
+                self.chat.model = Some(model.clone());
+            } else if self.chat.model.is_none() && self.wanted.is_none() {
+                // The models are still loading. Only for this run.
+                self.settings.model = Some((*provider, id.clone()));
+            }
+        }
+        self.saved = loaded.session;
+        self.chat
+            .restore(loaded.turns, loaded.compactions, loaded.used);
+        self.suggest();
     }
 
     fn drop_suggestion(&mut self) {
@@ -347,7 +489,7 @@ impl App<'_> {
         }
         match next {
             Some(input) => self.send(input),
-            None => self.suggest(),
+            None => self.follow_up(),
         }
     }
 
@@ -402,6 +544,14 @@ impl App<'_> {
                     // Nothing here means the user was faster.
                     if self.suggesting.take().is_some() {
                         self.suggestion = guess;
+                    }
+                }
+                Job::Titled(title) => {
+                    if self.titling.take().is_some()
+                        && let Some(title) = title
+                        && let Err(error) = self.saved.set_title(title)
+                    {
+                        self.not_saved(&error);
                     }
                 }
                 Job::Called(index, report) => {
@@ -534,10 +684,9 @@ impl App<'_> {
         self.remember(|settings| settings.model = last.clone());
     }
 
-    /// Turns suggestions on or off for all models.
+    /// Turns suggestions on or off.
     fn toggle_suggestions(&mut self) {
-        let model = self.chat.model.as_ref();
-        let on = !model.is_some_and(|model| self.settings.suggests(model));
+        let on = !self.settings.suggests();
         self.notice = Some(if on {
             "Suggestions are on: a guess at your next message after each reply. **⇥** takes it."
                 .to_owned()
@@ -584,6 +733,11 @@ impl App<'_> {
 
     /// Handles a key. Returns `false` to quit.
     fn key(&mut self, key: &Key) -> bool {
+        if let Some(resume) = &mut self.resume {
+            let outcome = resume.key(key);
+            self.resumed(Some(outcome));
+            return true;
+        }
         if self.picker_key(key) {
             return true;
         }
@@ -657,12 +811,8 @@ impl App<'_> {
         match text.split_once(' ').unwrap_or((text, "")) {
             ("/quit" | "/exit", "") => return false,
             ("/help", "") => self.notice = Some(HELP.to_owned()),
-            ("/new", "") => {
-                self.chat.clear();
-                self.finished.clear();
-                self.settled = 0;
-                self.dividers = 0;
-            }
+            ("/new", "") => self.leave_chat(),
+            ("/resume", "") => self.open_resume(),
             ("/compact", "") => match self.chat.compact(false) {
                 Ok(plan) => self.compact(plan, None),
                 Err(error) => self.notice = Some(format!("Nothing done: {error}.")),
@@ -750,17 +900,13 @@ impl App<'_> {
     }
 
     fn view(&mut self) -> View<Msg> {
-        let done = self.chat.turns.len() - usize::from(self.chat.is_live());
-        for index in self.settled..done {
-            self.finished
-                .extend(turn_view(index, &self.chat.turns[index]));
+        while let Some(step) = self.chat.next_step(&mut self.drawn) {
+            match step {
+                Step::Turn(index, turn) => self.finished.extend(turn_view(index, turn)),
+                Step::Compaction(index, made) => self.finished.push(compaction_view(index, made)),
+            }
         }
-        self.settled = done;
-        // Compactions only happen between turns.
-        for (index, compaction) in self.chat.compactions.iter().enumerate().skip(self.dividers) {
-            self.finished.push(compaction_view(index, compaction));
-        }
-        self.dividers = self.chat.compactions.len();
+        let done = self.drawn.turns;
         let mut transcript = self.finished.clone();
         if let Some(turn) = self.chat.turns.get(done) {
             transcript.extend(turn_view(done, turn));
@@ -775,6 +921,9 @@ impl App<'_> {
         let view = View::new()
             .main(ui::col().children(transcript))
             .dock(nodes![ui::col().key("stack").children(self.dock())]);
+        if let Some(resume) = &self.resume {
+            return view.layer(ui::col().child(resume.view()));
+        }
         match self.picker {
             Some(row) => view.layer(ui::col().child(self.picker_view(row))),
             None => view,
@@ -849,7 +998,7 @@ impl App<'_> {
         let busy = self.is_busy();
         let mut dock = Vec::with_capacity(4);
         if self.compacting.is_some() {
-            let key = format!("compacting{}", self.dividers);
+            let key = format!("compacting{}", self.chat.compactions.len());
             dock.push(working_view(key, "Compacting the chat"));
         } else if busy {
             let key = format!("working{}", self.chat.turns.len());

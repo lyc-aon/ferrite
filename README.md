@@ -14,7 +14,8 @@ A small, experimental agent harness in Rust, drawn natively in the [Tern](https:
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
-- **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. On by default for local models only, as each guess is an extra request.
+- **Saved chats.** `/resume` lists them, with a title the model gives each one.
+- **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request; `/suggest` turns them off.
 - **Effort levels** that match what each model really has, plus `auto`, where the model first rates how hard the question is.
 
 ## Install
@@ -33,6 +34,7 @@ ln -s "$PWD/target/release/ferrite" ~/.local/bin/ferrite   # or any folder on yo
 ```sh
 ferrite                          # chat, in Tern
 ferrite "What does this do?"     # one answer, in any terminal
+ferrite -c                       # go on with the last chat in this folder
 ferrite --url http://HOST:PORT   # another model server
 ```
 
@@ -45,6 +47,7 @@ The model server defaults to `http://127.0.0.1:30000`. For OpenAI, type `/login`
 | `/compact` | shorten a long chat now |
 | `/suggest` | suggested messages on or off |
 | `/new` | start over |
+| `/resume` | go on with an earlier chat |
 | `/login`, `/logout` | your ChatGPT plan |
 | `/help`, `/quit` | |
 
@@ -53,8 +56,7 @@ Esc stops a reply or a command.
 ## Good to know
 
 - What the model reads, and what its commands print, goes to whichever model you picked.
-- Your ChatGPT sign-in is kept in `~/.config/ferrite`, readable only by you.
-- Chats are not saved yet.
+- Your ChatGPT sign-in and your chats, including what the model read, are kept in `~/.config/ferrite`, readable only by you.
 
 ## Tests
 
