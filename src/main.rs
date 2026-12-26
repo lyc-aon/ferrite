@@ -13,10 +13,12 @@ mod shell;
 mod sse;
 mod store;
 mod suggest;
+mod tern;
 mod tools;
+mod tui;
 
 use anyhow::{Context, Result, bail};
-use app::Start;
+use app::{App, Start};
 use backend::{Backends, Event, Settings};
 use chat::{Chat, Input, Phase};
 use std::cell::RefCell;
@@ -29,15 +31,14 @@ const OPENAI_API: &str = "https://api.openai.com/v1";
 const OPENAI_ISSUER: &str = "https://auth.openai.com";
 
 const HELP: &str = "\
-ferrite: chat with a model, in Tern
+ferrite: chat with a model, in Tern or any other terminal
 
 Uses an Anthropic-compatible model server, and OpenAI on your ChatGPT plan
 once you type /login in the chat.
 
 usage: ferrite [options] [prompt...]
 
-Without a prompt, opens a chat (in the Tern terminal). With one, prints the
-reply and exits (in any terminal).
+Without a prompt, opens a chat. With one, prints the reply and exits.
 
 options:
   -c, --continue   go on with the last chat in this folder
@@ -47,6 +48,7 @@ options:
   --system TEXT    system prompt, instead of ferrite's own
   --effort LEVEL   how hard to think: auto, off, low, medium, high (default),
                    xhigh or max, as far as the model has them
+  --tui            draw the chat as text, even in Tern
   -h, --help       show this help
 
 FERRITE_API_KEY is sent as x-api-key when set.
@@ -60,6 +62,7 @@ struct Options {
     model: Option<String>,
     system: Option<String>,
     effort: Option<String>,
+    tui: bool,
     prompt: String,
 }
 
@@ -72,6 +75,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>>
         model: env("FERRITE_MODEL"),
         system: None,
         effort: None,
+        tui: false,
         prompt: String::new(),
     };
     while let Some(arg) = args.next() {
@@ -83,6 +87,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>>
             "--model" => options.model = Some(value()?),
             "--system" => options.system = Some(value()?),
             "--effort" => options.effort = Some(value()?),
+            "--tui" => options.tui = true,
             "-h" | "--help" => return Ok(None),
             flag if flag.starts_with('-') => bail!("unknown option {flag} (see --help)"),
             _ => {
@@ -145,17 +150,25 @@ fn main() -> Result<()> {
     if let Some(effort) = &options.effort {
         chat.set_effort(effort)?;
     }
-    if !app::run(
-        &runtime,
-        backends,
-        chat,
-        options.model,
-        settings,
-        options.start,
-    )? {
-        bail!("the chat needs the Tern terminal; `ferrite \"a question\"` works anywhere");
+    let window = if options.tui {
+        None
+    } else {
+        tern::Window::open()?
+    };
+    let app = |waker| {
+        let (model, start) = (options.model, options.start);
+        App::new(&runtime, backends, chat, model, settings, start, waker)
+    };
+    if let Some(window) = window {
+        let app = app(window.waker());
+        window.run(app)
+    } else if tern_sdk::term::is_tty() {
+        let screen = tui::Screen::open()?;
+        let app = app(screen.waker());
+        screen.run(app)
+    } else {
+        bail!("the chat needs a terminal; `ferrite \"a question\"` works anywhere");
     }
-    Ok(())
 }
 
 fn system_prompt() -> String {

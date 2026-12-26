@@ -1,5 +1,5 @@
-//! The message being written. Tern draws the field and handles selection; the
-//! text, caret, undo and history live here.
+//! The message being written: its text, caret, undo and history. Tern draws the
+//! field and handles selection itself; elsewhere `tui` does the drawing.
 
 use std::mem;
 use tern_sdk::{Key, wire::Edit};
@@ -27,6 +27,16 @@ impl Composer {
     /// The caret in UTF-16 units, as Tern counts.
     pub fn cursor(&self) -> usize {
         self.text[..self.cursor].encode_utf16().count()
+    }
+
+    /// The caret as a byte offset.
+    pub fn caret(&self) -> usize {
+        self.cursor
+    }
+
+    /// Moves the caret to a byte offset, which must be between characters.
+    pub fn put_caret(&mut self, at: usize) {
+        self.move_to(at);
     }
 
     /// Empties the field and returns the message, remembering it.

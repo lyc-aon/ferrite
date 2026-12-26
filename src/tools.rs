@@ -125,6 +125,21 @@ fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
     serde_json::from_str(&call.arguments).context("bad arguments")
 }
 
+/// What a call does, for the user, and what it does it to.
+pub fn describe(call: &Call) -> (&str, String) {
+    let (title, argument) = match call.name.as_str() {
+        "read" => ("Read", "path"),
+        "bash" => ("Run", "command"),
+        name => (name, ""),
+    };
+    // Shown as written if it is not what it should be.
+    let target = serde_json::from_str::<Value>(&call.arguments)
+        .ok()
+        .and_then(|arguments| Some(arguments[argument].as_str()?.to_owned()))
+        .unwrap_or_else(|| call.arguments.clone());
+    (title, target)
+}
+
 #[derive(Deserialize)]
 struct Read {
     path: String,

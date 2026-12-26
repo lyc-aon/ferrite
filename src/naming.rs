@@ -155,6 +155,11 @@ fn code_and_title(name: &str) -> Option<&str> {
     is_code(label.split_once(": ")?.0).then_some(label)
 }
 
+/// `name` for where its icon may not show: other terminals need a Nerd Font.
+pub fn without_icon(name: &str) -> &str {
+    code_and_title(name).unwrap_or(name)
+}
+
 fn is_code(code: &str) -> bool {
     let fits = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
     (1..=MAX_CODE).contains(&code.len()) && code.bytes().all(fits)

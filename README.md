@@ -1,6 +1,6 @@
 # ferrite
 
-A small, experimental agent harness in Rust, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal. It talks to local models and to OpenAI models on your ChatGPT plan.
+A small, experimental agent harness in Rust, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal and as text in any other. It talks to local models and to OpenAI models on your ChatGPT plan.
 
 ![ferrite reading its own source to explain how compaction works](docs/chat.png)
 
@@ -14,13 +14,13 @@ A small, experimental agent harness in Rust, drawn natively in the [Tern](https:
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
-- **Saved chats.** `/resume` lists them. Each gets a name and an icon from a model, which also show on the tab: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
+- **Saved chats.** `/resume` lists them. Each gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
 - **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request; `/suggest` turns them off.
 - **Effort levels** that match what each model really has, plus `auto`, where the model first rates how hard the question is.
 
 ## Install
 
-You need Rust 1.101 or newer, and Tern for the chat window.
+You need Rust 1.101 or newer. The chat looks best in Tern, but works in any modern terminal on macOS and Linux.
 
 ```sh
 git clone https://github.com/lyc-aon/ferrite
@@ -32,8 +32,9 @@ ln -s "$PWD/target/release/ferrite" ~/.local/bin/ferrite   # or any folder on yo
 ## Use
 
 ```sh
-ferrite                          # chat, in Tern
-ferrite "What does this do?"     # one answer, in any terminal
+ferrite                          # chat
+ferrite --tui                    # chat drawn as text, even in Tern
+ferrite "What does this do?"     # one answer
 ferrite -c                       # go on with the last chat in this folder
 ferrite --url http://HOST:PORT   # another model server
 ```
@@ -42,7 +43,7 @@ The model server defaults to `http://127.0.0.1:30000`. For OpenAI, type `/login`
 
 | Command | |
 |---|---|
-| `/model` | choose a model |
+| `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
 | `/compact` | shorten a long chat now |
 | `/suggest` | suggested messages on or off |
@@ -53,6 +54,16 @@ The model server defaults to `http://127.0.0.1:30000`. For OpenAI, type `/login`
 | `/help`, `/quit` | |
 
 Esc stops a reply or a command.
+
+Outside Tern, the chat fills the terminal and works with keys and the mouse:
+
+| Key | |
+|---|---|
+| PgUp, PgDn, wheel | scroll |
+| ^O | unfold all reasoning and output; a click unfolds one part |
+| ⌥⏎ | new line, where the terminal does not pass on ⇧⏎ |
+| ^Z | undo typing |
+| ⇧ drag | select text, in most terminals |
 
 ## Good to know
 
