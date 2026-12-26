@@ -1,0 +1,221 @@
+Screen {
+    align: center top;
+}
+
+#page {
+    max-width: 114;
+    padding: 0 1;
+}
+
+/* The conversation */
+
+#transcript, #welcome {
+    height: 1fr;
+}
+
+#transcript {
+    display: none;
+}
+
+#transcript, #notice, .dialog OptionList {
+    scrollbar-size-vertical: 1;
+    scrollbar-color: ansi_bright_black;
+    scrollbar-color-hover: ansi_white;
+    scrollbar-color-active: ansi_white;
+    scrollbar-background: ansi_default;
+    scrollbar-background-hover: ansi_default;
+    scrollbar-background-active: ansi_default;
+}
+
+#turns, #welcome {
+    padding: 1 1 0 2;
+}
+
+#turns {
+    height: auto;
+    min-height: 100%;
+}
+
+#earlier {
+    display: none;
+    text-style: dim;
+    margin-bottom: 1;
+}
+
+TurnView, Fold {
+    height: auto;
+}
+
+.prompt {
+    border-left: heavy $secondary;
+    padding-left: 1;
+    margin-bottom: 1;
+}
+
+.answer, .thoughts, .output {
+    background: transparent;
+    margin: 0;
+    padding: 0;
+}
+
+.answer {
+    margin-top: 1;
+}
+
+.thoughts {
+    margin-left: 2;
+    text-style: dim italic;
+}
+
+.output {
+    border-left: solid $foreground 40%;
+    margin-left: 2;
+    padding-left: 1;
+}
+
+.ending {
+    margin: 1 0;
+}
+
+Markdown MarkdownHeader, Markdown MarkdownFence, Markdown MarkdownTable {
+    margin: 0 0 1 0;
+}
+
+/* The composer and what is around it */
+
+#dock {
+    height: auto;
+}
+
+#status {
+    height: 1;
+    padding: 0 2;
+}
+
+#notice {
+    display: none;
+    height: auto;
+    max-height: 40vh;
+    overflow-y: auto;
+    background: transparent;
+    padding: 0 2;
+    margin: 0;
+}
+
+#context {
+    height: 1;
+    padding: 0 1;
+}
+
+#field {
+    height: auto;
+    padding: 0 1;
+}
+
+Composer, Composer:focus {
+    height: auto;
+    max-height: 33vh;
+    border: none;
+    padding: 0 1;
+    background: transparent;
+}
+
+Composer .text-area--placeholder {
+    text-style: dim;
+}
+
+#bar {
+    height: 1;
+    padding: 0 1;
+}
+
+#bar Static {
+    width: auto;
+    margin-right: 2;
+}
+
+#model {
+    text-style: bold;
+}
+
+#effort {
+    color: $secondary;
+}
+
+#plan {
+    text-style: dim;
+}
+
+#bar #speed {
+    width: 1fr;
+    text-align: right;
+    text-style: dim;
+}
+
+#bar #submit {
+    margin-right: 0;
+    text-style: dim;
+}
+
+#bar #submit.stop {
+    color: $error;
+    text-style: none;
+}
+
+/* Dialogs */
+
+ModelDialog {
+    align: left bottom;
+    background: transparent;
+}
+
+ChatDialog {
+    align: center middle;
+    background: transparent;
+}
+
+.dialog {
+    border: round $foreground 60%;
+    background: $background;
+    height: auto;
+    padding: 0 1;
+}
+
+.dialog.deleting {
+    border: round $error;
+}
+
+.dialog OptionList, .dialog OptionList:focus {
+    height: auto;
+    border: none;
+    padding: 0;
+    background: transparent;
+}
+
+.dialog OptionList > .option-list--option-highlighted {
+    text-style: reverse;
+}
+
+#models {
+    width: 64;
+    max-width: 100%;
+}
+
+#models OptionList {
+    max-height: 16;
+}
+
+#problems {
+    text-style: dim;
+}
+
+#chats {
+    width: 100;
+    max-width: 96%;
+    max-height: 80%;
+}
+
+#query {
+    margin-bottom: 1;
+    background: transparent;
+}

@@ -1,0 +1,148 @@
+"""The agent loop against a model server that is a function."""
+
+import asyncio
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from conftest import STOP, TOO_LONG, Serve, call, events, make_model, text, thinking, usage
+
+from ferrite.agent import Agent
+from ferrite.chat import Chat, Failed, Phase, Prompt
+from ferrite.models import Effort, Json, Output
+
+
+def last(body: Json) -> Json:
+    """The last block of the last message."""
+    return body["messages"][-1]["content"][-1]
+
+
+async def test_it_uses_tools_until_the_model_is_done(serve: Serve, tmp_path: Path):
+    (tmp_path / "a.txt").write_text("the secret is 42")
+
+    def answer(body: Json) -> str:
+        block = last(body)
+        if block["type"] == "text":
+            read = call("c1", "read", {"path": str(tmp_path / "a.txt")})
+            shell = call("c2", "bash", {"command": "exit 3"})
+            return events(*usage(10), thinking("hm"), *read, *shell, STOP)
+        results = body["messages"][-1]["content"]
+        assert [result["is_error"] for result in results] == [False, True]
+        assert "exit code 3" in results[1]["content"]
+        return events(*usage(20), text(f"It says: {results[0]['content']}"), STOP)
+
+    chat = Chat(model=make_model())
+    await Agent(serve(answer), chat).run(Prompt(prompt="read it"))
+    assert [turn.phase for turn in chat.turns] == [Phase.DONE, Phase.DONE]
+    assert chat.turns[0].calls[0].output is not None
+    assert chat.turns[0].thought_for is not None
+    assert "the secret is 42" in chat.turns[1].answer
+
+
+async def test_automatic_effort_is_picked_once_per_task(serve: Serve):
+    efforts: list[object] = []
+
+    def answer(body: Json) -> str:
+        if body["max_tokens"] == 8:
+            return events(text("low"), STOP)
+        efforts.append(body["output_config"]["effort"])
+        if last(body)["type"] == "text":
+            return events(*call("c", "bash", {"command": "true"}), STOP)
+        return events(text("done"), STOP)
+
+    model = make_model(efforts=(Effort.OFF, Effort.LOW, Effort.HIGH))
+    chat = Chat(model=model, wanted=Effort.AUTO)
+    await Agent(serve(answer), chat).run(Prompt(prompt="hi"))
+    assert efforts == ["low", "low"]
+    assert [turn.picked for turn in chat.turns] == [Effort.LOW, Effort.LOW]
+
+
+async def test_a_chat_that_no_longer_fits_is_compacted_and_sent_again(serve: Serve):
+    refused = False
+
+    def answer(body: Json) -> httpx.Response | str:
+        nonlocal refused
+        asked = last(body)["text"]
+        if "note" in asked:
+            return events(text("the note"), STOP)
+        if asked == "again" and not refused:
+            refused = True
+            return httpx.Response(400, json={"error": {"message": TOO_LONG}})
+        return events(*usage(5_000), text(asked * 2_000), STOP)
+
+    chat = Chat(model=make_model())
+    agent = Agent(serve(answer), chat)
+    for asked in ("one", "two", "again"):
+        await agent.run(Prompt(prompt=asked))
+    assert len(chat.compactions) == 1
+    assert [turn.prompt for turn in chat.turns] == ["one", "two", "again"]
+    assert chat.turns[-1].phase == Phase.DONE
+
+
+async def test_a_message_that_can_never_fit_comes_back(serve: Serve):
+    problems: list[str] = []
+
+    def answer(body: Json) -> httpx.Response | str:
+        if last(body)["text"].startswith("fits"):
+            return events(*usage(5_000), text("x" * 6_000), STOP)
+        return httpx.Response(400, json={"error": {"message": TOO_LONG}})
+
+    chat = Chat(model=make_model())
+    agent = Agent(serve(answer), chat, on_problem=problems.append)
+    await agent.run(Prompt(prompt="does not fit"))
+    # Nothing to shorten yet, so it just fails.
+    assert chat.turns[-1].phase == Failed(failed=TOO_LONG)
+    for _ in range(2):
+        await agent.run(Prompt(prompt="fits"))
+    await agent.run(Prompt(prompt="does not fit"))
+    assert problems
+    assert "Could not compact" in problems[0]
+    assert chat.live is None
+    assert agent.stop() == "does not fit"
+
+
+async def test_a_prompt_left_during_a_compaction_is_sent_afterwards(serve: Serve):
+    chat = Chat(model=make_model())
+    noted = asyncio.Event()
+
+    def answer(body: Json) -> str:
+        asked = last(body)["text"]
+        if "note" in asked:
+            agent.waiting = Prompt(prompt="meanwhile")
+            noted.set()
+            return events(text("the note"), STOP)
+        return events(*usage(5_000), text("x" * 6_000), STOP)
+
+    agent = Agent(serve(answer), chat)
+    for _ in range(2):
+        await agent.run(Prompt(prompt="hello"))
+    await agent.compact(chat.plan_compaction())
+    assert noted.is_set()
+    assert chat.turns[-1].prompt == "meanwhile"
+    assert chat.turns[-1].phase == Phase.DONE
+    assert not agent.compacting
+
+
+async def test_cancelling_stops_the_command_too(serve: Serve, tmp_path: Path):
+    mark = tmp_path / "mark"
+    slow = f"echo started; sleep 1; touch {mark}"
+    backends = serve(lambda _: events(*call("c", "bash", {"command": slow}), STOP))
+    chat = Chat(model=make_model())
+    agent = Agent(backends, chat)
+    task = asyncio.create_task(agent.run(Prompt(prompt="go")))
+    began = time.monotonic()
+    while not (chat.pending_calls and chat.pending_calls[0].live):
+        await asyncio.sleep(0.01)
+        assert time.monotonic() - began < 5
+    task.cancel()
+    assert agent.stop() is None
+    assert chat.turns[-1].phase == Phase.STOPPED
+    result = chat.turns[-1].calls[0].output
+    assert result == Output(
+        text="started\n[the user stopped this]", summary="stopped", failed=True, took=0
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(1.2)
+    assert not mark.exists()

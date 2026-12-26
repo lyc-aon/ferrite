@@ -1,0 +1,455 @@
+"""The chat window in Tern: this describes the transcript and composer as a tree,
+and Tern does layout, Markdown, folding and motion.
+
+The `omp.*` roles name parts Tern's chat styles know, so the window looks like
+omp's and follows the user's chat settings (style, width, folding).
+"""
+
+import asyncio
+import sys
+import time
+from pathlib import Path
+from typing import Self
+
+import tern_sdk
+from tern_sdk import Key, Node, Session, Surface, span, ui
+
+from ferrite import __version__
+from ferrite.app import App, Start, tokens
+from ferrite.backends.responses import USAGE_URL
+from ferrite.errors import FerriteError
+from ferrite.models import Provider
+from ferrite.tern.chats import Chats
+from ferrite.tern.composer import Composer, chord
+from ferrite.tern.transcript import Transcript
+
+_EDITOR = "dock.stack.composer.line.editor"
+_PICKER_LIST = "layer.picker.list"
+_MODEL_CHIP = "dock.stack.composer.bar.model"
+
+_FRAME = 1 / 60
+"""The least time between two frames, in seconds."""
+_FLUSH_AFTER = 0.06
+"""When the SDK has given up on the rest of an unfinished key."""
+
+
+class Window:
+    """The chat's surface in Tern."""
+
+    more_help = ""
+
+    @classmethod
+    def open(cls, app: App) -> Self | None:
+        """`None` if this is not Tern."""
+        session = tern_sdk.connect(
+            "ferrite", version=__version__, features=("edit", "undo", "send")
+        )
+        return cls(app, session) if session else None
+
+    def __init__(self, app: App, session: Session) -> None:
+        self._app = app
+        self._session = session
+        self._surface: Surface = session.open(
+            mode="inline", title="ferrite", chat=True, font="sans"
+        )
+        self._transcript = Transcript()
+        self._composer = Composer()
+        self._picker: int | None = None
+        """The marked row of the open list of models."""
+        self._chats: Chats | None = None
+        self._title: str | None = None
+        self._changed = asyncio.Event()
+        self._ended = asyncio.Event()
+
+    async def run(self, start: Start) -> None:
+        """Runs the chat until the user quits."""
+        loop = asyncio.get_running_loop()
+        with self._session:
+            self._app.start(self, start)
+            self._draw()
+            self._surface.focus(_EDITOR)
+            loop.add_reader(sys.stdin, self._read)
+            drawing = asyncio.create_task(self._keep_drawing())
+            try:
+                ended = asyncio.create_task(self._ended.wait())
+                # The drawing only ends by going wrong.
+                await asyncio.wait([ended, drawing], return_when=asyncio.FIRST_COMPLETED)
+                if drawing.done():
+                    drawing.result()
+            finally:
+                loop.remove_reader(sys.stdin)
+                drawing.cancel()
+                self._app.close()
+                # Gives the tab back to the shell.
+                self._session.write(b"\x1b]0;\x07")
+
+    # What the app asks of its view
+
+    @property
+    def draft(self) -> str:
+        return self._composer.text
+
+    def put_draft(self, text: str) -> None:
+        self._composer.insert(text)
+
+    def changed(self) -> None:
+        self._changed.set()
+
+    def show_models(self) -> None:
+        self._picker = self._row_in_use()
+
+    def show_chats(self) -> None:
+        try:
+            self._chats = Chats(
+                self._app.session.path, on_open=self._open_chat, on_close=self._close_chats
+            )
+        except (FerriteError, OSError) as error:
+            self._app.notice = f"Could not list the chats: {error}"
+
+    # Input
+
+    def _read(self) -> None:
+        """Deals with all there is. Handlers of nodes run in here too."""
+        while item := self._session.poll(0):
+            if isinstance(item, Key) and not self._key(item):
+                self._ended.set()
+        # At the end of input, the terminal is gone.
+        if self._session._eof:  # pyright: ignore[reportPrivateUsage]
+            self._ended.set()
+        # The Escape key looks like the start of a sequence until nothing follows.
+        asyncio.get_running_loop().call_later(_FLUSH_AFTER, self._flush)
+        self.changed()
+
+    def _flush(self) -> None:
+        if not self._session.closed and (item := self._session.poll(0)):
+            if isinstance(item, Key) and not self._key(item):
+                self._ended.set()
+            self.changed()
+
+    def _key(self, key: Key) -> bool:
+        """Returns `False` to quit."""
+        if self._chats:
+            try:
+                self._chats.key(key)
+            except FerriteError as error:
+                self._chats = None
+                self._app.notice = f"Could not do that: {error}"
+            return True
+        if self._picker is not None and self._picker_key(key, self._picker):
+            return True
+        app, composer = self._app, self._composer
+        match chord(key):
+            case "tab" | "right" if app.suggestion:
+                # Into the composer, to be sent or changed.
+                composer.insert(app.suggestion)
+            case "enter":
+                return self._send_draft()
+            case "ctrl+l":
+                app.choose_model()
+            case "shift+tab":
+                app.chat.cycle_effort()
+            case "escape" if app.interrupt():
+                pass
+            case "ctrl+c" if app.is_busy:
+                app.interrupt()
+            case "ctrl+c" if composer.text:
+                composer.clear()
+            case "ctrl+c" | "ctrl+d" if not composer.text:
+                return False
+            case _:
+                composer.key(key)
+        return True
+
+    def _picker_key(self, key: Key, row: int) -> bool:
+        """Returns whether the key was for the list of models."""
+        rows = max(len(self._app.catalog.models) + self._offers_sign_in(), 1)
+        match chord(key):
+            case "up":
+                self._picker = (row - 1) % rows
+            case "down":
+                self._picker = (row + 1) % rows
+            case "enter":
+                self._pick(row)
+            case name:
+                # Anything else goes on with the message.
+                self._picker = None
+                return name in ("escape", "ctrl+c")
+        return True
+
+    def _send_draft(self) -> bool:
+        """During a reply it stays put, ready to send afterwards. Returns
+        `False` to quit."""
+        if not self._app.can_send(self._composer.text):
+            return True
+        return self._app.send(self._composer.take())
+
+    def _send(self, text: str) -> None:
+        self._composer.remember(text)
+        if not self._app.submit(text):
+            self._ended.set()
+
+    def _click_send(self) -> None:
+        if not self._send_draft():
+            self._ended.set()
+
+    def _open_chat(self, path: Path) -> None:
+        self._chats = None
+        self._app.open_chat(path)
+
+    def _close_chats(self) -> None:
+        self._chats = None
+
+    # The list of models
+
+    def _offers_sign_in(self) -> bool:
+        """Whether signing in would add models."""
+        return self._app.account is None and not self._app.is_loading
+
+    def _row_in_use(self) -> int:
+        """The row of the chat's model."""
+        models = self._app.catalog.models
+        model = self._app.chat.model
+        return models.index(model) if model in models else 0
+
+    def _toggle_picker(self) -> None:
+        if self._picker is None:
+            self._app.choose_model()
+        else:
+            self._picker = None
+
+    def _close_picker(self) -> None:
+        self._picker = None
+
+    def _pick(self, row: int) -> None:
+        self._picker = None
+        models = self._app.catalog.models
+        if row < len(models):
+            self._app.pick_model(models[row])
+        elif self._offers_sign_in():
+            self._app.sign_in()
+
+    # Drawing
+
+    async def _keep_drawing(self) -> None:
+        while True:
+            await self._changed.wait()
+            self._changed.clear()
+            began = time.monotonic()
+            self._draw()
+            # A very long chat takes a while, which must not take all the time.
+            await asyncio.sleep(max(_FRAME, 2 * (time.monotonic() - began)))
+
+    def _draw(self) -> None:
+        app = self._app
+        layer = None
+        if self._chats:
+            layer = ui.col(self._chats.view())
+        elif self._picker is not None:
+            layer = ui.col(self._picker_view(self._picker))
+        self._surface.render(
+            main=ui.col(*self._transcript.nodes(app)),
+            dock=ui.col(ui.col(*self._dock(), key="stack")),
+            layer=layer,
+        )
+        if app.title != self._title:
+            self._title = app.title
+            self._session.write(f"\x1b]0;{app.title}\x07".encode())
+
+    def _picker_view(self, marked: int) -> Node:
+        """The models to choose from, over the composer's model chip."""
+        app = self._app
+        rows = [
+            ui.item(
+                model.name,
+                key=str(row),
+                detail="local server" if model.provider == Provider.SERVER else "ChatGPT plan",
+                value=tokens(model.context_len) if model.context_len is not None else None,
+                on_click=lambda _, row=row: self._pick(row),
+            )
+            for row, model in enumerate(app.catalog.models)
+        ]
+        if self._offers_sign_in():
+            row = len(rows)
+            rows.append(
+                ui.item(
+                    "Continue with ChatGPT",
+                    key=str(row),
+                    detail="use your plan's models",
+                    on_click=lambda _: self._pick(row),
+                )
+            )
+        problems = (
+            ui.text([span(problem, "muted")], key=f"problem{index}")
+            for index, problem in enumerate(app.catalog.problems)
+        )
+        return ui.overlay(
+            ui.list(
+                *rows,
+                key="list",
+                selected=f"{_PICKER_LIST}.{marked}",
+                empty="Looking for models…" if app.is_loading else "No models",
+            ),
+            *problems,
+            key="picker",
+            head="Model",
+            anchor={"node": _MODEL_CHIP, "side": "above"},
+            size="md",
+            actions={"outside": "close"},
+            on_action={"close": lambda _: self._close_picker()},
+        )
+
+    def _dock(self) -> list[Node]:
+        """The working line, a notice if there is one, and the composer."""
+        app = self._app
+        above: list[Node] = []
+        if app.agent.compacting:
+            key = f"compacting{len(app.chat.compactions)}"
+            above.append(_working(key, "Compacting the chat"))
+        elif app.is_busy:
+            above.append(_working(f"working{len(app.chat.turns)}", "Working"))
+        if app.notice:
+            above.append(ui.md(app.notice, key="notice"))
+        if above:
+            # Keeps clear of the labels on the composer's context line.
+            above.append(ui.spacer("lg", key="gap"))
+
+        editor = ui.editor(
+            self._composer.text,
+            key="editor",
+            cursor=self._composer.cursor,
+            placeholder="Message",
+            ghost=f"{app.suggestion}  ⇥" if app.suggestion else "",
+            max_lines=12,
+            sendable=not app.is_busy,
+            grow=1,
+            on_edit=self._composer.edit,
+            on_undo=lambda _: self._composer.undo(),
+            on_send=lambda event: self._send(event.text or ""),
+            on_focus=lambda _: self._surface.focus(_EDITOR),
+        )
+        composer = ui.col(
+            self._context(),
+            ui.row(editor, key="line", role="omp.composer.line"),
+            self._bar(),
+            key="composer",
+            role="omp.editor",
+        )
+        return [*above, composer]
+
+    def _bar(self) -> Node:
+        app = self._app
+        model = ui.row(
+            ui.icon("model", key="icon"),  # pyright: ignore[reportArgumentType]
+            ui.text(app.model_label, key="name"),
+            key="model",
+            title="Choose a model  ^L",
+            role="omp.composer.model",
+            align="center",
+            gap="xs",
+            on_click=lambda _: self._toggle_picker(),
+        )
+        label, level = app.effort
+        effort = ui.row(
+            ui.effort(level.value, key="glyph"),
+            ui.text(label, key="level"),
+            key="effort",
+            role="omp.composer.effort",
+            align="center",
+            gap="xs",
+            title="How hard to think  ⇧⇥",
+            on_click=lambda _: app.chat.cycle_effort(),
+        )
+        plan = ui.text(
+            [span("Using ChatGPT plan", "muted")],
+            key="plan",
+            title="Manage usage in ChatGPT",
+            href=USAGE_URL,
+        )
+        if app.is_busy:
+            submit = ui.text(
+                "Stop",
+                key="stop",
+                role="omp.composer.stop",
+                tone="error",
+                title="Stop  esc",
+                on_click=lambda _: app.interrupt(),
+            )
+        else:
+            submit = ui.kbd(
+                "enter",
+                key="send",
+                role="omp.composer.send",
+                title="Send  ⏎",
+                on_click=lambda _: self._click_send(),
+            )
+        return ui.row(
+            model,
+            effort,
+            plan if app.uses_plan else None,
+            self._facts(),
+            submit,
+            key="bar",
+            role="omp.composer.bar",
+            align="center",
+            gap="sm",
+        )
+
+    def _context(self) -> Node | None:
+        """The context used, as a line along the composer's top edge."""
+        chat = self._app.chat
+        if chat.model is None or chat.model.context_len is None:
+            return None
+        length = chat.model.context_len
+        share = min(chat.used / length, 1.0)
+        title = f"{chat.used} of {length} tokens used"
+        total = [span(tokens(length))]
+        if times := len(chat.compactions):
+            total.append(span(f" ×{times}", "dim"))
+            title += f"\nCompacted {times}×"
+        marks: list[ui.MeterMark] = []
+        if chat.compact_at is not None:
+            marks.append(
+                {
+                    "at": chat.compact_at / length,
+                    "icon": "wand",
+                    "title": f"Compacts at {tokens(chat.compact_at)} tokens",
+                }
+            )
+        return ui.meter(
+            share,
+            f"{share:.0%}",
+            key="context",
+            role="omp.composer.context",
+            style="bar",
+            marks=marks,
+            thresholds={"warn": 0.5, "bad": 0.9},
+            total=total,
+            title=title,
+        )
+
+    def _facts(self) -> Node:
+        """Speed of the last reply. Always there, as it also fills the bar."""
+        turns = self._app.chat.turns
+        speed = turns[-1].speed if turns else None
+        return ui.status(
+            ui.seg(f"{speed:.0f} tok/s", key="speed", side="right") if speed is not None else None,
+            key="facts",
+            role="omp.composer.extras",
+            transparent=True,
+            grow=1,
+        )
+
+
+def _working(key: str, label: str) -> Node:
+    """The line over the composer while something is on its way. A new key starts
+    the timer over."""
+    return ui.row(
+        ui.spinner(key="spinner", style="starburst", tone="accent"),
+        ui.elapsed(0, key="time"),
+        ui.text("·", key="sep", role="omp.working.sep"),
+        ui.shimmer(label, key="label", role="omp.working.label"),
+        key=key,
+        role="omp.working",
+        align="center",
+        gap="sm",
+    )

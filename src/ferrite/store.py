@@ -1,0 +1,66 @@
+"""Ferrite's own files, readable only by their owner."""
+
+import fcntl
+import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+
+from pydantic import BaseModel, ValidationError
+
+from ferrite.errors import FerriteError
+
+
+def path(name: str) -> Path:
+    """Where the file `name` belongs: `~/.config/ferrite`."""
+    config = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(config) if config else Path.home() / ".config") / "ferrite" / name
+
+
+def make_folder(folder: Path) -> Path:
+    # `mkdir` gives its mode only to the last folder it makes.
+    for missing in reversed([folder, *folder.parents]):
+        if not missing.exists():
+            missing.mkdir(mode=0o700, exist_ok=True)
+    return folder
+
+
+def read[T: BaseModel](path: Path, kind: type[T]) -> T:
+    """Reads a JSON file. A missing one gives the default."""
+    try:
+        return kind.model_validate_json(path.read_bytes())
+    except FileNotFoundError:
+        return kind()
+    except ValidationError as error:
+        raise FerriteError(f"{path} is damaged") from error
+    except OSError as error:
+        raise FerriteError(f"cannot read {path}: {error.strerror}") from error
+
+
+def write(path: Path, value: BaseModel) -> None:
+    """Replaces a JSON file in one step, so a crash leaves the old or the new one."""
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        with open(_create(temporary), "w") as file:
+            file.write(value.model_dump_json(indent=2))
+            file.flush()
+            os.fsync(file.fileno())
+        temporary.replace(path)
+    except OSError as error:
+        raise FerriteError(f"cannot write {path}: {error.strerror}") from error
+
+
+@contextmanager
+def locked(path: Path) -> Generator[None]:
+    """Waits for exclusive use of `path` among ferrite processes."""
+    file = _create(path.with_suffix(".lock"))
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(file)
+
+
+def _create(path: Path) -> int:
+    make_folder(path.parent)
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

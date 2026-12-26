@@ -1,0 +1,167 @@
+"""The command line."""
+
+import argparse
+import asyncio
+import os
+import sys
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
+
+from ferrite import store
+from ferrite.agent import Agent
+from ferrite.app import SETTINGS, App, Start
+from ferrite.auth import Auth
+from ferrite.backends import Backends, Settings, anthropic, http, responses
+from ferrite.chat import Chat, Failed, Phase, Prompt
+from ferrite.errors import FerriteError
+from ferrite.models import Answer, Event
+
+DEFAULT_URL = "http://127.0.0.1:30000"
+OPENAI_API = "https://api.openai.com/v1"
+OPENAI_ISSUER = "https://auth.openai.com"
+
+DESCRIPTION = """\
+ferrite: chat with a model, in Tern or any other terminal
+
+Uses an Anthropic-compatible model server, and OpenAI on your ChatGPT plan
+once you type /login in the chat.
+
+Without a prompt, opens a chat. With one, prints the reply and exits."""
+
+EPILOG = """\
+FERRITE_API_KEY is sent as x-api-key when set.
+
+To reach a model server on another machine:
+  ssh -fN -L 30000:127.0.0.1:30000 HOST"""
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ferrite",
+        description=DESCRIPTION,
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add = parser.add_argument
+    # Everything after the first word is the prompt, also if it has dashes.
+    add("prompt", nargs=argparse.REMAINDER, help="what to ask")
+    add(
+        "-c",
+        "--continue",
+        dest="start",
+        action="store_const",
+        const=Start.CONTINUE,
+        default=Start.NEW,
+        help="go on with the last chat in this folder",
+    )
+    add(
+        "-r",
+        "--resume",
+        dest="start",
+        action="store_const",
+        const=Start.RESUME,
+        help="pick an earlier chat to go on with",
+    )
+    add(
+        "--url",
+        default=os.environ.get("FERRITE_URL") or None,
+        help=f"server address [FERRITE_URL, default {DEFAULT_URL}]",
+    )
+    add(
+        "--model",
+        metavar="ID",
+        default=os.environ.get("FERRITE_MODEL") or None,
+        help="model [FERRITE_MODEL, default: the last one picked]",
+    )
+    add("--system", metavar="TEXT", help="system prompt, instead of ferrite's own")
+    add(
+        "--effort",
+        metavar="LEVEL",
+        help="how hard to think: auto, off, low, medium, high (default), xhigh or max, as far as "
+        "the model has them",
+    )
+    add("--tui", action="store_true", help="draw the chat as text, even in Tern")
+    return parser
+
+
+def main(args: Sequence[str] | None = None) -> int:
+    options = _parser().parse_args(args)
+    try:
+        return asyncio.run(_run(options))
+    except FerriteError as error:
+        print(f"Error: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("Error: stopped", file=sys.stderr)
+    return 1
+
+
+async def _run(options: argparse.Namespace) -> int:
+    settings = store.read(store.path(SETTINGS), Settings)
+    if options.url:
+        # Naming a server means wanting its models, not the last one used.
+        settings.model = None
+    chat = Chat(system=options.system)
+    async with _backends(options.url or DEFAULT_URL) as backends:
+        if options.prompt:
+            catalog = await backends.catalog()
+            chat.model = catalog.choose(options.model, settings)
+            if options.effort:
+                chat.set_effort(options.effort)
+            await _print_reply(backends, chat, " ".join(options.prompt))
+            return 0
+        if options.effort:
+            chat.set_effort(options.effort)
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise FerriteError('the chat needs a terminal; `ferrite "a question"` works anywhere')
+        app = App(backends, chat, settings, options.model)
+        await _show(app, options.start, tui=options.tui)
+    return 0
+
+
+@asynccontextmanager
+async def _backends(url: str) -> AsyncGenerator[Backends]:
+    async with http.client() as client:
+        auth = Auth(client, OPENAI_ISSUER, store.path("chatgpt.json"))
+        yield Backends(
+            server=anthropic.Client(client, url, os.environ.get("FERRITE_API_KEY")),
+            chatgpt=responses.Client(client, OPENAI_API, auth),
+        )
+
+
+async def _show(app: App, start: Start, *, tui: bool) -> None:
+    # Only what is used gets loaded, as each takes a while.
+    if not tui:
+        from ferrite import tern
+
+        if window := tern.Window.open(app):
+            await window.run(start)
+            return
+    from ferrite.tui import Tui
+
+    await Tui(app, start).run_async()
+
+
+async def _print_reply(backends: Backends, chat: Chat, prompt: str) -> None:
+    """Answers one prompt on stdout, using tools as needed."""
+    ends_line = True
+
+    def show(event: Event | None) -> None:
+        nonlocal ends_line
+        if isinstance(event, Answer) and event.text:
+            print(event.text, end="", flush=True)
+            ends_line = event.text.endswith("\n")
+        elif event is None and not ends_line:
+            # The next reply, after some tools.
+            print(flush=True)
+            ends_line = True
+
+    await Agent(backends, chat, on_event=show).run(Prompt(prompt=prompt))
+    if not ends_line:
+        print()
+    match chat.turns[-1].phase:
+        case Failed(failed=error):
+            raise FerriteError(error)
+        case Phase.CUT_OFF:
+            raise FerriteError("the reply was cut off at the length limit")
+        case _:
+            pass

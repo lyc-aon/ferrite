@@ -1,0 +1,94 @@
+"""The field the user writes messages in."""
+
+from typing import ClassVar
+
+from textual import events
+from textual.binding import Binding, BindingType
+from textual.message import Message
+from textual.widgets import TextArea
+
+
+class Composer(TextArea):
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("tab", "take_suggestion"),
+        Binding("shift+tab", "app.cycle_effort"),
+        Binding("ctrl+l", "app.choose_model"),
+        Binding("ctrl+o", "app.unfold_all"),
+        Binding("escape", "app.interrupt"),
+        Binding("pageup", "app.scroll_chat(-1)"),
+        Binding("pagedown", "app.scroll_chat(1)"),
+    ]
+
+    class Sent(Message):
+        """The user wants to send what is in the field."""
+
+    class Quit(Message):
+        """The user wants to leave."""
+
+    def __init__(self) -> None:
+        super().__init__(placeholder="Message", highlight_cursor_line=False)
+        self._guess: str | None = None
+        self._history: list[str] = []
+        """Sent messages, oldest first."""
+        self._browsing: tuple[int, str] | None = None
+        """The history entry shown, with the draft it replaced."""
+
+    def suggest(self, guess: str | None) -> None:
+        """Offers a guess at the message while the field is empty."""
+        if guess != self._guess:
+            self._guess = guess
+            self.placeholder = f"{guess}  ⇥" if guess else "Message"
+
+    def take(self) -> str:
+        """Empties the field and returns the message, remembering it."""
+        text = self.text
+        self.clear()
+        self._browsing = None
+        if self._history[-1:] != [text]:
+            self._history.append(text)
+        return text
+
+    async def _on_key(self, event: events.Key) -> None:
+        match event.key:
+            case "enter":
+                self.post_message(self.Sent())
+            case "shift+enter" | "alt+enter" | "ctrl+j":
+                self.insert("\n")
+            case "ctrl+d" if not self.text:
+                self.post_message(self.Quit())
+            case _:
+                await super()._on_key(event)
+                return
+        event.stop()
+        event.prevent_default()
+
+    def action_take_suggestion(self) -> None:
+        """Puts the guess in the field, to be sent or changed."""
+        if self._guess and not self.text:
+            self.insert(self._guess)
+
+    def action_cursor_right(self, select: bool = False) -> None:
+        if self._guess and not self.text:
+            self.action_take_suggestion()
+        else:
+            super().action_cursor_right(select)
+
+    def action_cursor_up(self, select: bool = False) -> None:
+        if self.navigator.is_first_wrapped_line(self.cursor_location) and not select:
+            self._browse(-1)
+        else:
+            super().action_cursor_up(select)
+
+    def action_cursor_down(self, select: bool = False) -> None:
+        if self.navigator.is_last_wrapped_line(self.cursor_location) and not select:
+            self._browse(1)
+        else:
+            super().action_cursor_down(select)
+
+    def _browse(self, step: int) -> None:
+        at, draft = self._browsing or (len(self._history), self.text)
+        to = min(max(at + step, 0), len(self._history))
+        if to != at:
+            self.text = self._history[to] if to < len(self._history) else draft
+            self.move_cursor(self.document.end)
+        self._browsing = (to, draft) if to < len(self._history) else None

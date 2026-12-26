@@ -1,0 +1,192 @@
+"""What passes between the chat and a model, whichever service runs it."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Annotated, Any
+
+from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer
+
+type Json = dict[str, Any]
+
+
+def _from_parts(value: Any) -> Any:
+    if isinstance(value, dict):
+        return value["secs"] + value["nanos"] / 1e9  # pyright: ignore[reportUnknownVariableType]
+    return value
+
+
+def _to_parts(seconds: float) -> Json:
+    secs, nanos = divmod(round(seconds * 1e9), 10**9)
+    return {"secs": secs, "nanos": nanos}
+
+
+type Seconds = Annotated[float, BeforeValidator(_from_parts), PlainSerializer(_to_parts)]
+"""A length of time. Files have it as whole seconds and nanoseconds."""
+
+
+class Provider(StrEnum):
+    SERVER = "server"
+    """The server at `--url`."""
+    CHATGPT = "chatgpt"
+    """OpenAI, on the user's ChatGPT plan."""
+
+
+class Effort(StrEnum):
+    """How much the model reasons before it answers, weakest first."""
+
+    AUTO = "auto"
+    """The model rates each message and picks low, high or max."""
+    OFF = "off"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
+
+    @property
+    def rank(self) -> int:
+        return list(Effort).index(self)
+
+    def on(self, model: "Model") -> "Effort":
+        """The strength `model` runs for this one: itself, else the next
+        stronger one it has, else its strongest."""
+        stronger = (effort for effort in model.efforts if effort.rank >= self.rank)
+        return next(stronger, model.efforts[-1])
+
+
+@dataclass(frozen=True)
+class Model:
+    provider: Provider
+    id: str
+    name: str
+    context_len: int | None
+    efforts: tuple[Effort, ...]
+    """The strengths it really has, weakest first. Never empty."""
+
+
+class Output(BaseModel):
+    """What came of a tool call."""
+
+    text: str
+    """What the model gets to see."""
+    summary: str
+    """A few words for the user."""
+    failed: bool
+    took: Seconds
+
+
+class Call(BaseModel):
+    """The model's use of a tool."""
+
+    id: str
+    name: str
+    arguments: str
+    """JSON, as the model wrote it."""
+    live: str = Field(default="", exclude=True)
+    """The end of its output while it runs."""
+    output: Output | None = None
+    """Once it has run."""
+
+    @property
+    def result(self) -> str:
+        return self.output.text if self.output else ""
+
+
+# What the model sees, one entry at a time.
+
+
+@dataclass(frozen=True)
+class UserText:
+    text: str
+
+
+@dataclass(frozen=True)
+class AssistantText:
+    text: str
+
+
+@dataclass(frozen=True)
+class Reasoning:
+    """Reasoning from earlier in the same task."""
+
+    text: str
+    sealed: Sequence[Json]
+
+
+@dataclass(frozen=True)
+class ToolUse:
+    call: Call
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    call: Call
+
+
+type Item = UserText | AssistantText | Reasoning | ToolUse | ToolResult
+
+
+@dataclass(frozen=True)
+class Request:
+    """A request before it takes a service's format."""
+
+    model: str
+    items: Sequence[Item]
+    effort: Effort
+    """One the model has."""
+    max_tokens: int
+    """A limit for the reply, where the service takes one."""
+    system: str | None = None
+    tools: bool = False
+    """Whether the model may use tools. It is told about them regardless, as
+    services want to know the tools a conversation used."""
+
+
+# What a reply is made of, as it arrives.
+
+
+@dataclass(frozen=True)
+class Picked:
+    """The effort chosen for the reply, which starts now."""
+
+    effort: Effort
+
+
+@dataclass(frozen=True)
+class Thinking:
+    """More reasoning. Empty when a service only says that it has begun."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Sealed:
+    """Reasoning only the service can read, to be sent back to it."""
+
+    item: Json
+
+
+@dataclass(frozen=True)
+class Answer:
+    text: str
+
+
+@dataclass(frozen=True)
+class CallMade:
+    call: Call
+
+
+@dataclass(frozen=True)
+class Done:
+    """The reply is complete."""
+
+    input_tokens: int
+    output_tokens: int
+    reasoning_tokens: int | None = None
+    """How much of the output was reasoning, if the service says."""
+    cut_off: bool = False
+    """It ended at a length limit."""
+
+
+type Event = Picked | Thinking | Sealed | Answer | CallMade | Done

@@ -1,0 +1,246 @@
+"""What opens over the chat: the models, and the earlier chats."""
+
+import time
+from pathlib import Path
+from typing import ClassVar, Literal
+
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Vertical
+from textual.content import Content
+from textual.geometry import Region
+from textual.screen import ModalScreen
+from textual.widgets import Input, OptionList, Static
+from textual.widgets.option_list import Option
+
+from ferrite import sessions
+from ferrite.app import App, short_age, short_path, short_size, tokens
+from ferrite.errors import FerriteError
+from ferrite.models import Model, Provider
+from ferrite.naming import without_icon
+
+SIGN_IN = "sign-in"
+
+
+def _line(left: Content, right: str, width: int) -> Content:
+    """Text at both ends of a line."""
+    room = max(width - len(right) - 2, 1)
+    left = left.truncate(room, ellipsis=True).pad_right(max(room - left.cell_length, 0))
+    return Content.assemble(left, "  ", (right, "dim"))
+
+
+class Dialog[T](ModalScreen[T | None]):
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "close")]
+
+    def on_click(self, event: events.Click) -> None:
+        """A click beside it closes it."""
+        if event.widget is self:
+            self.dismiss(None)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class ModelDialog(Dialog[Model | Literal["sign-in"] | str]):
+    """The models to choose from. Gives the one picked, or `SIGN_IN`. Text that
+    was typed instead comes back as is, as it belongs to the message."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("ctrl+l", "close")]
+
+    def __init__(self, app: App, *, above: Region) -> None:
+        super().__init__()
+        self._app = app
+        self._above = above
+        """What it opens over."""
+        self._models: list[Model] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="models", classes="dialog") as box:
+            box.border_title = "Model"
+            yield OptionList(id="list")
+            yield Static(id="problems")
+
+    def on_mount(self) -> None:
+        bottom = max(self.size.height - self._above.y, 0)
+        self.query_one("#models").styles.margin = (0, 0, bottom, self._above.x)
+        self.call_after_refresh(self.show)
+
+    def show(self) -> None:
+        """Lists what the catalog has by now. The mark stays where it is."""
+        app = self._app
+        rows = self.query_one("#list", OptionList)
+        marked = rows.highlighted_option.id if rows.highlighted_option else None
+        self._models = app.catalog.models
+        width = rows.scrollable_content_region.width
+        options: list[Option] = []
+        for model in self._models:
+            source = "local server" if model.provider == Provider.SERVER else "ChatGPT plan"
+            size = tokens(model.context_len) if model.context_len is not None else ""
+            name = Content.assemble((model.name, "bold"), "  ", (source, "dim"))
+            options.append(Option(_line(name, size, width), id=_key(model)))
+        if app.is_loading and not options:
+            options.append(Option("Looking for models…", disabled=True))
+        elif app.account is None and not app.is_loading:
+            offer = Content.assemble(
+                ("Continue with ChatGPT", "bold"), "  ", ("use your plan's models", "dim")
+            )
+            options.append(Option(offer, id=SIGN_IN))
+        rows.clear_options()
+        rows.add_options(options)
+        ids = [option.id for option in options]
+        wanted = marked or (app.chat.model and _key(app.chat.model))
+        rows.highlighted = ids.index(wanted) if wanted in ids else 0
+        problems = self.query_one("#problems", Static)
+        problems.update(Content("\n".join(app.catalog.problems)))
+        problems.display = bool(app.catalog.problems)
+
+    @on(OptionList.OptionSelected)
+    def _pick(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id == SIGN_IN:
+            self.dismiss(SIGN_IN)
+        else:
+            self.dismiss(self._models[event.option_index])
+
+    def on_key(self, event: events.Key) -> None:
+        if event.is_printable and event.character:
+            event.stop()
+            self.dismiss(event.character)
+
+
+def _key(model: Model) -> str:
+    return f"{model.provider}:{model.id}"
+
+
+class ChatDialog(Dialog[Path]):
+    """The earlier chats. Gives the one to open."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("up", "move('cursor_up')"),
+        Binding("down", "move('cursor_down')"),
+        Binding("pageup", "move('page_up')"),
+        Binding("pagedown", "move('page_down')"),
+        Binding("tab", "everywhere"),
+        # Rather than deleting to the right in the search.
+        Binding("ctrl+d", "ask_delete", priority=True),
+    ]
+
+    def __init__(self, current: Path | None) -> None:
+        super().__init__()
+        self._chats = sessions.summaries()
+        self._here = Path.cwd()
+        # Rather than an empty list.
+        self._everywhere = all(chat.folder != self._here for chat in self._chats)
+        self._shown: list[sessions.Summary] = []
+        self._deleting = False
+        """Asking whether to delete the marked chat."""
+        self._current = current
+        """The chat already open."""
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="chats", classes="dialog") as box:
+            box.border_title = "Resume"
+            yield Input(id="query", compact=True)
+            yield OptionList(id="list")
+
+    def on_mount(self) -> None:
+        self._list.can_focus = False
+        self.call_after_refresh(self._show)
+
+    def on_resize(self) -> None:
+        self._show()
+
+    @property
+    def _list(self) -> OptionList:
+        return self.query_one("#list", OptionList)
+
+    @property
+    def _marked(self) -> sessions.Summary | None:
+        row = self._list.highlighted
+        return self._shown[row] if row is not None and row < len(self._shown) else None
+
+    def _show(self, marked: int = 0) -> None:
+        query = self.query_one("#query", Input)
+        where = "all chats" if self._everywhere else f"chats in {short_path(self._here)}"
+        query.placeholder = f"Search {where}…"
+        folder = None if self._everywhere else self._here
+        self._shown = sessions.search(self._chats, query.value, folder)
+        rows = self._list
+        width = rows.scrollable_content_region.width
+        rows.clear_options()
+        rows.add_options([self._row(chat, width) for chat in self._shown] or [_none()])
+        if self._shown:
+            rows.highlighted = min(marked, len(self._shown) - 1)
+        self._show_keys()
+
+    def _row(self, chat: sessions.Summary, width: int) -> Option:
+        facts = f"{short_size(chat.size):>8}  {short_age(time.time() - chat.changed):>4}"
+        if self._everywhere and width > 60:
+            facts = f"{short_path(chat.folder)[-(width // 3) :]}{facts}"
+        is_open = chat.path == self._current
+        title = Content.styled(without_icon(chat.title), "bold" if is_open else "")
+        return Option(_line(title, facts, width))
+
+    def _show_keys(self) -> None:
+        other = "this folder" if self._everywhere else "all folders"
+        self.query_one("#chats").border_subtitle = (
+            "Delete this chat for good? ⏎ delete · esc keep"
+            if self._deleting
+            else f"⏎ resume · ⇥ {other} · ^D delete · esc close"
+        )
+        self.query_one("#chats").set_class(self._deleting, "deleting")
+
+    def _ask(self, deleting: bool) -> None:
+        self._deleting = deleting
+        self._show_keys()
+
+    @on(Input.Changed)
+    def _search(self) -> None:
+        self._deleting = False
+        self._show()
+
+    @on(Input.Submitted)
+    def _confirm(self) -> None:
+        """Opens the marked one, or deletes it if that is the question."""
+        chat = self._marked
+        if chat is None:
+            return
+        if not self._deleting:
+            self.dismiss(chat.path)
+            return
+        self._deleting = False
+        try:
+            sessions.delete(chat.path)
+        except FerriteError as error:
+            self.notify(str(error), severity="error")
+        else:
+            self._chats.remove(chat)
+        self._show(self._list.highlighted or 0)
+
+    @on(OptionList.OptionSelected)
+    def _open(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self._shown[event.option_index].path)
+
+    async def action_move(self, how: str) -> None:
+        self._ask(deleting=False)
+        await self._list.run_action(how)
+
+    def action_everywhere(self) -> None:
+        self._everywhere = not self._everywhere
+        self._deleting = False
+        self._show()
+
+    def action_ask_delete(self) -> None:
+        chat = self._marked
+        self._ask(deleting=chat is not None and chat.path != self._current)
+
+    def action_close(self) -> None:
+        # The first time only takes back the question.
+        if self._deleting:
+            self._ask(deleting=False)
+        else:
+            self.dismiss(None)
+
+
+def _none() -> Option:
+    return Option(Content.styled("No chats", "dim"), disabled=True)

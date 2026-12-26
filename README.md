@@ -1,6 +1,6 @@
 # ferrite
 
-A small, experimental agent harness in Rust, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal and as text in any other. It talks to local models and to OpenAI models on your ChatGPT plan.
+A small, experimental agent harness in Python, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal and as text in any other. It talks to local models and to OpenAI models on your ChatGPT plan.
 
 ![ferrite reading its own source to explain how compaction works](docs/chat.png)
 
@@ -20,14 +20,13 @@ A small, experimental agent harness in Rust, drawn natively in the [Tern](https:
 
 ## Install
 
-You need Rust 1.101 or newer. The chat looks best in Tern, but works in any modern terminal on macOS and Linux.
+You need [uv](https://docs.astral.sh/uv/). It gets Python 3.12 or newer if you do not have it.
 
 ```sh
-git clone https://github.com/lyc-aon/ferrite
-cd ferrite
-cargo build --release
-ln -s "$PWD/target/release/ferrite" ~/.local/bin/ferrite   # or any folder on your PATH
+uv tool install git+https://github.com/lyc-aon/ferrite
 ```
+
+The chat looks best in Tern, but works in any modern terminal on macOS and Linux.
 
 ## Use
 
@@ -55,26 +54,44 @@ The model server defaults to `http://127.0.0.1:30000`. For OpenAI, type `/login`
 
 Esc stops a reply or a command.
 
-Outside Tern, the chat fills the terminal and works with keys and the mouse:
+Outside Tern, the chat works with keys and the mouse:
 
 | Key | |
 |---|---|
-| PgUp, PgDn, wheel | scroll |
+| PgUp, PgDn, wheel | scroll; PgUp at the top shows earlier steps |
 | ^O | unfold all reasoning and output; a click unfolds one part |
 | ⌥⏎ | new line, where the terminal does not pass on ⇧⏎ |
 | ^Z | undo typing |
-| ⇧ drag | select text, in most terminals |
+| drag, then ^C | copy |
 
 ## Good to know
 
 - What the model reads, and what its commands print, goes to whichever model you picked.
 - Your ChatGPT sign-in and your chats, including what the model read, are kept in `~/.config/ferrite`, readable only by you.
 
+## How it works
+
+Everything runs on one asyncio event loop.
+
+| | |
+|---|---|
+| [`agent.py`](src/ferrite/agent.py) | the agent loop: ask the model, run the tools it calls, make room when the chat is full, and go on until it is done |
+| [`chat.py`](src/ferrite/chat.py) | the conversation, and what of it the model gets to see |
+| [`compact.py`](src/ferrite/compact.py) | writing the note that replaces older turns |
+| [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py) | what the model can do |
+| [`backends/`](src/ferrite/backends) | the Anthropic Messages and OpenAI Responses APIs, as one stream of events |
+| [`auth.py`](src/ferrite/auth.py) | Sign in with ChatGPT |
+| [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |
+| [`app.py`](src/ferrite/app.py) | commands, and what goes on beside the chat |
+| [`tern/`](src/ferrite/tern), [`tui/`](src/ferrite/tui) | the two ways to show it |
+
 ## Tests
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
+uv run pytest
+uv run pyright
+uv run ruff check
+uv run ruff format --check
 ```
 
 They need no network access, model or account.

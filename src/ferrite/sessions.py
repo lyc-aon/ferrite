@@ -1,0 +1,275 @@
+"""Saved chats: one file each, with a line of JSON for everything that happened.
+Lines are only ever added, so a crash costs at most the last one."""
+
+import fcntl
+import json
+import os
+import time
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from pydantic import ValidationError
+
+from ferrite import store
+from ferrite.chat import Chat, Compaction, Seen, Turn
+from ferrite.errors import FerriteError
+from ferrite.models import Json, Provider
+
+_NAME_EVERY = 5
+"""How many prompts until a model checks again whether the name fits."""
+
+# Each line is an object with one key:
+#
+# - `folder`: the folder the chat is about. Always first.
+# - `turn`: a `turn`, and the tokens the conversation took up by then (`used`).
+# - `compaction`
+# - `title`: the name a model gave the chat.
+# - `renamed`: the name the user gave it.
+
+
+class Session:
+    """The chat's place on disk."""
+
+    def __init__(self) -> None:
+        self.path: Path | None = None
+        """Set once there is something to save."""
+        self.name: str | None = None
+        self.own_name = False
+        """The user chose the name, so it stays."""
+        self._file: BinaryIO | None = None
+        """Locked, so that no other ferrite writes to it."""
+        self._named_at = 0
+        """How many prompts there were when a model last thought about the name."""
+        self._saved = Seen()
+
+    def save(self, chat: Chat) -> None:
+        """Writes what has happened since the last time."""
+        lines: list[Json] = []
+        for _, what in chat.news(self._saved):
+            data = what.model_dump(mode="json")
+            match what:
+                case Turn():
+                    lines.append({"turn": {"turn": data, "used": chat.used}})
+                case Compaction():
+                    lines.append({"compaction": data})
+        if not lines:
+            return
+        if self._file is None:
+            first: list[Json] = [{"folder": str(Path.cwd())}]
+            if self.name is not None:
+                first.append(self._name_line(self.name))
+            lines[:0] = first
+            self.path, self._file = _create()
+        self._write(lines)
+
+    def wants_name(self, prompts: int) -> bool:
+        """Whether it is time for a model to think about the name, with this
+        many prompts in the chat. If so, the next time is a while off."""
+        due = self.name is None or prompts >= self._named_at + _NAME_EVERY
+        if self.own_name or not due:
+            return False
+        self._named_at = prompts
+        return True
+
+    def set_name(self, name: str, *, own: bool) -> None:
+        """Sets the name. One from the user (`own`) is never changed again by a
+        model."""
+        if (self.name, self.own_name) == (name, own):
+            return
+        self.name, self.own_name = name, own
+        # Before the first turn there is no file, and it goes in with that.
+        if self._file is not None:
+            self._write([self._name_line(name)])
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def _name_line(self, name: str) -> Json:
+        return {"renamed" if self.own_name else "title": name}
+
+    def _write(self, lines: Iterable[Json]) -> None:
+        assert self._file is not None
+        text = "".join(
+            json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n" for line in lines
+        )
+        try:
+            self._file.write(text.encode())
+        except OSError as error:
+            raise FerriteError(f"cannot write {self.path}: {error.strerror}") from error
+
+
+def _folder() -> Path:
+    return store.make_folder(store.path("sessions"))
+
+
+def _create() -> tuple[Path, BinaryIO]:
+    number = time.time_ns() // 1_000_000
+    while True:
+        path = _folder() / f"{number}.jsonl"
+        try:
+            number_of_file = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+        except FileExistsError:
+            number += 1
+        except OSError as error:
+            raise FerriteError(f"cannot write {path}: {error.strerror}") from error
+        else:
+            file = os.fdopen(number_of_file, "r+b", buffering=0)
+            fcntl.flock(file, fcntl.LOCK_EX)
+            return path, file
+
+
+def _open_locked(path: Path) -> BinaryIO:
+    """Opens a file no other ferrite has open."""
+    try:
+        file = os.fdopen(os.open(path, os.O_RDWR | os.O_APPEND), "r+b", buffering=0)
+    except OSError as error:
+        raise FerriteError(f"cannot read {path}: {error.strerror}") from error
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        file.close()
+        raise FerriteError("this chat is open in another ferrite") from None
+    return file
+
+
+@dataclass
+class Loaded:
+    """A chat read back."""
+
+    session: Session
+    folder: Path = Path()
+    turns: list[Turn] = field(default_factory=list[Turn])
+    compactions: list[Compaction] = field(default_factory=list[Compaction])
+    used: int = 0
+
+    @property
+    def model(self) -> tuple[Provider, str]:
+        """The model that wrote the last reply."""
+        return self.turns[-1].model
+
+
+def load(path: Path) -> Loaded:
+    file = _open_locked(path)
+    try:
+        data = file.read()
+        # A crash can leave half a line at the end.
+        whole = data.rfind(b"\n") + 1
+        if whole < len(data):
+            file.truncate(whole)
+        return _parse(path, file, data[:whole])
+    except BaseException:
+        file.close()
+        raise
+
+
+def _parse(path: Path, file: BinaryIO, data: bytes) -> Loaded:
+    session = Session()
+    loaded = Loaded(session)
+    try:
+        for line in data.splitlines():
+            match json.loads(line):
+                case {"folder": str(folder)}:
+                    loaded.folder = Path(folder)
+                case {"turn": {"turn": turn, "used": int(used)}}:
+                    loaded.turns.append(Turn.model_validate(turn))
+                    loaded.used = used
+                case {"compaction": compaction}:
+                    loaded.compactions.append(Compaction.model_validate(compaction))
+                    loaded.used = loaded.compactions[-1].after
+                case {"title": str(name)}:
+                    session.name = name
+                    session._named_at = prompts(loaded.turns)  # pyright: ignore[reportPrivateUsage]
+                case {"renamed": str(name)}:
+                    session.name, session.own_name = name, True
+                case _:
+                    raise ValueError("unknown line")
+    except (ValueError, ValidationError) as error:
+        raise FerriteError(f"{path} is damaged") from error
+    if not loaded.turns:
+        raise FerriteError(f"{path} is empty")
+    session.path = path
+    session._file = file  # pyright: ignore[reportPrivateUsage]
+    session._saved = Seen(len(loaded.turns), len(loaded.compactions))  # pyright: ignore[reportPrivateUsage]
+    return loaded
+
+
+def prompts(turns: Iterable[Turn]) -> int:
+    """How many prompts there are in `turns`."""
+    return sum(turn.prompt is not None for turn in turns)
+
+
+def delete(path: Path) -> None:
+    """Deletes a chat for good."""
+    with _open_locked(path):
+        path.unlink()
+
+
+@dataclass(frozen=True)
+class Summary:
+    """What the list of chats shows."""
+
+    path: Path
+    title: str
+    text: str
+    """The title and all the user wrote, in lower case, to search in."""
+    folder: Path
+    changed: float
+    """Unix seconds."""
+    size: int
+
+
+def summaries() -> list[Summary]:
+    """All saved chats, latest first."""
+    found = [summary for path in _folder().glob("*.jsonl") if (summary := _summarize(path))]
+    return sorted(found, key=lambda summary: summary.changed, reverse=True)
+
+
+def search(chats: Sequence[Summary], query: str, folder: Path | None) -> list[Summary]:
+    """The chats that match every word of the query, in `folder` if given."""
+    words = query.lower().split()
+    return [
+        chat
+        for chat in chats
+        if (folder is None or chat.folder == folder) and all(word in chat.text for word in words)
+    ]
+
+
+def _summarize(path: Path) -> Summary | None:
+    """`None` for a file that cannot be read, which should not hide the others."""
+    try:
+        data = path.read_bytes()
+        changed = path.stat().st_mtime
+    except OSError:
+        return None
+    folder = title = None
+    asked: list[str] = []
+    for line in data.splitlines():
+        try:
+            entry: Any = json.loads(line)
+        except ValueError:
+            # The last line may be cut short.
+            continue
+        match entry:
+            case {"folder": str(folder)}:
+                pass
+            case {"title": str(title)} | {"renamed": str(title)}:
+                pass
+            case {"turn": {"turn": {"input": {"prompt": str(prompt)}}}}:
+                asked.append(prompt)
+            case _:
+                pass
+    if folder is None or not asked:
+        return None
+    title = title or next(iter(asked[0].strip().splitlines()), "")[:100]
+    return Summary(
+        path=path,
+        title=title,
+        text="\n".join([title, *asked]).lower(),
+        folder=Path(folder),
+        changed=changed,
+        size=len(data),
+    )

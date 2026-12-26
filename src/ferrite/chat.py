@@ -1,0 +1,630 @@
+"""The conversation: what was said, and what gets sent to the model.
+
+Nothing here waits for anything. `agent` does the talking, and this keeps track.
+"""
+
+import os
+import re
+import time
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, PrivateAttr
+
+from ferrite import compact
+from ferrite.backends import Backends, request_body, with_effort
+from ferrite.errors import FerriteError
+from ferrite.models import (
+    Answer,
+    AssistantText,
+    Call,
+    CallMade,
+    Done,
+    Effort,
+    Event,
+    Item,
+    Json,
+    Model,
+    Output,
+    Picked,
+    Provider,
+    Reasoning,
+    Request,
+    Sealed,
+    Seconds,
+    Thinking,
+    ToolResult,
+    ToolUse,
+    UserText,
+)
+
+_MAX_REPLY_TOKENS = 16_384
+"""Room for the longest reasoning; the hardest effort can pass 7k tokens."""
+_MIN_REPLY_TOKENS = 1024
+_KEEP_TOKENS = 20_000
+"""Compaction keeps up to this many tokens of the latest turns as they are."""
+_MIN_COMPACT = 3_000
+"""Less than this, in bytes, is not worth compacting."""
+
+_NOTE_INTRO = (
+    "This conversation was getting long. You wrote this note to replace its earlier part:\n\n"
+)
+_NOTE_REPLY = "Understood. I'll continue from there."
+_REQUEST_INTRO = "Go on with this request; the note says how far you got:\n\n"
+"""Follows the note when it covers the start of a task still going on."""
+
+_DIGEST_FIRST = 2
+_DIGEST_LAST = 6
+"""How many exchanges a digest has from the beginning and the end."""
+
+
+class Prompt(BaseModel, frozen=True):
+    """A turn that replies to the user."""
+
+    prompt: str
+
+
+RESULTS: Literal["results"] = "results"
+"""A turn that replies to the output of the calls in the turn before."""
+
+type Input = Prompt | Literal["results"]
+
+
+class Phase(StrEnum):
+    WAITING = "waiting"
+    THINKING = "thinking"
+    ANSWERING = "answering"
+    CALLING = "calling"
+    """The reply is complete, its tool calls are running."""
+    DONE = "done"
+    CUT_OFF = "cut_off"
+    """The reply hit a length limit."""
+    STOPPED = "stopped"
+
+
+class Failed(BaseModel, frozen=True):
+    """The phase of a turn that went wrong, and why."""
+
+    failed: str
+
+
+_LIVE = (Phase.WAITING, Phase.THINKING, Phase.ANSWERING, Phase.CALLING)
+
+
+class Turn(BaseModel):
+    """One reply of the model, and what led to it."""
+
+    input: Input
+    thoughts: str = ""
+    sealed: list[Json] = []
+    """The same in a form only the service can read."""
+    answer: str = ""
+    calls: list[Call] = []
+    model: tuple[Provider, str]
+    """The model that wrote it."""
+    phase: Phase | Failed = Phase.WAITING
+    thought_for: Seconds | None = None
+    """How long the model reasoned, once it has stopped."""
+    speed: float | None = None
+    """Output speed in tokens per second, once complete."""
+    picked: Effort | None = None
+    """The effort picked for this turn, if it was automatic."""
+
+    _began: float = PrivateAttr(default_factory=time.monotonic)
+    _phase_began: float = PrivateAttr(default_factory=time.monotonic)
+
+    @property
+    def is_live(self) -> bool:
+        return self.phase in _LIVE
+
+    @property
+    def prompt(self) -> str | None:
+        return self.input.prompt if isinstance(self.input, Prompt) else None
+
+    @property
+    def is_usable(self) -> bool:
+        """Whether it can be sent back to the model."""
+        return bool(self.answer or self.calls) and not isinstance(self.phase, Failed)
+
+    @property
+    def size(self) -> int:
+        """What it adds to the conversation, in bytes."""
+        if not self.is_usable:
+            return 0
+        calls = sum(_size(call.arguments) + _size(call.result) for call in self.calls)
+        return _size(self.prompt or "") + _size(self.answer) + calls
+
+    def written_out(self) -> str:
+        """The turn as text, for a summary."""
+        parts: list[str] = []
+        if self.prompt is not None:
+            parts.append(f"User:\n{self.prompt}\n\n")
+        if self.answer:
+            parts.append(f"Assistant:\n{self.answer}\n\n")
+        parts += (
+            f"Assistant used {call.name} {call.arguments}, which returned:\n{call.result}\n\n"
+            for call in self.calls
+        )
+        return "".join(parts)
+
+    def enter(self, phase: Phase | Failed) -> None:
+        if self.phase == phase:
+            return
+        now = time.monotonic()
+        if self.phase == Phase.THINKING:
+            self.thought_for = now - self._phase_began
+        self.phase = phase
+        self._phase_began = now
+
+    def pick(self, effort: Effort) -> None:
+        """Records the effort picked for the reply, which starts now."""
+        self.picked = effort
+        self._began = time.monotonic()
+
+    def finish(self, done: Done) -> None:
+        self.speed = done.output_tokens / max(time.monotonic() - self._began, 1e-3)
+        if done.cut_off:
+            # The last call may be incomplete.
+            self.calls.clear()
+            self.enter(Phase.CUT_OFF)
+        else:
+            self.enter(Phase.CALLING if self.calls else Phase.DONE)
+
+
+class Compaction(BaseModel):
+    """A note that stands in for the older turns."""
+
+    at: int
+    """How many turns there were when it was made."""
+    message: str
+    """What the model sees: the intro and the note."""
+    until: int
+    """It replaces the turns before this one."""
+    request: str | None = None
+    """The request being worked on, if the note cuts into its turns."""
+    before: int
+    after: int = 0
+    """Tokens in the chat."""
+
+    @property
+    def note(self) -> str:
+        return self.message.removeprefix(_NOTE_INTRO)
+
+
+@dataclass
+class Seen:
+    """How much of a chat has been dealt with."""
+
+    turns: int = 0
+    compactions: int = 0
+
+
+@dataclass(frozen=True)
+class Ask:
+    """A turn ready to send, independent of the conversation it came from."""
+
+    model: Model
+    body: Json
+    rating: Json | None
+    """For automatic effort: the request that rates the message first."""
+
+    async def reply(self, backends: Backends) -> AsyncGenerator[Event]:
+        provider, body = self.model.provider, self.body
+        if self.rating is not None:
+            word, _ = await backends.text(provider, self.rating)
+            effort = parse_rating(word).on(self.model)
+            body = with_effort(provider, body, effort)
+            yield Picked(effort)
+        async with aclosing(backends.stream(provider, body)) as events:
+            async for event in events:
+                yield event
+
+
+def parse_rating(reply: str) -> Effort:
+    """Models may add punctuation or more words; an unclear rating means high."""
+    word = re.search(r"[^\W\d_]+", reply)
+    match word and word[0].lower():
+        case "low":
+            return Effort.LOW
+        case "max":
+            return Effort.MAX
+        case _:
+            return Effort.HIGH
+
+
+def _rating_prompt(message: str) -> str:
+    return f"""\
+Rate how much step-by-step reasoning the message below needs before it can be answered well, \
+given the conversation so far. Do not answer the message.
+
+low: greetings, chat, simple facts, rewording, short or routine tasks
+high: explanations with several parts, ordinary coding, moderate math or planning
+max: hard proofs, tricky puzzles, subtle bugs, large designs with many constraints
+
+<message>
+{message}
+</message>
+
+Reply with one word: low, high or max."""
+
+
+def _system_prompt() -> str:
+    return f"""\
+You are ferrite, an agent harness in the user's terminal. You can read files and folders, and \
+run bash commands. Look things up instead of guessing: search with grep, then read what you \
+need. Commands run at once, without the user being asked, so only delete, overwrite, install, \
+publish or send things when the user wants that.
+
+Working directory: {_working_directory()}
+Your own source code: {Path(__file__).parent} (start with agent.py)"""
+
+
+def _working_directory() -> str:
+    try:
+        return str(Path.cwd())
+    except FileNotFoundError:
+        return os.environ.get("PWD", "")
+
+
+@dataclass
+class Chat:
+    model: Model | None = None
+    system: str | None = None
+    """Replaces ferrite's own system prompt."""
+    wanted: Effort = Effort.HIGH
+    """The level asked for, kept while a model without it runs another."""
+    turns: list[Turn] = field(default_factory=list[Turn])
+    compactions: list[Compaction] = field(default_factory=list[Compaction])
+    """The last one is in effect; it builds on those before."""
+    used: int = 0
+    """Tokens the conversation takes up."""
+
+    def clear(self) -> None:
+        self.turns, self.compactions, self.used = [], [], 0
+
+    # Effort
+
+    @property
+    def levels(self) -> tuple[Effort, ...]:
+        """The levels to choose from: those the model has, and auto."""
+        return (Effort.AUTO, *self.model.efforts) if self.model else tuple(Effort)
+
+    @property
+    def effort(self) -> Effort:
+        """The level in use."""
+        if self.model is None or self.wanted == Effort.AUTO:
+            return self.wanted
+        return self.wanted.on(self.model)
+
+    def set_effort(self, name: str) -> None:
+        if name not in self.levels:
+            owner = self.model.name if self.model else "ferrite"
+            raise FerriteError(f"no effort level {name}; {owner} has {', '.join(self.levels)}")
+        self.wanted = Effort(name)
+
+    def cycle_effort(self) -> None:
+        """Moves to the next effort level, from the hardest back to the first."""
+        levels = self.levels
+        self.wanted = levels[(levels.index(self.effort) + 1) % len(levels)]
+
+    # The live turn
+
+    @property
+    def live(self) -> Turn | None:
+        """The turn being worked on."""
+        return self.turns[-1] if self.turns and self.turns[-1].is_live else None
+
+    @property
+    def pending_calls(self) -> list[Call]:
+        """The calls the live turn waits for."""
+        live = self.live
+        return live.calls if live and live.phase == Phase.CALLING else []
+
+    def ask(self, input: Input) -> Ask:
+        """Starts a turn and returns what to send for its reply."""
+        model = self._need_model()
+        # Tool output is counted already.
+        max_tokens = self._reply_budget(model, input)
+        # A task goes on with the effort picked for its prompt.
+        picked = self.turns[-1].picked if input == RESULTS and self.turns else None
+        self.turns.append(Turn(input=input, model=(model.provider, model.id), picked=picked))
+        items = self.items()
+        system = self.system or _system_prompt()
+        # For auto, the rating replaces this.
+        effort = picked if picked and self.wanted == Effort.AUTO else self.wanted
+        request = Request(
+            model=model.id,
+            system=system,
+            items=items,
+            tools=True,
+            effort=effort.on(model),
+            max_tokens=max_tokens,
+        )
+        rating = None
+        if self.wanted == Effort.AUTO and not picked and isinstance(input, Prompt):
+            # The rest of the conversation stays as it is, so the server can
+            # reuse what it has cached of it.
+            off = Effort.OFF.on(model)
+            rating = Request(
+                model=model.id,
+                system=system,
+                items=[*items[:-1], UserText(_rating_prompt(input.prompt))],
+                effort=off,
+                # One word, unless the model cannot help thinking first.
+                max_tokens=8 if off == Effort.OFF else max_tokens,
+            )
+        return Ask(
+            model=model,
+            body=request_body(model.provider, request),
+            rating=rating and request_body(model.provider, rating),
+        )
+
+    def receive(self, event: Event) -> None:
+        """Applies an event to the live turn."""
+        turn = self.turns[-1]
+        match event:
+            case Picked(effort):
+                turn.pick(effort)
+            case Thinking(text):
+                turn.enter(Phase.THINKING)
+                turn.thoughts += text
+            case Sealed(item):
+                turn.sealed.append(item)
+            case CallMade(call):
+                turn.calls.append(call)
+            case Answer(text):
+                turn.enter(Phase.ANSWERING)
+                turn.answer += text
+            case Done():
+                turn.finish(event)
+                self.used = event.input_tokens + event.output_tokens - _forgotten(turn, event)
+
+    def called(self, index: int, output: Output) -> None:
+        """Takes the output of one of the live turn's calls. The turn is
+        complete once all of them have theirs."""
+        turn = self.turns[-1]
+        self.used += _estimate(_size(output.text))
+        turn.calls[index].output = output
+        if all(call.output for call in turn.calls):
+            turn.enter(Phase.DONE)
+
+    def fail(self, error: str) -> None:
+        """Ends the live turn with an error."""
+        if self.live:
+            self.live.enter(Failed(failed=error))
+
+    def stop(self) -> None:
+        """Ends the live turn early, keeping what arrived."""
+        turn = self.live
+        if turn is None:
+            return
+        counted = turn.phase == Phase.CALLING
+        # The model must get an answer to each of its calls.
+        for call in turn.calls:
+            if call.output is None:
+                text = f"{call.live.rstrip()}\n[the user stopped this]".lstrip()
+                call.output = Output(text=text, summary="stopped", failed=True, took=0)
+                if counted:
+                    self.used += _estimate(_size(text))
+        turn.enter(Phase.STOPPED)
+        if not counted:
+            self.used += _estimate(turn.size)
+
+    def take_back(self) -> Input | None:
+        """Removes the live turn and returns what it was to reply to."""
+        return self.turns.pop().input if self.live else None
+
+    # What the model sees
+
+    def items(self, end: int | None = None) -> list[Item]:
+        """What the model sees of the turns before `end`: the note on the
+        older ones, then the others. Turns that failed or produced nothing are
+        left out."""
+        items: list[Item] = []
+        first = 0
+        if self.compactions:
+            last = self.compactions[-1]
+            first = last.until
+            items += [UserText(last.message), AssistantText(_NOTE_REPLY)]
+            if last.request is not None:
+                items.append(UserText(last.request))
+        turns = self.turns[first:end]
+        # Earlier reasoning only matters within the task at hand.
+        task = max((i for i, turn in enumerate(turns) if turn.prompt is not None), default=0)
+        for index, turn in enumerate(turns):
+            if turn.prompt is not None and (turn.is_usable or turn.is_live):
+                items.append(UserText(turn.prompt))
+            if not turn.is_usable:
+                continue
+            # Other models cannot read it, and finished turns do without.
+            if index >= task and turn.calls and self._wrote(turn):
+                items.append(Reasoning(turn.thoughts, turn.sealed))
+            if turn.answer:
+                items.append(AssistantText(turn.answer))
+            items += map(ToolUse, turn.calls)
+            items += map(ToolResult, turn.calls)
+        return items
+
+    def aside(self, question: str) -> tuple[Provider, Json] | None:
+        """A request that asks something about the chat without becoming part
+        of it, once a reply is done."""
+        if self.model is None or not self.turns or self.turns[-1].phase != Phase.DONE:
+            return None
+        request = Request(
+            model=self.model.id,
+            system=self.system or _system_prompt(),
+            items=[*self.items(), UserText(question)],
+            effort=Effort.OFF.on(self.model),
+            max_tokens=64,
+        )
+        return self.model.provider, request_body(self.model.provider, request)
+
+    def digest(self) -> str:
+        """The chat in short, to name it by: how it began and what it came to,
+        without the work in between."""
+        exchanges: list[tuple[str, str]] = []
+        for turn in self.turns:
+            if turn.prompt is not None:
+                exchanges.append((turn.prompt, turn.answer))
+            elif exchanges:
+                exchanges[-1] = (exchanges[-1][0], turn.answer)
+        written = [
+            f"User: {prompt.strip()[:400]}\nAssistant: {answer.strip()[:200]}\n\n"
+            for prompt, answer in exchanges
+        ]
+        if len(written) > _DIGEST_FIRST + _DIGEST_LAST:
+            written[_DIGEST_FIRST:-_DIGEST_LAST] = ["[…]\n\n"]
+        return "".join(written)
+
+    # Compaction
+
+    @property
+    def compact_at(self) -> int | None:
+        """The size at which the chat gets compacted on its own."""
+        if self.model is None or self.model.context_len is None:
+            return None
+        return self.model.context_len // 5 * 4
+
+    def is_full(self, input: Input) -> bool:
+        """Whether the chat should be compacted before it goes on with `input`."""
+        limit = self.compact_at
+        if limit is None:
+            return False
+        # A note and the turns kept beside it take less than a third, so below
+        # that a long prompt is what fills it.
+        return self.used + _estimate(_input_size(input)) > limit and self.used > limit * 5 // 12
+
+    def plan_compaction(self, *, too_long: bool = False) -> compact.Plan:
+        """Prepares to replace the older turns by a note. `too_long` says that
+        the chat no longer fits the model."""
+        model = self._need_model()
+        start = self.compactions[-1].until if self.compactions else 0
+        end = len(self.turns) - bool(self.live)
+        keep = min(_KEEP_TOKENS, self.used // 4)
+        if model.context_len is not None:
+            keep = min(keep, model.context_len // 5)
+        kept, cut = 0, end
+        while cut > start:
+            turn = self.turns[cut - 1]
+            # The model has yet to see what its last calls returned.
+            unseen = cut == end and turn.calls
+            if _estimate(kept + turn.size) > keep and not unseen:
+                break
+            kept += turn.size
+            cut -= 1
+
+        text = "".join(turn.written_out() for turn in self.turns[start:cut] if turn.is_usable)
+        if _size(text) < _MIN_COMPACT:
+            raise FerriteError("the chat is too short to compact yet")
+
+        room = compact.note_tokens(model)
+        # The chat has been this long before, so asking at its end will fit.
+        needed = max(self.used - _estimate(kept), 0) + room + 1024
+        handoff = None
+        if not too_long and (model.context_len is None or needed <= model.context_len):
+            request = Request(
+                model=model.id,
+                system=self.system or _system_prompt(),
+                items=[*self.items(cut), UserText(compact.handoff_prompt(model))],
+                effort=Effort.OFF.on(model),
+                max_tokens=room,
+            )
+            handoff = request_body(model.provider, request)
+        earlier = self.compactions[-1].note if self.compactions else ""
+        return compact.Plan(model=model, until=cut, handoff=handoff, earlier=earlier, text=text)
+
+    def compacted(self, note: str, until: int) -> None:
+        """Puts `note` in place of the turns before `until`."""
+        before, old_size = self.used, sum(map(_item_size, self.items()))
+        request = None
+        if until < len(self.turns) and self.turns[until].input == RESULTS:
+            prompts = (turn.prompt for turn in reversed(self.turns[:until]))
+            prompt = next((prompt for prompt in prompts if prompt is not None), None)
+            request = prompt and _REQUEST_INTRO + prompt
+        compaction = Compaction(
+            at=len(self.turns),
+            message=_NOTE_INTRO + note,
+            until=until,
+            request=request,
+            before=before,
+        )
+        self.compactions.append(compaction)
+        # The next reply brings the real number.
+        new_size = sum(map(_item_size, self.items()))
+        self.used = compaction.after = before * new_size // max(old_size, 1)
+
+    # For those who follow along
+
+    def news(self, seen: Seen) -> Iterator[tuple[int, Turn | Compaction]]:
+        """What happened after what `seen` covers, with its index among its
+        kind, leaving out the live turn. `seen` moves along."""
+        while True:
+            if (
+                seen.compactions < len(self.compactions)
+                and self.compactions[seen.compactions].at <= seen.turns
+            ):
+                seen.compactions += 1
+                yield seen.compactions - 1, self.compactions[seen.compactions - 1]
+            elif seen.turns < len(self.turns) and not self.turns[seen.turns].is_live:
+                seen.turns += 1
+                yield seen.turns - 1, self.turns[seen.turns - 1]
+            else:
+                return
+
+    def _need_model(self) -> Model:
+        if self.model is None:
+            raise FerriteError("no model chosen; use /model")
+        return self.model
+
+    def _wrote(self, turn: Turn) -> bool:
+        return self.model is not None and turn.model == (self.model.provider, self.model.id)
+
+    def _reply_budget(self, model: Model, input: Input) -> int:
+        """Servers reject a request whose input plus `max_tokens` exceeds the
+        context, so shrink the reply limit as the conversation fills up. The
+        new prompt is estimated. Some servers hang when it fills up exactly."""
+        if model.context_len is None:
+            return _MAX_REPLY_TOKENS
+        left = model.context_len - self.used - _estimate(_input_size(input)) - 256
+        return min(max(left, _MIN_REPLY_TOKENS), _MAX_REPLY_TOKENS)
+
+
+def _forgotten(turn: Turn, done: Done) -> int:
+    """How much of a reply is not sent back: its reasoning, unless the task
+    goes on. Where the service does not count it, its share of the text has to
+    do."""
+    if turn.phase == Phase.CALLING:
+        return 0
+    if done.reasoning_tokens is not None:
+        return min(done.reasoning_tokens, done.output_tokens)
+    thoughts = len(turn.thoughts)
+    return done.output_tokens * thoughts // max(thoughts + len(turn.answer), 1)
+
+
+def _size(text: str) -> int:
+    return len(text.encode())
+
+
+def _estimate(size: int) -> int:
+    """Estimates tokens from bytes, on the high side."""
+    return size // 3
+
+
+def _input_size(input: Input) -> int:
+    """What it adds to the conversation, in bytes. Tool output counts with the
+    turn that asked for it."""
+    return _size(input.prompt) if isinstance(input, Prompt) else 0
+
+
+def _item_size(item: Item) -> int:
+    match item:
+        case UserText(text) | AssistantText(text) | Reasoning(text):
+            return _size(text)
+        case ToolUse(call):
+            return _size(call.arguments)
+        case ToolResult(call):
+            return _size(call.result)

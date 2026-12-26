@@ -1,0 +1,387 @@
+"""The conversation as widgets."""
+
+import time
+from itertools import takewhile
+
+from rich.text import Text
+from textual import events
+from textual.app import ComposeResult
+from textual.containers import Vertical, VerticalScroll
+from textual.content import Content
+from textual.widget import Widget
+from textual.widgets import Markdown, Static
+
+from ferrite import tools
+from ferrite.app import App, tokens
+from ferrite.chat import Compaction, Failed, Phase, Seen, Turn
+from ferrite.models import Call
+
+_PREVIEW = 8
+"""How many lines of a running command's output show while it is folded."""
+_SHOWN = 25
+"""How many steps show at first. There can be twice as many before old ones go."""
+_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+type Step = Turn | Compaction
+
+
+class Transcript(VerticalScroll, can_focus=False):
+    """Shows the latest steps of the chat, and earlier ones when asked: every
+    paragraph is a widget, and thousands of those are slow."""
+
+    def __init__(self) -> None:
+        super().__init__(id="transcript")
+        self._chat = 0
+        """The chat this is, as `App.chats` counts."""
+        self._steps: list[Step] = []
+        """What is over."""
+        self._seen = Seen()
+        """What `_steps` holds."""
+        self._first = 0
+        """The first of them that shows."""
+        self._shown: list[tuple[Step, Widget]] = []
+        """From there on, and the live turn."""
+        self._live: TurnView | None = None
+        """The last one that may not have been complete when it was drawn."""
+        self._waiting: Static | None = None
+        self._unfolded = False
+        self._earlier = Static(id="earlier")
+        # As high as the window at least: Textual would move anything shorter to
+        # the bottom while it follows the end.
+        self._turns = Vertical(self._earlier, id="turns")
+
+    def compose(self) -> ComposeResult:
+        yield self._turns
+
+    @property
+    def is_empty(self) -> bool:
+        return not self._shown and self._waiting is None
+
+    async def show(self, app: App) -> None:
+        """Brings the widgets up to date with the chat."""
+        if self._chat != app.chats:
+            await self._start_over(app.chats)
+        self._steps += (step for _, step in app.chat.news(self._seen))
+        live = app.chat.live
+        if self._live:
+            await self._live.show()
+        if len(self._steps) - self._first > 2 * _SHOWN and self.is_vertical_scroll_end:
+            await self._start_at(len(self._steps) - _SHOWN)
+
+        wanted = [*self._steps[self._first :], *([live] if live else [])]
+        pairs = zip(wanted, self._shown, strict=False)
+        same = sum(1 for _ in takewhile(lambda pair: pair[0] is pair[1][0], pairs))
+        # A turn is gone if it did not fit, and gets sent again.
+        for _, gone in self._shown[same:]:
+            await gone.remove()
+        self._shown[same:] = [(step, self._view(step)) for step in wanted[same:]]
+        await self._turns.mount_all([new for _, new in self._shown[same:]], before=self._waiting)
+
+        last = self._shown[-1][1] if self._shown else None
+        self._live = last if live and isinstance(last, TurnView) else None
+        if live and live.prompt is not None and same < len(wanted):
+            # The user wants to see the reply.
+            self.anchor()
+        await self._show_waiting(app.waiting_prompt)
+
+    async def show_earlier(self) -> None:
+        """Shows more of what came before."""
+        height = self._turns.size.height
+        await self._start_at(max(self._first - _SHOWN, 0))
+        # What was in view stays there.
+        self.call_after_refresh(
+            lambda: self.scroll_relative(y=self._turns.size.height - height, animate=False)
+        )
+
+    async def page(self, pages: int) -> None:
+        if pages > 0:
+            self.scroll_page_down(animate=False)
+        elif self.scroll_y > 0:
+            self.scroll_page_up(animate=False)
+        elif self._first:
+            await self.show_earlier()
+
+    async def on_click(self, event: events.Click) -> None:
+        if event.widget is self._earlier:
+            await self.show_earlier()
+
+    def unfold_all(self) -> None:
+        """Unfolds everything, or folds it again."""
+        self._unfolded = not self._unfolded
+        for fold in self.query(Fold):
+            fold.set_open(self._unfolded)
+        for turn in self.query(TurnView):
+            turn.unfolded = self._unfolded
+
+    async def _start_over(self, chat: int) -> None:
+        await self._turns.remove_children([view for _, view in self._shown])
+        self._chat, self._steps, self._seen, self._shown = chat, [], Seen(), []
+        self._first, self._live = 0, None
+        self._earlier.display = False
+
+    async def _start_at(self, first: int) -> None:
+        """Makes `first` the first step that shows."""
+        if first < self._first:
+            more = [(step, self._view(step)) for step in self._steps[first : self._first]]
+            await self._turns.mount_all([view for _, view in more], after=self._earlier)
+            self._shown[:0] = more
+        else:
+            count = first - self._first
+            await self._turns.remove_children([view for _, view in self._shown[:count]])
+            del self._shown[:count]
+        self._first = first
+        self._earlier.display = first > 0
+        self._earlier.update(f"▴ {first} earlier steps")
+
+    def _view(self, step: Step) -> Widget:
+        if isinstance(step, Turn):
+            return TurnView(step, unfolded=self._unfolded)
+        return NoteView(step, unfolded=self._unfolded)
+
+    async def _show_waiting(self, prompt: str | None) -> None:
+        """Shows a prompt that goes out once the chat is compacted."""
+        if self._waiting and prompt is None:
+            await self._waiting.remove()
+            self._waiting = None
+        elif self._waiting is None and prompt is not None:
+            self._waiting = _prompt(prompt)
+            await self._turns.mount(self._waiting)
+
+
+class Fold(Vertical):
+    """A line that unfolds to more when clicked. The rest is only made then, as
+    there can be a lot of it."""
+
+    def __init__(self, *, unfolded: bool) -> None:
+        super().__init__()
+        self._head = Static(classes="head")
+        self._body: Widget | None = None
+        self._open = unfolded
+
+    def on_mount(self) -> None:
+        self.mount(self._head)
+        self._head.can_focus = False
+        self.refold()
+
+    def on_click(self) -> None:
+        # Not when text was selected.
+        if not self.screen.get_selected_text():
+            self.set_open(not self._open)
+
+    def set_open(self, on: bool) -> None:
+        self._open = on
+        if self.is_mounted:
+            self.refold()
+
+    def refold(self) -> None:
+        """Shows the line and what belongs under it."""
+        self._head.update(self.head())
+        wanted = self.body()
+        if wanted is None:
+            if self._body:
+                self._body.remove()
+                self._body = None
+        elif self._body is None:
+            self._body = wanted
+            self.mount(wanted)
+        else:
+            self.update_body(self._body)
+
+    @property
+    def mark(self) -> str:
+        return "▾ " if self._open else "▸ "
+
+    def head(self) -> Content:
+        raise NotImplementedError
+
+    def body(self) -> Widget | None:
+        """What to show under the line now, if anything."""
+        raise NotImplementedError
+
+    def update_body(self, body: Widget) -> None:
+        """Brings the widget that `body` once made up to date."""
+
+
+class ThoughtsView(Fold):
+    def __init__(self, turn: Turn, *, unfolded: bool) -> None:
+        super().__init__(unfolded=unfolded)
+        self._turn = turn
+        self._began = time.monotonic()
+        self._shown = turn.thoughts
+
+    def head(self) -> Content:
+        if self._turn.thought_for is not None:
+            text = f"{self.mark}Thought for {took(self._turn.thought_for)}"
+        else:
+            since = time.monotonic() - self._began
+            text = f"{spinner(since)} Thinking… {elapsed(since)}"
+        return Content.styled(text, "dim")
+
+    def body(self) -> Widget | None:
+        if not self._open or not self._turn.thoughts:
+            return None
+        self._shown = self._turn.thoughts
+        return Markdown(self._shown, classes="thoughts", open_links=False)
+
+    def update_body(self, body: Widget) -> None:
+        if self._turn.thoughts != self._shown and isinstance(body, Markdown):
+            body.append(self._turn.thoughts[len(self._shown) :])
+            self._shown = self._turn.thoughts
+
+
+class CallView(Fold):
+    def __init__(self, call: Call, *, stopped: bool, unfolded: bool) -> None:
+        super().__init__(unfolded=unfolded)
+        self.call = call
+        self.stopped = stopped
+        self._began = time.monotonic()
+
+    def head(self) -> Content:
+        title, target = tools.describe(self.call)
+        first, _, more = target.strip().partition("\n")
+        done = self.call.output
+        if done is None:
+            since = time.monotonic() - self._began
+            mark, facts, style = f"{spinner(since)} ", elapsed(since), "dim"
+        else:
+            parts = [done.summary] if done.summary else []
+            if done.took >= 0.1:
+                parts.append(took(done.took))
+            if done.failed and not parts:
+                parts.append("failed")
+            mark, facts = self.mark, " · ".join(parts)
+            style = "$error" if done.failed and not self.stopped else "dim"
+        # The command makes room for the facts.
+        room = self.content_size.width - len(mark) - len(title) - len(facts) - 3
+        command = Content(first + (" …" if more else ""))
+        if room > 0:
+            command = command.truncate(room, ellipsis=True)
+        return Content.assemble((mark, "dim"), (title, "bold"), " ", command, "  ", (facts, style))
+
+    def on_resize(self) -> None:
+        self.refold()
+
+    def body(self) -> Widget | None:
+        text = self._text()
+        return Static(text, classes="output") if text is not None else None
+
+    def update_body(self, body: Widget) -> None:
+        text = self._text()
+        if text is not None and isinstance(body, Static):
+            body.update(text)
+
+    def _text(self) -> Text | None:
+        done = self.call.output
+        output = (done.text if done else self.call.live).rstrip()
+        if not self._open:
+            lines = output.splitlines()[-_PREVIEW:]
+            return Text.from_ansi("\n".join(lines)) if lines and done is None else None
+        _, target = tools.describe(self.call)
+        return Text(f"{target.strip()}\n\n") + Text.from_ansi(output)
+
+
+class NoteView(Fold):
+    """The line where the chat was compacted; it unfolds to the note."""
+
+    def __init__(self, compaction: Compaction, *, unfolded: bool) -> None:
+        super().__init__(unfolded=unfolded)
+        self._compaction = compaction
+
+    def head(self) -> Content:
+        before, after = tokens(self._compaction.before), tokens(self._compaction.after)
+        return Content.styled(f"{self.mark}Compacted · {before} → {after} tokens", "dim")
+
+    def body(self) -> Widget | None:
+        if not self._open:
+            return None
+        return Markdown(self._compaction.note, classes="output", open_links=False)
+
+
+class TurnView(Vertical):
+    """The prompt, the reasoning, the answer and the tool calls."""
+
+    def __init__(self, turn: Turn, *, unfolded: bool) -> None:
+        super().__init__()
+        self.unfolded = unfolded
+        self.turn = turn
+        self._thoughts: ThoughtsView | None = None
+        self._answer: Markdown | None = None
+        self._shown = ""
+        """The part of the answer that shows."""
+        self._calls: list[CallView] = []
+        self._ended = False
+
+    async def on_mount(self) -> None:
+        if self.turn.prompt is not None:
+            await self.mount(_prompt(self.turn.prompt))
+        await self.show()
+
+    async def show(self) -> None:
+        """Brings the widgets up to date. Parts are only ever added to."""
+        turn = self.turn
+        await self._show_thoughts(turn)
+        await self._show_answer(turn)
+        for call in turn.calls[len(self._calls) :]:
+            self._calls.append(CallView(call, stopped=False, unfolded=self.unfolded))
+            await self.mount(self._calls[-1])
+        for view in self._calls:
+            view.stopped = turn.phase == Phase.STOPPED
+            view.refold()
+        if (ending := _ending(turn)) and not self._ended:
+            self._ended = True
+            await self.mount(ending)
+
+    async def _show_thoughts(self, turn: Turn) -> None:
+        if turn.phase != Phase.THINKING and turn.thought_for is None:
+            return
+        if self._thoughts is None:
+            self._thoughts = ThoughtsView(turn, unfolded=self.unfolded)
+            await self.mount(self._thoughts, before=self._answer)
+        else:
+            self._thoughts.refold()
+
+    async def _show_answer(self, turn: Turn) -> None:
+        # More may arrive while this is being drawn.
+        answer, shown = turn.answer, self._shown
+        if answer == shown:
+            return
+        self._shown = answer
+        if self._answer is None:
+            self._answer = Markdown(answer, classes="answer", open_links=False)
+            await self.mount(self._answer)
+        else:
+            await self._answer.append(answer[len(shown) :])
+
+
+def _prompt(text: str) -> Static:
+    # As typed: what the user pasted is not always Markdown.
+    return Static(Content(text), classes="prompt")
+
+
+def _ending(turn: Turn) -> Static | None:
+    match turn.phase:
+        case Phase.STOPPED:
+            return Static(Content.styled("Stopped", "dim"), classes="ending")
+        case Phase.CUT_OFF:
+            text = Content.styled("Cut off at the length limit", "$warning")
+            return Static(text, classes="ending")
+        case Failed(failed=error):
+            return Static(Content.styled(error, "$error"), classes="ending")
+        case _:
+            return None
+
+
+def spinner(since: float) -> str:
+    return _SPINNER[int(since * 10) % len(_SPINNER)]
+
+
+def elapsed(seconds: float) -> str:
+    """How long something has been going on."""
+    minutes, rest = divmod(int(seconds), 60)
+    return f"{minutes}m {rest:02}s" if minutes else f"{rest}s"
+
+
+def took(seconds: float) -> str:
+    """How long something took."""
+    return f"{seconds:.1f}s" if seconds < 60 else elapsed(seconds)

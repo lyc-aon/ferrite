@@ -1,0 +1,236 @@
+"""What the model can do besides talking."""
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic import BaseModel, ValidationError
+
+from ferrite import shell
+from ferrite.errors import FerriteError
+from ferrite.models import Call, Json, Model, Output
+
+_MAX_OUTPUT = 50_000
+"""The most one call returns, in bytes."""
+_MIN_OUTPUT = 2_000
+_CONTEXT_LEN = 32_768
+"""Assumed for models that do not say."""
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    parameters: Json
+    """The JSON schema of its arguments."""
+
+
+ALL = (
+    Tool(
+        name="read",
+        description=(
+            "Reads a text file, or lists a folder. Lines come numbered as `12: text`; the "
+            "numbers are not part of the file. Long files come in parts: the last line then "
+            "says which offset to go on from. Read only the parts you need."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File or folder, absolute or relative to the working directory",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "First line to read, counting from 1",
+                },
+                "limit": {"type": "integer", "description": "How many lines to read"},
+            },
+            "required": ["path"],
+        },
+    ),
+    Tool(
+        name="bash",
+        description=(
+            "Runs a bash command in the working directory and returns its output, stdout and "
+            "stderr together. Every call starts a new shell, so `cd` and variables do not carry "
+            "over. There is no input and no terminal. Of long output only the beginning and the "
+            "end come back; narrow it down, or write it to a file and read that. To leave "
+            "something running, send its output to a file and end the command with &."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {
+                    "type": "integer",
+                    "description": "Seconds before it is stopped; 120 if left out",
+                },
+            },
+            "required": ["command"],
+        },
+    ),
+)
+
+
+class Read(BaseModel):
+    path: str
+    offset: int | None = None
+    limit: int | None = None
+
+
+class Bash(BaseModel):
+    command: str
+    timeout: int | None = None
+
+
+@dataclass(frozen=True)
+class Result:
+    text: str
+    """For the model."""
+    summary: str = ""
+    """A few words for the user."""
+    failed: bool = False
+
+
+async def run(
+    calls: Sequence[Call], model: Model, on_output: Callable[[int, str], object]
+) -> AsyncIterator[tuple[int, Output]]:
+    """Runs a reply's calls in order, and gives the output of each with its
+    index. Together they take at most a quarter of the model's context.
+    `on_output` hears what a call has written so far."""
+    room = (model.context_len or _CONTEXT_LEN) // 4 * 3 // max(len(calls), 1)
+    room = min(max(room, _MIN_OUTPUT), _MAX_OUTPUT)
+    for index, call in enumerate(calls):
+        began = time.monotonic()
+        try:
+            result = await _run(call, room, lambda text, index=index: on_output(index, text))
+        except (FerriteError, OSError) as error:
+            result = Result(f"Error: {_explain(error)}", failed=True)
+        took = time.monotonic() - began
+        yield (
+            index,
+            Output(text=result.text, summary=result.summary, failed=result.failed, took=took),
+        )
+
+
+async def _run(call: Call, room: int, on_output: Callable[[str], object]) -> Result:
+    match call.name:
+        case "read":
+            return await asyncio.to_thread(read, _arguments(call, Read), room)
+        case "bash":
+            args = _arguments(call, Bash)
+            seconds = max(args.timeout or 120, 1)
+            text, failure = await shell.run(
+                args.command, seconds=seconds, room=room, on_output=on_output
+            )
+            return Result(text, summary=failure or "", failed=failure is not None)
+        case name:
+            raise FerriteError(f"there is no tool called {name}")
+
+
+def _arguments[T: BaseModel](call: Call, kind: type[T]) -> T:
+    try:
+        return kind.model_validate_json(call.arguments)
+    except ValidationError as error:
+        problems = (
+            f"{'.'.join(map(str, problem['loc']))}: {problem['msg']}".removeprefix(": ")
+            for problem in error.errors()
+        )
+        raise FerriteError(f"bad arguments: {'; '.join(problems)}") from error
+
+
+def _explain(error: Exception) -> str:
+    if isinstance(error, OSError) and error.strerror:
+        return f"{error.filename}: {error.strerror}" if error.filename else error.strerror
+    return str(error)
+
+
+def describe(call: Call) -> tuple[str, str]:
+    """What a call does, for the user, and what it does it to."""
+    title, argument = {"read": ("Read", "path"), "bash": ("Run", "command")}.get(
+        call.name, (call.name, "")
+    )
+    try:
+        target = json.loads(call.arguments)[argument]
+    except (ValueError, LookupError, TypeError):
+        target = None
+    # Shown as written if it is not what it should be.
+    return title, target if isinstance(target, str) else call.arguments
+
+
+def read(args: Read, room: int) -> Result:
+    if not args.path:
+        raise FerriteError("the path is empty")
+    path = Path(args.path)
+    # `~name` is someone else's home; leave it alone.
+    if path.parts[0] == "~":
+        path = path.expanduser()
+    if path.is_dir():
+        return _list(path, room)
+    path.stat()
+    # Devices and pipes may never end.
+    if not path.is_file():
+        raise FerriteError(f"{path} is not a file")
+
+    first = max(args.offset or 1, 1)
+    end = first + args.limit if args.limit is not None else None
+    lines: list[str] = []
+    used = number = 0
+    # The first line that no longer fits.
+    cut = None
+    with path.open("rb") as file:
+        for number, line in enumerate(file, 1):
+            if b"\0" in line:
+                raise FerriteError(f"{path} is not a text file")
+            if number < first or (end is not None and number >= end) or cut is not None:
+                continue
+            line = line.rstrip(b"\r\n")
+            if used + len(line) + 8 <= room:
+                lines.append(f"{number}: {line.decode(errors='replace')}\n")
+                used += len(lines[-1].encode())
+            elif not lines:
+                start = line[:room].decode(errors="ignore")
+                lines.append(f"{number}: {start}… [line cut]\n")
+                used = room
+            else:
+                cut = number
+    if not number:
+        return Result("[the file is empty]", "empty")
+    if first > number:
+        raise FerriteError(f"{path} has only {number} lines")
+    last = first + len(lines) - 1
+    whole = first == 1 and last == number
+    summary = f"{number} lines" if whole else f"lines {first}–{last} of {number}"
+    if last < number:
+        lines.append(f"[{summary}; go on with offset {last + 1}]")
+    return Result("".join(lines), summary)
+
+
+def _list(path: Path, room: int) -> Result:
+    entries: list[str] = []
+    for entry in path.iterdir():
+        # Follows links; broken ones have no size.
+        try:
+            size = entry.stat().st_size
+        except OSError:
+            entries.append(entry.name)
+        else:
+            entries.append(f"{entry.name}/" if entry.is_dir() else f"{entry.name}  {size} bytes")
+    if not entries:
+        return Result("[the folder is empty]", "empty")
+    entries.sort()
+    shown: list[str] = []
+    used = 0
+    for entry in entries:
+        used += len(entry.encode()) + 1
+        if used > room:
+            break
+        shown.append(f"{entry}\n")
+    summary = "1 entry" if len(entries) == 1 else f"{len(entries)} entries"
+    if len(shown) < len(entries):
+        shown.append(f"[{len(entries) - len(shown)} more entries]")
+    return Result("".join(shown), summary)

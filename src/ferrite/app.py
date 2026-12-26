@@ -1,0 +1,610 @@
+"""The chat as the user works with it: its state, and what commands do to it.
+
+`tern` and `tui` each show it in their own way.
+"""
+
+import asyncio
+import os
+import subprocess
+import sys
+from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import suppress
+from enum import Enum, auto
+from pathlib import Path
+from typing import Any, Protocol
+
+from ferrite import naming, sessions, store, suggest
+from ferrite.agent import Agent
+from ferrite.backends import Backends, Catalog, Settings
+from ferrite.backends.responses import USAGE_URL
+from ferrite.chat import Chat, Phase, Prompt
+from ferrite.errors import FerriteError
+from ferrite.models import Effort, Event, Json, Model, Provider
+
+SETTINGS = "settings.json"
+
+HELP = """\
+**/model** or **^L** choose a model · **/login** use your ChatGPT plan · **/logout**
+
+**/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
+**/compact** shorten a long one
+
+**/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit
+
+**⇧⇥** next effort level · **⇧⏎** new line · **↑** earlier messages · **esc** stop a reply"""
+
+
+class Start(Enum):
+    """Which chat to start with."""
+
+    NEW = auto()
+    CONTINUE = auto()
+    """The last one in this folder."""
+    RESUME = auto()
+    """One the user picks."""
+
+
+class View(Protocol):
+    """What shows the app."""
+
+    more_help: str
+    """Added to `/help`: what is special to this view."""
+
+    @property
+    def draft(self) -> str:
+        """The message being written."""
+        ...
+
+    def put_draft(self, text: str) -> None: ...
+
+    def changed(self) -> None:
+        """Something is different. Called often, so drawing should wait a little."""
+        ...
+
+    def show_models(self) -> None:
+        """Lets the user choose a model."""
+        ...
+
+    def show_chats(self) -> None:
+        """Lets the user choose an earlier chat."""
+        ...
+
+
+class App:
+    """Everything here runs on one event loop, so nothing needs locks: work in
+    the background changes the state itself, then tells the view."""
+
+    def __init__(
+        self, backends: Backends, chat: Chat, settings: Settings, wanted: str | None = None
+    ) -> None:
+        self.chat = chat
+        self.chats = 0
+        """Counts the chats there were, so that views notice when one is left."""
+        self.catalog = Catalog()
+        self.account: str | None = None
+        """The ChatGPT account signed in to."""
+        self.notice: str | None = None
+        """Shown above the composer until the next message, as Markdown."""
+        self.session = sessions.Session()
+        self.agent = Agent(backends, chat, on_event=self._on_event, on_problem=self._tell)
+        self.view: View
+        self._backends = backends
+        self._settings = settings
+        self._wanted = wanted
+        """The model named on the command line, until it has been looked up."""
+        self._unsaved = False
+        """Saving failed, and the user knows."""
+        self._suggestion: str | None = None
+        """A guess at the next message, offered while the composer is empty."""
+        # What goes on in the background.
+        self._work: asyncio.Task[None] | None = None
+        self._loading: asyncio.Task[None] | None = None
+        self._naming: asyncio.Task[None] | None = None
+        self._suggesting: asyncio.Task[None] | None = None
+        self._login: asyncio.Task[None] | None = None
+        self._others: set[asyncio.Task[None]] = set()
+
+    def start(self, view: View, start: Start) -> None:
+        self.view = view
+        match start:
+            case Start.NEW:
+                pass
+            case Start.CONTINUE:
+                self._continue_last()
+            case Start.RESUME:
+                view.show_chats()
+        self._load_catalog()
+
+    def close(self) -> None:
+        """Leaves everything in good order."""
+        self.stop()
+        self.save()
+        self.session.close()
+
+    # What the views show
+
+    @property
+    def is_busy(self) -> bool:
+        """Whether a reply or a compaction is on its way."""
+        return self._work is not None
+
+    @property
+    def is_loading(self) -> bool:
+        """Whether the catalog is on its way."""
+        return self._loading is not None
+
+    @property
+    def title(self) -> str:
+        return self.session.name or "ferrite"
+
+    @property
+    def model_label(self) -> str:
+        if self.chat.model:
+            return self.chat.model.name
+        return "Looking for models…" if self.is_loading else "No model"
+
+    @property
+    def effort(self) -> tuple[str, Effort]:
+        """The effort level to show, and the one it comes down to: they differ
+        once auto has picked one."""
+        effort = self.chat.effort
+        picked = self.chat.turns[-1].picked if self.chat.turns else None
+        if effort == Effort.AUTO and picked:
+            return f"auto · {picked}", picked
+        return effort, effort
+
+    @property
+    def uses_plan(self) -> bool:
+        return self.chat.model is not None and self.chat.model.provider == Provider.CHATGPT
+
+    @property
+    def suggestion(self) -> str | None:
+        """The guess to show now."""
+        return None if self.is_busy or self.view.draft else self._suggestion
+
+    @property
+    def waiting_prompt(self) -> str | None:
+        """A prompt that will be sent once the chat is compacted."""
+        waiting = self.agent.waiting
+        if self.agent.compacting and isinstance(waiting, Prompt):
+            return waiting.prompt
+        return None
+
+    # Messages and commands
+
+    def submit(self, text: str) -> bool:
+        """Runs a command or sends a message. Returns `False` to quit."""
+        text = text.strip()
+        self.notice = None
+        self._drop_suggestion()
+        command, _, argument = text.partition(" ")
+        match command, argument.strip():
+            case "/quit" | "/exit", "":
+                return False
+            case "/help", "":
+                self.notice = f"{HELP}\n\n{self.view.more_help}".strip()
+            case "/new", "":
+                self._leave_chat()
+            case "/rename", name:
+                self._rename(name)
+            case "/resume", "":
+                self.view.show_chats()
+            case "/compact", "":
+                self._compact()
+            case "/suggest", "":
+                self._toggle_suggestions()
+            case "/model", "":
+                self.choose_model()
+            case "/login", "":
+                self.sign_in()
+            case "/login", "new":
+                self.sign_in(other=True)
+            case "/logout", "":
+                self._spawn(self._sign_out())
+            case "/effort", "":
+                self.chat.cycle_effort()
+            case "/effort", level:
+                try:
+                    self.chat.set_effort(level)
+                except FerriteError as error:
+                    self.notice = str(error)
+            case _, "" if text.startswith("/") and "/" not in text[1:] and "\n" not in text:
+                self.notice = f"Unknown command `{text}`. Try **/help**."
+            case _:
+                self._ask(text)
+        self.view.changed()
+        return True
+
+    def can_send(self, text: str) -> bool:
+        """During a reply a message has to wait. One can be left during a
+        compaction, which goes out afterwards."""
+        if self.agent.compacting:
+            return self.agent.waiting is None and not text.startswith("/")
+        return not self.is_busy and bool(text.strip())
+
+    def send(self, text: str) -> bool:
+        """Submits what the user wrote, if `can_send`. Returns `False` to quit."""
+        if self.agent.compacting:
+            self.agent.waiting = Prompt(prompt=text.strip())
+            self.view.changed()
+            return True
+        return self.submit(text)
+
+    def interrupt(self) -> bool:
+        """Stops what is going on. Returns whether anything was."""
+        if self.is_busy:
+            self.stop()
+        elif self._login:
+            self._login.cancel()
+            self._login = None
+            self.notice = None
+        else:
+            return False
+        self.view.changed()
+        return True
+
+    def stop(self) -> None:
+        if self._work:
+            self._work.cancel()
+            self._work = None
+        self._settle()
+
+    def _settle(self) -> None:
+        """Once the agent has ended, by itself or not: gives back what it did
+        not send. The history has it too."""
+        unsent = self.agent.stop()
+        if unsent is not None and not self.view.draft:
+            self.view.put_draft(unsent)
+
+    def _on_event(self, event: Event | None) -> None:
+        if event is None:
+            # A turn may be complete.
+            self.save()
+        self.view.changed()
+
+    def _ask(self, prompt: str) -> None:
+        if self.chat.model is None:
+            self.notice = (
+                "Still looking for models; send again in a moment."
+                if self.is_loading
+                else "No model chosen. **/model** choose one · **/login** use ChatGPT"
+            )
+            self.view.put_draft(prompt)
+            return
+        # Already here, so that it comes back if this is stopped before it starts.
+        waiting = self.agent.waiting = Prompt(prompt=prompt)
+        self._start_work(lambda: self.agent.run(waiting))
+
+    def _compact(self) -> None:
+        try:
+            plan = self.chat.plan_compaction()
+        except FerriteError as error:
+            self.notice = f"Nothing done: {error}."
+        else:
+            self._start_work(lambda: self.agent.compact(plan))
+
+    def _start_work(self, work: Callable[[], Awaitable[None]]) -> None:
+        async def then_follow_up() -> None:
+            await work()
+            self._work = None
+            self._settle()
+            self.save()
+            # Uses the pause after a reply.
+            self._suggest()
+            self._name()
+
+        self._work = self._spawn(then_follow_up())
+
+    # Models
+
+    def choose_model(self) -> None:
+        """Opens the list of models, and looks for new ones meanwhile."""
+        self.notice = None
+        if not self.is_loading:
+            self._load_catalog()
+        self.view.show_models()
+
+    def pick_model(self, model: Model) -> None:
+        self.chat.model = model
+        self._settings.model = (model.provider, model.id)
+        self._remember(model=self._settings.model)
+        self.view.changed()
+
+    def _load_catalog(self) -> None:
+        if self._loading:
+            self._loading.cancel()
+        self._loading = self._spawn(self._find_models())
+
+    async def _find_models(self) -> None:
+        catalog = await self._backends.catalog()
+        # Listing models can end an expired sign-in, so ask afterwards.
+        try:
+            self.account = self._backends.chatgpt.auth.email()
+        except FerriteError as error:
+            self.account = None
+            catalog.problems.append(str(error))
+        self.catalog = catalog
+        self._loading = None
+        if self.chat.model is None:
+            try:
+                self.chat.model = catalog.choose(self._wanted, self._settings)
+            except FerriteError as error:
+                # While signing in, the notice says how to go on.
+                if not self._login:
+                    self.notice = (
+                        f"No model yet: {error}\n\n**/model** try again · **/login** use ChatGPT"
+                    )
+            self._wanted = None
+
+    # The ChatGPT plan
+
+    def sign_in(self, *, other: bool = False) -> None:
+        if self._login:
+            self._login.cancel()
+        self._login = self._spawn(self._sign_in(other=other))
+
+    async def _sign_in(self, *, other: bool) -> None:
+        def open_page(url: str) -> None:
+            self._tell(
+                "Continue in your browser. If it did not open: "
+                f"[sign in here]({url}) · **esc** cancel"
+            )
+            open_browser(url)
+
+        try:
+            signed_in = await self._backends.chatgpt.auth.sign_in(open_page, other=other)
+        except FerriteError as error:
+            self._login = None
+            self.notice = f"Could not sign in: {error}"
+            return
+        self._login = None
+        self._load_catalog()
+        self.choose_model()
+        hello = "Now using" if signed_in.first else "Using"
+        self.notice = (
+            f"{hello} your ChatGPT plan as {signed_in.email}. ferrite counts toward its limits: "
+            f"[manage usage]({USAGE_URL})"
+        )
+
+    async def _sign_out(self) -> None:
+        try:
+            confirmed = await self._backends.chatgpt.auth.sign_out()
+        except FerriteError as error:
+            self.notice = f"Could not sign out: {error}"
+            return
+        self.notice = (
+            "Signed out of ChatGPT."
+            if confirmed
+            else "Signed out here, but OpenAI did not confirm. You can remove ferrite in ChatGPT "
+            "under Settings, Security."
+        )
+        if self.uses_plan:
+            self.chat.model = None
+        self._load_catalog()
+
+    # Suggestions
+
+    def _suggest(self) -> None:
+        """Asks the model what the user might say next."""
+        if self._settings.suggests and not self.view.draft:
+            aside = self.chat.aside(suggest.PROMPT)
+            if aside:
+                self._suggesting = self._spawn(self._guess(*aside))
+
+    async def _guess(self, provider: Provider, body: Json) -> None:
+        if (reply := await self._ask_aside(provider, body)) is not None:
+            self._suggestion = suggest.parse(reply)
+        self._suggesting = None
+
+    def _drop_suggestion(self) -> None:
+        self._suggestion = None
+        if self._suggesting:
+            self._suggesting.cancel()
+            self._suggesting = None
+
+    def _toggle_suggestions(self) -> None:
+        on = not self._settings.suggests
+        self.notice = (
+            "Suggestions are on: a guess at your next message after each reply. **⇥** takes it."
+            if on
+            else "Suggestions are off."
+        )
+        self._settings.suggest = on
+        self._remember(suggest=on)
+        if on:
+            self._suggest()
+
+    # Names
+
+    def _name(self) -> None:
+        """Asks for a name for the chat, or whether the one it has still fits."""
+        turns = self.chat.turns
+        done = bool(turns) and turns[-1].phase == Phase.DONE
+        if done and not self._naming and self.session.wants_name(sessions.prompts(turns)):
+            self._ask_name()
+
+    def _ask_name(self) -> None:
+        if self.chat.model is None:
+            return
+        model = naming.choose_model(self.chat.model, self.catalog.models)
+        name, own = self.session.name, self.session.own_name
+        body = naming.request(model, self.chat.digest(), name, own=own)
+        self._naming = self._spawn(self._label(model.provider, body))
+
+    async def _label(self, provider: Provider, body: Json) -> None:
+        reply = await self._ask_aside(provider, body)
+        self._naming = None
+        if reply is None or (label := naming.parse(reply)) is None:
+            return
+        own = self.session.own_name
+        if name := label.name(self.session.name, own=own):
+            self._set_name(name, own=own)
+
+    def _rename(self, name: str) -> None:
+        """Gives the chat the user's own name for it."""
+        cleaned = naming.clean(name)
+        if cleaned is None:
+            self.notice = "Write the name after it, as in **/rename Porto trip**"
+            return
+        if self._naming:
+            self._naming.cancel()
+        self._set_name(cleaned, own=True)
+        # For the icon.
+        self._ask_name()
+
+    def _set_name(self, name: str, *, own: bool) -> None:
+        try:
+            self.session.set_name(name, own=own)
+        except FerriteError as error:
+            self._not_saved(error)
+
+    # Saved chats
+
+    def save(self) -> None:
+        if self._unsaved:
+            return
+        try:
+            self.session.save(self.chat)
+        except (FerriteError, OSError) as error:
+            self._not_saved(error)
+
+    def _not_saved(self, error: Exception) -> None:
+        self._unsaved = True
+        self.notice = f"This chat is not being saved: {error}"
+
+    def _leave_chat(self) -> None:
+        """Leaves the chat, which stays on disk, for an empty one."""
+        self.stop()
+        self.save()
+        self._drop_suggestion()
+        if self._naming:
+            self._naming.cancel()
+            self._naming = None
+        self.session.close()
+        self.session = sessions.Session()
+        self._unsaved = False
+        self.chat.clear()
+        self.chats += 1
+
+    def _continue_last(self) -> None:
+        here = Path.cwd()
+        last = next((chat for chat in sessions.summaries() if chat.folder == here), None)
+        if last:
+            self.open_chat(last.path)
+        else:
+            self.notice = "There is no earlier chat in this folder."
+
+    def open_chat(self, path: Path) -> None:
+        """Goes on with a saved chat, in its folder and with its model."""
+        if self.session.path == path:
+            return
+        try:
+            loaded = sessions.load(path)
+        except FerriteError as error:
+            self.notice = f"Could not open the chat: {error}"
+            self.view.changed()
+            return
+        self._leave_chat()
+        self.notice = None
+        if loaded.folder != Path.cwd():
+            folder = short_path(loaded.folder)
+            try:
+                os.chdir(loaded.folder)
+                self.notice = f"Now working in {folder}, where this chat was."
+            except OSError:
+                self.notice = f"This chat was in {folder}, which is gone."
+        if model := self.catalog.find(*loaded.model):
+            self.chat.model = model
+        elif self.chat.model is None and self._wanted is None:
+            # The models are still loading. Only for this run.
+            self._settings.model = loaded.model
+        self.session = loaded.session
+        self.chat.turns = loaded.turns
+        self.chat.compactions = loaded.compactions
+        self.chat.used = loaded.used
+        self._suggest()
+        self.view.changed()
+
+    # Odds and ends
+
+    def _remember(self, **changes: object) -> None:
+        """Saves changed settings for the next time. This run may have started
+        with others than those saved, so only the changes go in."""
+        path = store.path(SETTINGS)
+        try:
+            store.write(path, store.read(path, Settings).model_copy(update=changes))
+        except (FerriteError, OSError) as error:
+            self.notice = f"Could not save the settings: {error}"
+
+    def _tell(self, notice: str) -> None:
+        self.notice = notice
+        self.view.changed()
+
+    async def _ask_aside(self, provider: Provider, body: Json) -> str | None:
+        """Asks for something the user did not ask for, so nobody needs to hear
+        that it failed."""
+        try:
+            reply, _ = await self._backends.text(provider, body)
+        except FerriteError:
+            return None
+        return reply
+
+    def _spawn(self, work: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """Runs `work` in the background, and tells the view when it is done."""
+
+        def done(task: asyncio.Task[None]) -> None:
+            self._others.discard(task)
+            if not task.cancelled() and (error := task.exception()):
+                # A mistake in ferrite. The chat should survive it.
+                if task is self._work:
+                    self._work = None
+                self.chat.fail(f"ferrite failed: {error!r}")
+                self.agent.stop()
+                self.notice = f"ferrite failed: {error!r}"
+            self.view.changed()
+
+        task = asyncio.create_task(work)
+        # The loop itself only keeps a weak reference.
+        self._others.add(task)
+        task.add_done_callback(done)
+        return task
+
+
+def open_browser(url: str) -> None:
+    """Failing is fine: the address is on screen too."""
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    with suppress(OSError):
+        subprocess.Popen(
+            [opener, url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def tokens(count: int) -> str:
+    if count < 1000:
+        return str(count)
+    return f"{count / 1000:.1f}k" if count < 10_000 else f"{count // 1000}k"
+
+
+def short_age(seconds: float) -> str:
+    minutes = int(seconds) // 60
+    if minutes < 1:
+        return "now"
+    if minutes < 60:
+        return f"{minutes}m"
+    return f"{minutes // 60}h" if minutes < 1440 else f"{minutes // 1440}d"
+
+
+def short_size(size: int) -> str:
+    return f"{size / 1e3:.1f}KB" if size < 1_000_000 else f"{size / 1e6:.1f}MB"
+
+
+def short_path(path: Path) -> str:
+    """The path with `~` for the home folder."""
+    try:
+        rest = path.relative_to(Path.home())
+    except ValueError:
+        return str(path)
+    return "~" if rest == Path() else f"~/{rest}"

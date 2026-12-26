@@ -1,0 +1,247 @@
+"""The OpenAI Responses API, on the user's ChatGPT plan.
+
+https://developers.openai.com/siwc/token-sharing-open-source
+"""
+
+from collections.abc import AsyncGenerator, Iterable
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+from pydantic import BaseModel
+
+from ferrite import tools
+from ferrite.auth import Auth
+from ferrite.backends.http import MODELS_TIMEOUT, api_error, check
+from ferrite.errors import FerriteError
+from ferrite.models import (
+    Answer,
+    AssistantText,
+    Call,
+    CallMade,
+    Done,
+    Effort,
+    Event,
+    Item,
+    Json,
+    Model,
+    Provider,
+    Reasoning,
+    Request,
+    Sealed,
+    Thinking,
+    ToolResult,
+    ToolUse,
+    UserText,
+)
+
+USAGE_URL = "https://chatgpt.com/settings/usage"
+"""Where users see and limit what ferrite uses of their plan."""
+
+_EXPLANATIONS = {
+    "subscription_sharing_usage_limit_exceeded": (
+        "ChatGPT usage limit reached. It may be your plan's, or the one set for ferrite: "
+        + USAGE_URL
+    ),
+    "subscription_sharing_user_not_eligible": (
+        "this ChatGPT account or workspace does not allow using its plan in other apps"
+    ),
+    "subscription_sharing_usage_unavailable": (
+        "OpenAI could not check your ChatGPT plan just now; try again in a moment"
+    ),
+    "subscription_sharing_user_unavailable": (
+        "OpenAI could not check your ChatGPT plan just now; try again in a moment"
+    ),
+    "subscription_sharing_invalid_user": "OpenAI rejected the sign-in; run /login again",
+}
+"""What to do about errors whose own message does not say."""
+
+
+class _Level(BaseModel):
+    effort: str
+
+
+class _Entry(BaseModel):
+    slug: str
+    display_name: str
+    visibility: str | None = None
+    context_window: int | None = None
+    supported_reasoning_levels: list[_Level] = []
+
+
+class _Models(BaseModel):
+    models: list[_Entry]
+
+
+class Client:
+    def __init__(self, http: httpx.AsyncClient, base_url: str, auth: Auth) -> None:
+        self._http = http
+        self._base_url = base_url
+        self.auth = auth
+
+    async def models(self) -> list[Model]:
+        """The account's models; none when signed out."""
+        if self.auth.email() is None:
+            return []
+        async with self._send("GET", "/models", timeout=MODELS_TIMEOUT) as response:
+            listed = _Models.model_validate_json(await response.aread())
+        return [
+            Model(
+                provider=Provider.CHATGPT,
+                id=entry.slug,
+                name=entry.display_name,
+                context_len=entry.context_window,
+                efforts=_efforts(entry.supported_reasoning_levels),
+            )
+            for entry in listed.models
+            if entry.visibility == "list"
+        ]
+
+    @asynccontextmanager
+    async def reply(self, body: Json) -> AsyncGenerator[httpx.Response]:
+        async with self._send("POST", "/responses", json=body) as response:
+            yield response
+
+    @asynccontextmanager
+    async def _send(self, method: str, path: str, **options: Any) -> AsyncGenerator[httpx.Response]:
+        headers = {"authorization": f"Bearer {await self.auth.token()}"}
+        request = self._http.stream(method, self._base_url + path, headers=headers, **options)
+        connected = False
+        try:
+            async with request as response:
+                connected = True
+                await check(response, _EXPLANATIONS.get)
+                yield response
+        except httpx.TransportError as error:
+            if connected:
+                raise
+            raise FerriteError("cannot reach OpenAI") from error
+
+
+def _efforts(levels: list[_Level]) -> tuple[Effort, ...]:
+    names = {"off" if level.effort == "none" else level.effort for level in levels}
+    # What every current model takes, if it does not say.
+    names = names & set(Effort) or {"low", "medium", "high"}
+    return tuple(effort for effort in Effort if effort in names)
+
+
+def body(request: Request) -> Json:
+    """The plan route takes no reply limit, so `max_tokens` is left out."""
+    body: Json = {
+        "model": request.model,
+        "input": _input(request.items),
+        # Lets the model pick up its reasoning after using a tool.
+        "include": ["reasoning.encrypted_content"],
+        "tools": [
+            {
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+                "strict": False,
+            }
+            for tool in tools.ALL
+        ],
+        "tool_choice": "auto" if request.tools else "none",
+        "reasoning": {
+            "effort": "none" if request.effort == Effort.OFF else request.effort,
+            "summary": "auto",
+        },
+        "store": False,
+        "stream": True,
+    }
+    if request.system is not None:
+        body["instructions"] = request.system
+    return body
+
+
+def _input(items: Iterable[Item]) -> list[Json]:
+    entries: list[Json] = []
+    for item in items:
+        match item:
+            case UserText(text):
+                entries.append({"role": "user", "content": text})
+            case AssistantText(text):
+                entries.append({"role": "assistant", "content": text})
+            case Reasoning(sealed=sealed):
+                entries.extend(sealed)
+            case ToolUse(call):
+                entries.append(
+                    {
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }
+                )
+            case ToolResult(call):
+                entries.append(
+                    {"type": "function_call_output", "call_id": call.id, "output": call.result}
+                )
+    return entries
+
+
+class Decoder:
+    """Makes sense of a reply's events."""
+
+    def __init__(self) -> None:
+        self._summarized = False
+        """A summary part has been shown, so the next one starts a paragraph."""
+
+    def decode(self, event: Json) -> Event | None:
+        """`None` for events that say nothing about the reply."""
+        match event:
+            case {"type": "response.output_item.added", "item": {"type": "reasoning"}}:
+                # The first summary can take ten seconds more, and may never come.
+                return Thinking("")
+            case {"type": "response.output_item.done", "item": {"type": "reasoning"} as item}:
+                return Sealed(item)
+            case {"type": "response.output_item.done", "item": {"type": "function_call"} as item}:
+                return CallMade(
+                    Call(
+                        id=item.get("call_id", ""),
+                        name=item.get("name", ""),
+                        arguments=item.get("arguments", ""),
+                    )
+                )
+            case {"type": "response.reasoning_summary_part.added"} if self._summarized:
+                return Thinking("\n\n")
+            case {"type": "response.reasoning_summary_text.delta", "delta": str(text)}:
+                self._summarized = True
+                return Thinking(text)
+            case {
+                "type": "response.output_text.delta" | "response.refusal.delta",
+                "delta": str(text),
+            }:
+                return Answer(text)
+            case {"type": "response.completed", "response": {**response}}:
+                return _done(response, cut_off=False)
+            case {
+                "type": "response.incomplete",
+                "response": {"incomplete_details": {"reason": str(reason)}},
+            } if reason != "max_output_tokens":
+                raise FerriteError(f"OpenAI ended the reply early: {reason}")
+            case {"type": "response.incomplete", "response": {**response}}:
+                return _done(response, cut_off=True)
+            case {"type": "error", "message": str(message)}:
+                raise FerriteError(message)
+            case {"type": "response.failed", "response": {"error": {"message": _} as error}} | {
+                "type": "error",
+                "error": {"message": _} as error,
+            }:
+                raise api_error(error, _EXPLANATIONS.get)
+            case {"type": "response.failed" | "error"}:
+                raise FerriteError("OpenAI could not finish the reply")
+            case _:
+                return None
+
+
+def _done(response: Json, *, cut_off: bool) -> Done:
+    usage: Json = response.get("usage") or {}
+    details: Json = usage.get("output_tokens_details") or {}
+    return Done(
+        input_tokens=usage.get("input_tokens", 0),
+        output_tokens=usage.get("output_tokens", 0),
+        reasoning_tokens=details.get("reasoning_tokens"),
+        cut_off=cut_off,
+    )
