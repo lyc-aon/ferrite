@@ -20,6 +20,7 @@ from textual.widgets import Markdown, Static, TextArea
 from ferrite.app import App, Start, open_browser, tokens
 from ferrite.backends.responses import USAGE_URL
 from ferrite.errors import FerriteError
+from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
 from ferrite.tui.composer import Composer
@@ -100,20 +101,22 @@ class Tui(textual.app.App[None]):
     def changed(self) -> None:
         self._changed.set()
 
-    def show_models(self) -> None:
+    def show_models(self, menu: Menu | None = None) -> None:
         if isinstance(self.screen, ModelDialog):
             return
         above = self.query_one(ContextLine).region
 
-        def done(choice: Model | str | None) -> None:
+        def done(choice: Model | Choice | str | None) -> None:
             if isinstance(choice, Model):
                 self._core.pick_model(choice)
+            elif isinstance(choice, Choice):
+                self._core.connect(choice)
             elif choice == SIGN_IN:
-                self._core.sign_in()
+                self._core.accounts()
             elif choice:
                 self._composer.insert(choice)
 
-        self.push_screen(ModelDialog(self._core, above=above), done)
+        self.push_screen(ModelDialog(self._core, above=above, menu=menu), done)
 
     def show_chats(self) -> None:
         try:

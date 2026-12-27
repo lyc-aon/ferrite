@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ferrite.auth import Auth
+from ferrite.auth import ANTHROPIC, CHATGPT, Auth
 from ferrite.backends import Backends, anthropic, responses
 from ferrite.models import Effort, Json, Model, Provider
 
@@ -73,7 +73,7 @@ type Serve = Callable[[Callable[[Json], httpx.Response | str]], Backends]
 
 
 @pytest.fixture
-async def serve() -> AsyncIterator[Serve]:
+async def serve(config: Path) -> AsyncIterator[Serve]:
     """Makes backends whose model server answers with what a function makes of
     each request's body."""
     clients: list[httpx.AsyncClient] = []
@@ -89,10 +89,13 @@ async def serve() -> AsyncIterator[Serve]:
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
         clients.append(client)
-        auth = Auth(client, "http://openai", Path("/nonexistent"))
+        auth = Auth(client, CHATGPT, config / "chatgpt.json")
         return Backends(
             server=anthropic.Client(client, "http://server/"),
             chatgpt=responses.Client(client, "http://openai", auth),
+            claude=anthropic.Subscription(
+                client, Auth(client, ANTHROPIC, config / "anthropic.json")
+            ),
         )
 
     yield serve

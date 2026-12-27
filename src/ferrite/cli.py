@@ -9,22 +9,22 @@ from contextlib import asynccontextmanager
 
 from ferrite import store
 from ferrite.agent import Agent
-from ferrite.app import SETTINGS, App, Start
-from ferrite.auth import Auth
+from ferrite.app import SETTINGS, App, Start, open_browser
+from ferrite.auth import ANTHROPIC, CHATGPT, Auth
 from ferrite.backends import Backends, Settings, anthropic, http, responses
 from ferrite.chat import Chat, Failed, Phase, Prompt
 from ferrite.errors import FerriteError
+from ferrite.login import Menu, choices
 from ferrite.models import Answer, Event
 
 DEFAULT_URL = "http://127.0.0.1:30000"
 OPENAI_API = "https://api.openai.com/v1"
-OPENAI_ISSUER = "https://auth.openai.com"
 
 DESCRIPTION = """\
 ferrite: chat with a model, in Tern or any other terminal
 
-Uses an Anthropic-compatible model server, and OpenAI on your ChatGPT plan
-once you type /login in the chat.
+Uses an Anthropic-compatible server, ChatGPT or Anthropic.
+Run ferrite login [chatgpt|anthropic] or ferrite logout, or type /login in chat.
 
 Without a prompt, opens a chat. With one, prints the reply and exits."""
 
@@ -85,14 +85,54 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(args: Sequence[str] | None = None) -> int:
-    options = _parser().parse_args(args)
+    argv = list(sys.argv[1:] if args is None else args)
     try:
+        if argv and argv[0] in ("login", "logout"):
+            return asyncio.run(_account_command(argv[0], argv[1:]))
+        options = _parser().parse_args(argv)
         return asyncio.run(_run(options))
     except FerriteError as error:
         print(f"Error: {error}", file=sys.stderr)
     except KeyboardInterrupt:
         print("Error: stopped", file=sys.stderr)
     return 1
+
+
+def _pick(menu: Menu) -> int | None:
+    print(menu.title)
+    for i, option in enumerate(menu.options, 1):
+        print(f"  {i}. {option.label}  {option.detail}")
+    try:
+        number = input("Choose a number (Enter to cancel): ").strip()
+    except EOFError:
+        return None
+    if not number:
+        return None
+    if number not in map(str, range(1, len(menu.options) + 1)):
+        raise FerriteError("no such choice")
+    return int(number) - 1
+
+
+async def _account_command(command: str, args: list[str]) -> int:
+    if args in (["-h"], ["--help"]):
+        slot = "NUMBER" if command == "logout" else "NUMBER|new"
+        print(f"usage: ferrite {command} [chatgpt|anthropic [{slot}]]")
+        return 0
+
+    def launch(url: str) -> None:
+        print(f"Continue in your browser: {url}  (Ctrl+C to cancel)", flush=True)
+        open_browser(url)
+
+    async with _backends(DEFAULT_URL) as backends:
+        selected = choices(backends.accounts, command, args)
+        if isinstance(selected, Menu):
+            # Nothing is running yet; Ctrl+C must interrupt the terminal read.
+            index = _pick(selected)
+            if index is None:
+                return 0
+            selected = selected.options[index]
+        print(await selected.run(launch))
+    return 0
 
 
 async def _run(options: argparse.Namespace) -> int:
@@ -121,10 +161,12 @@ async def _run(options: argparse.Namespace) -> int:
 @asynccontextmanager
 async def _backends(url: str) -> AsyncGenerator[Backends]:
     async with http.client() as client:
-        auth = Auth(client, OPENAI_ISSUER, store.path("chatgpt.json"))
+        auth = Auth(client, CHATGPT, store.path("chatgpt.json"))
+        claude = Auth(client, ANTHROPIC, store.path("anthropic.json"))
         yield Backends(
             server=anthropic.Client(client, url, os.environ.get("FERRITE_API_KEY")),
             chatgpt=responses.Client(client, OPENAI_API, auth),
+            claude=anthropic.Subscription(client, claude),
         )
 
 

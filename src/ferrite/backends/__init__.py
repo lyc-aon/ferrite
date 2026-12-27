@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from ferrite.auth import Auth
 from ferrite.backends import anthropic, http, responses, sse
 from ferrite.errors import FerriteError
 from ferrite.models import Answer, Done, Effort, Event, Json, Model, Provider, Request
@@ -58,6 +59,11 @@ class Catalog:
 class Backends:
     server: anthropic.Client
     chatgpt: responses.Client
+    claude: anthropic.Subscription
+
+    @property
+    def accounts(self) -> tuple[Auth, ...]:
+        return self.chatgpt.auth, self.claude.auth
 
     async def catalog(self) -> Catalog:
         """Every model on offer."""
@@ -75,6 +81,7 @@ class Backends:
         for models in await asyncio.gather(
             listed("model server", self.server.models()),
             listed("ChatGPT", self.chatgpt.models()),
+            listed("Anthropic", self.claude.models()),
         ):
             catalog.models += models
         return catalog
@@ -86,6 +93,8 @@ class Backends:
         match provider:
             case Provider.SERVER:
                 reply, decoder = self.server.reply(body), anthropic.Decoder()
+            case Provider.ANTHROPIC:
+                reply, decoder = self.claude.reply(body), anthropic.Decoder(subscription=True)
             case Provider.CHATGPT:
                 reply, decoder = self.chatgpt.reply(body), responses.Decoder()
         try:
@@ -120,6 +129,8 @@ def request_body(provider: Provider, request: Request) -> Json:
     match provider:
         case Provider.SERVER:
             return anthropic.body(request)
+        case Provider.ANTHROPIC:
+            return anthropic.body(request, subscription=True)
         case Provider.CHATGPT:
             return responses.body(request)
 
@@ -127,7 +138,7 @@ def request_body(provider: Provider, request: Request) -> Json:
 def with_effort(provider: Provider, body: Json, effort: Effort) -> Json:
     """The same request with another effort."""
     match provider:
-        case Provider.SERVER:
+        case Provider.SERVER | Provider.ANTHROPIC:
             changed = {"output_config": {"effort": effort}}
         case Provider.CHATGPT:
             changed = {"reasoning": {**body["reasoning"], "effort": effort}}

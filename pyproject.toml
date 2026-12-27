@@ -1,7 +1,7 @@
 [project]
 name = "ferrite"
 version = "0.2.0"
-description = "A small, experimental agent harness for local and OpenAI models"
+description = "A small, experimental agent harness for local, OpenAI and Anthropic models"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

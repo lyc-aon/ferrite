@@ -1,17 +1,14 @@
-"""Sign in with ChatGPT: registers ferrite with the user's account in the browser
-and keeps the tokens fresh.
-
-https://developers.openai.com/siwc/token-sharing-open-source/sign-in
-"""
+"""Browser OAuth, with one local account store per provider."""
 
 import asyncio
+import errno
 import json
 import secrets
 import time
 import uuid
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -26,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 
 from ferrite import store
 from ferrite.errors import FerriteError, SessionEndedError
+from ferrite.models import Provider
 
 REGISTRATION_ID = "dynamic_agent_client"
 """What a client that has no ID of its own registers with."""
@@ -37,6 +35,44 @@ EARLY = 120
 """Renew tokens this many seconds before they expire."""
 _PATIENCE = 600
 """How long the user may take to sign in, in seconds."""
+
+
+@dataclass(frozen=True)
+class Service:
+    provider: Provider
+    name: str
+    authorize: str
+    token: str
+    scopes: str
+    callback: str
+    client_id: str
+    revoke: str | None = None
+    localhost_port: int | None = None
+
+
+OPENAI = "https://auth.openai.com"
+CHATGPT = Service(
+    Provider.CHATGPT,
+    "ChatGPT",
+    f"{OPENAI}/api/accounts/authorize",
+    f"{OPENAI}/api/accounts/oauth/token",
+    SCOPES,
+    CALLBACK_PATH,
+    REGISTRATION_ID,
+    revoke=f"{OPENAI}/api/accounts/oauth/revoke",
+)
+ANTHROPIC = Service(
+    Provider.ANTHROPIC,
+    "Anthropic",
+    "https://claude.ai/oauth/authorize",
+    "https://api.anthropic.com/v1/oauth/token",
+    "user:profile user:inference",
+    "/callback",
+    "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+    localhost_port=54545,
+)
+OAUTH_BETA = "oauth-2025-04-20"
+
 
 _SESSION_ENDED = {
     "invalid_grant",
@@ -56,23 +92,49 @@ class Tokens(BaseModel):
 
 
 class Account(BaseModel):
-    """An account ferrite is registered with. Outlives its tokens, so signing in
-    again needs no new registration."""
+    """A registration outlives its session. Slots stay stable across switches."""
 
     client_id: str
     subject: str
     email: str
     tokens: Tokens | None = None
+    slot: int = 1
+    organization: str | None = None
+    id_token: str | None = None
+    scopes: list[str] = []
+
+    @property
+    def identity(self) -> tuple[str, str, str | None]:
+        return self.client_id, self.subject, self.organization
 
 
 class Saved(BaseModel):
     host_id: str | None = None
     """Names this computer to OpenAI. Kept for good, also when signed out."""
     account: Account | None = None
+    others: list[Account] = []
+
+    def accounts(self) -> list[Account]:
+        return sorted(
+            [*self.others, *([self.account] if self.account else [])], key=lambda a: a.slot
+        )
+
+    def get(self, slot: int) -> Account:
+        for account in self.accounts():
+            if account.slot == slot:
+                return account
+        raise FerriteError("no such account; use /login")
+
+    def activate(self, account: Account) -> None:
+        accounts = self.accounts()
+        previous = next((a for a in accounts if a.identity == account.identity), None)
+        account.slot = previous.slot if previous else len(accounts) + 1
+        self.others = [a for a in accounts if a.slot != account.slot]
+        self.account = account
 
     def signed_in(self) -> tuple[Account, Tokens]:
         if self.account is None or self.account.tokens is None:
-            raise FerriteError("not signed in to ChatGPT; use /login")
+            raise FerriteError("not signed in; use /login")
         return self.account, self.account.tokens
 
     def fresh_token(self) -> str | None:
@@ -81,12 +143,23 @@ class Saved(BaseModel):
         return tokens.access if tokens.expires_at > time.time() + EARLY else None
 
 
+class _User(BaseModel):
+    uuid: str
+    email_address: str
+
+
+class _Organization(BaseModel):
+    uuid: str
+
+
 class _TokenResponse(BaseModel):
     access_token: str
     refresh_token: str
     expires_in: int
     id_token: str | None = None
     scope: str = ""
+    account: _User | None = None
+    organization: _Organization | None = None
 
     def tokens(self) -> Tokens:
         return Tokens(
@@ -123,9 +196,9 @@ class SignedIn:
 
 
 class Auth:
-    def __init__(self, http: httpx.AsyncClient, issuer: str, path: Path) -> None:
+    def __init__(self, http: httpx.AsyncClient, service: Service, path: Path) -> None:
         self._http = http
-        self._issuer = issuer
+        self.service = service
         self._path = path
         self._refreshing: asyncio.Task[str] | None = None
 
@@ -134,63 +207,115 @@ class Auth:
         account = self._read().account
         return account.email if account and account.tokens else None
 
-    async def sign_in(self, open_page: Callable[[str], object], *, other: bool = False) -> SignedIn:
-        """Signs in through the browser, which `open_page` is given the address
-        for. `other` registers another account instead of the saved one."""
+    def profiles(self) -> list[tuple[int, str, bool, bool]]:
+        """Only the fields a picker needs: number, label, active, connected."""
         saved = self._read()
-        if saved.host_id is None:
-            # Must be on disk before OpenAI first hears of it.
-            saved.host_id = f"urn:uuid:{uuid.uuid4()}"
+        return [
+            (a.slot, a.email, a is saved.account, a.tokens is not None) for a in saved.accounts()
+        ]
+
+    async def select(self, slot: int) -> SignedIn:
+        async with self._locked():
+            saved = self._read()
+            account = saved.get(slot)
+            if not account.tokens:
+                raise FerriteError("sign in again with /login")
+            saved.activate(account)
             store.write(self._path, saved)
-        known = None if other else saved.account
+            return SignedIn(account.email, first=False)
+
+    async def sign_in(
+        self, open_page: Callable[[str], object], *, other: bool = False, slot: int | None = None
+    ) -> SignedIn:
+        service = self.service
+        async with self._locked():
+            saved = self._read()
+            if service.provider == Provider.CHATGPT and saved.host_id is None:
+                saved.host_id = f"urn:uuid:{uuid.uuid4()}"
+                store.write(self._path, saved)
+            known = saved.get(slot) if slot is not None else saved.account
+            if other:
+                known = None
 
         state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
-        async with _Callbacks.listen(state) as callbacks:
+        async with _Callbacks.listen(state, service) as callbacks:
             query = {
+                "client_id": known.client_id if known else service.client_id,
                 "response_type": "code",
                 "redirect_uri": callbacks.address,
-                "scope": SCOPES,
-                "resource": RESOURCE,
+                "scope": service.scopes,
                 "state": state,
-                "nonce": nonce,
                 "code_challenge_method": "S256",
                 "code_challenge": _encode(sha256(verifier.encode()).digest()),
-                "ext_agent_host_id": saved.host_id,
             }
-            if known:
-                query |= {"client_id": known.client_id, "login_hint": known.email}
+            if service.provider == Provider.CHATGPT:
+                assert saved.host_id is not None
+                query.update(resource=RESOURCE, nonce=nonce, ext_agent_host_id=saved.host_id)
+                if known:
+                    query["login_hint"] = known.email
+                    if known.id_token:
+                        query["id_token_hint"] = known.id_token
+                else:
+                    query["agent_name_hint"] = "ferrite"
             else:
-                query |= {"client_id": REGISTRATION_ID, "agent_name_hint": "ferrite"}
-            open_page(f"{self._issuer}/api/accounts/authorize?{urlencode(query)}")
-
-            # The browser shows the outcome too.
+                query["code"] = "true"
+            # Never put an ID token in terminal output, history or opener arguments.
+            open_page(callbacks.launch(f"{service.authorize}?{urlencode(query)}"))
             async with callbacks.answer() as answer:
-                client_id = _registered(answer, known)
+                client_id = service.client_id
+                extra = {"state": state}
+                if service.provider == Provider.CHATGPT:
+                    client_id = _registered(answer, known)
+                    extra = {"resource": RESOURCE}
                 response = await self._ask_for_tokens(
                     grant_type="authorization_code",
                     client_id=client_id,
                     code=answer["code"],
                     code_verifier=verifier,
                     redirect_uri=callbacks.address,
-                    resource=RESOURCE,
+                    **extra,
                 )
-                if response.id_token is None:
-                    raise FerriteError("OpenAI sent no identity")
-                claims = await self.verify(response.id_token, client_id, nonce)
-                if known and claims.sub != known.subject:
-                    raise FerriteError("that is a different account; use /login new to switch")
-                if PLAN_SCOPE not in response.scope.split(" "):
-                    raise FerriteError("ferrite was not allowed to use your ChatGPT plan")
-
-        account = Account(
-            client_id=client_id,
-            subject=claims.sub,
-            email=claims.email or "ChatGPT",
-            tokens=response.tokens(),
-        )
-        async with self._locked():
-            store.write(self._path, Saved(host_id=saved.host_id, account=account))
+                account = await self._identity(response, client_id, nonce)
+                if known and account.identity != known.identity:
+                    command = "new" if service.provider == Provider.CHATGPT else "anthropic new"
+                    raise FerriteError(
+                        f"that is a different account; use /login {command} to switch"
+                    )
+                # Someone else could have logged in or refreshed while the browser was open.
+                async with self._locked():
+                    saved = self._read()
+                    saved.activate(account)
+                    store.write(self._path, saved)
         return SignedIn(account.email, first=known is None)
+
+    async def _identity(self, result: _TokenResponse, client_id: str, nonce: str) -> Account:
+        scopes = result.scope.split()
+        if self.service.provider == Provider.CHATGPT:
+            if not result.id_token:
+                raise FerriteError("OpenAI sent no identity")
+            claims = await self.verify(result.id_token, client_id, nonce)
+            if PLAN_SCOPE not in scopes:
+                raise FerriteError("ferrite was not allowed to use your ChatGPT plan")
+            return Account(
+                client_id=client_id,
+                subject=claims.sub,
+                email=claims.email or "ChatGPT",
+                id_token=result.id_token,
+                scopes=scopes,
+                tokens=result.tokens(),
+            )
+        if not result.account or not result.organization:
+            raise FerriteError("Anthropic did not identify the account and organization")
+        if scopes and "user:inference" not in scopes:
+            raise FerriteError("Anthropic did not grant permission to use Claude")
+        return Account(
+            client_id=client_id,
+            subject=result.account.uuid,
+            organization=result.organization.uuid,
+            email=result.account.email_address,
+            scopes=scopes,
+            tokens=result.tokens(),
+        )
 
     async def token(self) -> str:
         """A valid access token, renewed first if it is about to expire."""
@@ -215,33 +340,39 @@ class Auth:
                     grant_type="refresh_token",
                     client_id=account.client_id,
                     refresh_token=tokens.refresh,
-                    resource=RESOURCE,
+                    **({"resource": RESOURCE} if self.service.provider == Provider.CHATGPT else {}),
                 )
             except SessionEndedError:
                 account.tokens = None
                 store.write(self._path, saved)
                 raise
+            if response.scope:
+                account.scopes = response.scope.split()
             account.tokens = response.tokens()
             store.write(self._path, saved)
             return account.tokens.access
 
-    async def sign_out(self) -> bool:
-        """Forgets the tokens. Returns whether OpenAI confirmed ending the session."""
+    async def sign_out(self, slot: int | None = None) -> bool:
+        """Forgets only the selected session. True if remote revocation succeeded."""
         async with self._locked():
             saved = self._read()
-            account, tokens = saved.signed_in()
-            form = {
-                "token": tokens.refresh,
-                "token_type_hint": "refresh_token",
-                "client_id": account.client_id,
-            }
-            try:
-                url = f"{self._issuer}/api/accounts/oauth/revoke"
-                response = await self._http.post(url, data=form, timeout=10)
-                confirmed = response.is_success
-            except httpx.TransportError:
-                confirmed = False
+            account = saved.get(slot) if slot is not None else saved.account
+            if not account or not (tokens := account.tokens):
+                raise FerriteError("not signed in; use /login")
+            confirmed = False
+            if self.service.revoke:
+                form = {
+                    "token": tokens.refresh,
+                    "token_type_hint": "refresh_token",
+                    "client_id": account.client_id,
+                }
+                try:
+                    response = await self._http.post(self.service.revoke, data=form, timeout=10)
+                    confirmed = response.is_success
+                except httpx.TransportError:
+                    pass
             account.tokens = None
+            account.id_token = None
             store.write(self._path, saved)
             return confirmed
 
@@ -260,34 +391,31 @@ class Auth:
 
     async def _ask_for_tokens(self, **form: str) -> _TokenResponse:
         try:
-            url = f"{self._issuer}/api/accounts/oauth/token"
-            response = await self._http.post(url, data=form, timeout=30)
+            url = self.service.token
+            if self.service.provider == Provider.ANTHROPIC:
+                response = await self._http.post(
+                    url, json=form, timeout=30, headers={"anthropic-beta": OAUTH_BETA}
+                )
+            else:
+                response = await self._http.post(url, data=form, timeout=30)
         except httpx.TransportError as error:
-            raise FerriteError("cannot reach OpenAI") from error
+            raise FerriteError(f"cannot reach {self.service.name}") from error
         if response.is_success:
             try:
                 return _TokenResponse.model_validate_json(response.content)
             except ValidationError:
-                # The body holds tokens, so it must not end up in an error.
-                raise FerriteError("unexpected answer from OpenAI") from None
-        code, detail = "", ""
+                raise FerriteError(f"unexpected answer from {self.service.name}") from None
         try:
             body = response.json()
         except ValueError:
             body = None
         match body:
-            case {"error": str(code), "error_description": str(detail)}:
-                pass
-            case {"error": {**error}}:
-                code, detail = error.get("code") or "", error.get("message") or ""
-            case {"error": str(code)}:
-                pass
+            case {"error": str(code)} | {"error": {"code": str(code)}} if code in _SESSION_ENDED:
+                raise SessionEndedError(self.service.name)
             case _:
                 pass
-        if code in _SESSION_ENDED:
-            raise SessionEndedError
-        status = f"{response.status_code} {response.reason_phrase}"
-        raise FerriteError(f"OpenAI refused: {status} {code} {detail}".rstrip())
+        # Error descriptions can echo secrets or contain markup.
+        raise FerriteError(f"{self.service.name} refused sign-in ({response.status_code})")
 
     async def verify(self, token: str, client_id: str, nonce: str) -> _Claims:
         """Checks that OpenAI issued `token` to `client_id` for this attempt."""
@@ -303,7 +431,7 @@ class Auth:
         await self._check_signature(signed, signature, key_id)
         audience = [claims.aud] if isinstance(claims.aud, str) else claims.aud
         if (
-            claims.iss != self._issuer
+            claims.iss != OPENAI
             or client_id not in audience
             or claims.exp <= time.time()
             or claims.nonce != nonce
@@ -313,7 +441,7 @@ class Auth:
 
     async def _check_signature(self, signed: str, signature: str, key_id: str) -> None:
         try:
-            response = await self._http.get(f"{self._issuer}/.well-known/jwks.json", timeout=30)
+            response = await self._http.get(f"{OPENAI}/.well-known/jwks.json", timeout=30)
             keys = _Keys.model_validate_json(response.content).keys
         except (httpx.TransportError, ValidationError) as error:
             raise FerriteError("could not get OpenAI's keys") from error
@@ -343,7 +471,11 @@ class _Callbacks:
     """Serves the redirect address until the browser arrives with an answer to
     this attempt. Browsers also open idle connections and ask for icons."""
 
-    def __init__(self, state: str) -> None:
+    def __init__(self, state: str, path: str) -> None:
+        self._path = path
+        self._origin = ""
+        self._launch = "/" + secrets.token_urlsafe(16)
+        self._destination = ""
         self.address = ""
         self._state = state
         self._arrived: asyncio.Future[tuple[dict[str, str], asyncio.StreamWriter]]
@@ -351,15 +483,44 @@ class _Callbacks:
 
     @classmethod
     @asynccontextmanager
-    async def listen(cls, state: str) -> AsyncGenerator["_Callbacks"]:
-        callbacks = cls(state)
-        server = await asyncio.start_server(callbacks._serve, "127.0.0.1", 0)
-        try:
-            port = server.sockets[0].getsockname()[1]
-            callbacks.address = f"http://127.0.0.1:{port}{CALLBACK_PATH}"
-            yield callbacks
-        finally:
-            server.close()
+    async def listen(cls, state: str, service: Service) -> AsyncGenerator["_Callbacks"]:
+        callbacks = cls(state, service.callback)
+        async with AsyncExitStack() as listeners:
+            preferred = service.localhost_port
+            try:
+                port = await callbacks._bind(listeners, preferred)
+            except OSError as error:
+                if preferred is None or error.errno != errno.EADDRINUSE:
+                    raise
+                await listeners.aclose()
+                port = await callbacks._bind(listeners, 0)
+            host = "localhost" if preferred is not None else "127.0.0.1"
+            callbacks.address = f"http://{host}:{port}{service.callback}"
+            callbacks._origin = f"http://127.0.0.1:{port}"
+            try:
+                yield callbacks
+            finally:
+                callbacks._destination = ""
+
+    async def _bind(self, listeners: AsyncExitStack, localhost_port: int | None) -> int:
+        primary = await asyncio.start_server(self._serve, "127.0.0.1", localhost_port or 0)
+        await listeners.enter_async_context(primary)
+        port = primary.sockets[0].getsockname()[1]
+        if localhost_port is not None:
+            # Browsers may prefer ::1 for localhost. Never share the callback
+            # port with another process listening on the other address family.
+            try:
+                companion = await asyncio.start_server(self._serve, "::1", port)
+            except OSError as error:
+                if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                    raise
+            else:
+                await listeners.enter_async_context(companion)
+        return port
+
+    def launch(self, destination: str) -> str:
+        self._destination = destination
+        return self._origin + self._launch
 
     @asynccontextmanager
     async def answer(self) -> AsyncGenerator[dict[str, str]]:
@@ -375,10 +536,10 @@ class _Callbacks:
             if error := answer.get("error"):
                 declined = error == "access_denied"
                 raise FerriteError(
-                    "sign-in was declined" if declined else f"OpenAI could not sign you in: {error}"
+                    "sign-in was declined" if declined else "the provider could not sign you in"
                 )
             if "code" not in answer:
-                raise FerriteError("OpenAI sent no sign-in code")
+                raise FerriteError("the provider sent no sign-in code")
             yield answer
             worked = True
         finally:
@@ -394,7 +555,18 @@ class _Callbacks:
             writer.close()
             return
         answer = {name: values[0] for name, values in parse_qs(url.query).items()}
-        ours = method == "GET" and url.path == CALLBACK_PATH and answer.get("state") == self._state
+        pending = method == "GET" and not self._arrived.done()
+        if pending and url.path == self._launch and self._destination:
+            writer.write(
+                (
+                    "HTTP/1.1 302 Found\r\nCache-Control: no-store\r\n"
+                    "Referrer-Policy: no-referrer\r\nConnection: close\r\n"
+                    f"Location: {self._destination}\r\nContent-Length: 0\r\n\r\n"
+                ).encode()
+            )
+            writer.close()
+            return
+        ours = method == "GET" and url.path == self._path and answer.get("state") == self._state
         if ours and not self._arrived.done():
             self._arrived.set_result((answer, writer))
             return

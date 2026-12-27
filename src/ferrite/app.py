@@ -19,12 +19,13 @@ from ferrite.backends import Backends, Catalog, Settings
 from ferrite.backends.responses import USAGE_URL
 from ferrite.chat import Chat, Phase, Prompt
 from ferrite.errors import FerriteError
+from ferrite.login import Choice, Menu, Operation, choices
 from ferrite.models import Effort, Event, Json, Model, Provider
 
 SETTINGS = "settings.json"
 
 HELP = """\
-**/model** or **^L** choose a model · **/login** use your ChatGPT plan · **/logout**
+**/model** or **^L** choose a model · **/login** accounts · **/logout** sign out
 
 **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
 **/compact** shorten a long one
@@ -61,9 +62,7 @@ class View(Protocol):
         """Something is different. Called often, so drawing should wait a little."""
         ...
 
-    def show_models(self) -> None:
-        """Lets the user choose a model."""
-        ...
+    def show_models(self, menu: Menu | None = None) -> None: ...
 
     def show_chats(self) -> None:
         """Lets the user choose an earlier chat."""
@@ -81,8 +80,6 @@ class App:
         self.chats = 0
         """Counts the chats there were, so that views notice when one is left."""
         self.catalog = Catalog()
-        self.account: str | None = None
-        """The ChatGPT account signed in to."""
         self.notice: str | None = None
         """Shown above the composer until the next message, as Markdown."""
         self.session = sessions.Session()
@@ -117,6 +114,8 @@ class App:
 
     def close(self) -> None:
         """Leaves everything in good order."""
+        if self._login:
+            self._login.cancel()
         self.stop()
         self.save()
         self.session.close()
@@ -175,6 +174,9 @@ class App:
     def submit(self, text: str) -> bool:
         """Runs a command or sends a message. Returns `False` to quit."""
         text = text.strip()
+        if self._login and text not in ("/quit", "/exit"):
+            self.view.put_draft(text)
+            return True
         self.notice = None
         self._drop_suggestion()
         command, _, argument = text.partition(" ")
@@ -195,12 +197,8 @@ class App:
                 self._toggle_suggestions()
             case "/model", "":
                 self.choose_model()
-            case "/login", "":
-                self.sign_in()
-            case "/login", "new":
-                self.sign_in(other=True)
-            case "/logout", "":
-                self._spawn(self._sign_out())
+            case "/login" | "/logout", _:
+                self.accounts(command[1:], argument.split())
             case "/effort", "":
                 self.chat.cycle_effort()
             case "/effort", level:
@@ -218,6 +216,8 @@ class App:
     def can_send(self, text: str) -> bool:
         """During a reply a message has to wait. One can be left during a
         compaction, which goes out afterwards."""
+        if self._login:
+            return text.strip() in ("/quit", "/exit")
         if self.agent.compacting:
             return self.agent.waiting is None and not text.startswith("/")
         return not self.is_busy and bool(text.strip())
@@ -267,7 +267,7 @@ class App:
             self.notice = (
                 "Still looking for models; send again in a moment."
                 if self.is_loading
-                else "No model chosen. **/model** choose one · **/login** use ChatGPT"
+                else "No model chosen. **/model** choose one · **/login** accounts"
             )
             self.view.put_draft(prompt)
             return
@@ -317,12 +317,6 @@ class App:
 
     async def _find_models(self) -> None:
         catalog = await self._backends.catalog()
-        # Listing models can end an expired sign-in, so ask afterwards.
-        try:
-            self.account = self._backends.chatgpt.auth.email()
-        except FerriteError as error:
-            self.account = None
-            catalog.problems.append(str(error))
         self.catalog = catalog
         self._loading = None
         if self.chat.model is None:
@@ -332,55 +326,59 @@ class App:
                 # While signing in, the notice says how to go on.
                 if not self._login:
                     self.notice = (
-                        f"No model yet: {error}\n\n**/model** try again · **/login** use ChatGPT"
+                        f"No model yet: {error}\n\n**/model** try again · **/login** accounts"
                     )
             self._wanted = None
 
-    # The ChatGPT plan
+    # Accounts
 
-    def sign_in(self, *, other: bool = False) -> None:
+    def accounts(self, command: str = "login", args: list[str] | None = None) -> None:
         if self._login:
-            self._login.cancel()
-        self._login = self._spawn(self._sign_in(other=other))
+            self.notice = "A sign-in is in progress. Press Esc to cancel it."
+            return
+        try:
+            selected = choices(self._backends.accounts, command, args or [])
+        except FerriteError as error:
+            self._tell(str(error))
+            return
+        if isinstance(selected, Menu):
+            self.view.show_models(selected)
+        else:
+            self.connect(selected)
 
-    async def _sign_in(self, *, other: bool) -> None:
-        def open_page(url: str) -> None:
-            self._tell(
-                "Continue in your browser. If it did not open: "
-                f"[sign in here]({url}) · **esc** cancel"
-            )
+    def connect(self, choice: Choice) -> None:
+        if self._login or self.is_busy:
+            self._tell("Stop the current operation before changing accounts.")
+            return
+        self._drop_suggestion()
+        if self._naming:
+            self._naming.cancel()
+            self._naming = None
+        self._login = self._spawn(self._connect(choice))
+
+    async def _connect(self, choice: Choice) -> None:
+        def launch(url: str) -> None:
+            self._tell(f"Continue in the browser: <{url}> · **esc** cancel")
             open_browser(url)
 
         try:
-            signed_in = await self._backends.chatgpt.auth.sign_in(open_page, other=other)
-        except FerriteError as error:
-            self._login = None
-            self.notice = f"Could not sign in: {error}"
+            notice = await choice.run(launch)
+        except (FerriteError, OSError) as error:
+            self._tell(f"Could not change accounts: {error}")
             return
-        self._login = None
-        self._load_catalog()
-        self.choose_model()
-        hello = "Now using" if signed_in.first else "Using"
-        self.notice = (
-            f"{hello} your ChatGPT plan as {signed_in.email}. ferrite counts toward its limits: "
-            f"[manage usage]({USAGE_URL})"
-        )
-
-    async def _sign_out(self) -> None:
-        try:
-            confirmed = await self._backends.chatgpt.auth.sign_out()
-        except FerriteError as error:
-            self.notice = f"Could not sign out: {error}"
-            return
-        self.notice = (
-            "Signed out of ChatGPT."
-            if confirmed
-            else "Signed out here, but OpenAI did not confirm. You can remove ferrite in ChatGPT "
-            "under Settings, Security."
-        )
-        if self.uses_plan:
+        finally:
+            if self._login is asyncio.current_task():
+                self._login = None
+        provider = choice.auth.service.provider
+        if self.chat.model and self.chat.model.provider == provider:
             self.chat.model = None
+        self.catalog = Catalog()
         self._load_catalog()
+        if choice.operation != Operation.LOGOUT:
+            self.choose_model()
+            if provider == Provider.CHATGPT:
+                notice += f" Usage counts toward your plan. [Manage usage]({USAGE_URL})"
+        self._tell(notice)
 
     # Suggestions
 

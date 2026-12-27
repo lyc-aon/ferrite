@@ -10,7 +10,7 @@ class TooLongError(FerriteError):
 
 
 class SessionEndedError(FerriteError):
-    """The saved ChatGPT sign-in no longer works."""
+    """The saved sign-in no longer works."""
 
-    def __init__(self) -> None:
-        super().__init__("your ChatGPT sign-in has ended; use /login to sign in again")
+    def __init__(self, provider: str) -> None:
+        super().__init__(f"your {provider} sign-in has ended; use /login to sign in again")

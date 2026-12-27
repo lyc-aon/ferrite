@@ -286,3 +286,35 @@ async def test_any_size_is_fine(serve: Serve, size: tuple[int, int]):
         await until(user, lambda: len(app.chat.turns) == 2 and not app.is_busy)
         await user.press("ctrl+o", "ctrl+l")
         await user.pause()
+
+
+async def test_login_picker_and_browser_cancel(serve: Serve, monkeypatch: pytest.MonkeyPatch):
+    links: list[str] = []
+    monkeypatch.setattr("ferrite.app.open_browser", links.append)
+    async with running(serve(answer)) as (user, app, tui):
+        await write(user, tui, "/login")
+        await until(user, lambda: isinstance(tui.screen, ModelDialog))
+        await user.pause()
+        await user.press("down", "enter")
+        await until(user, lambda: bool(links))
+        assert links[0].startswith("http://127.0.0.1:") and "?" not in links[0]
+        async with httpx.AsyncClient(timeout=2) as browser:
+            page = await browser.get(links[0])
+            assert page.headers["location"].startswith("https://claude.ai/")
+            await user.press("escape")
+            await until(user, lambda: app.notice is None)
+            with pytest.raises(httpx.ConnectError):
+                await browser.get(links[0])
+        assert not app.chat.turns
+        await user.press("ctrl+l")
+        await until(user, lambda: isinstance(tui.screen, ModelDialog) and not app.is_loading)
+        await user.pause()
+        await user.press("down", "enter")
+        await until(user, lambda: isinstance(tui.screen, ModelDialog))
+        await user.pause()
+        await user.press("enter")
+        await until(user, lambda: len(links) == 2)
+        async with httpx.AsyncClient(timeout=2) as browser:
+            page = await browser.get(links[1])
+            assert page.headers["location"].startswith("https://auth.openai.com/")
+        await user.press("escape")

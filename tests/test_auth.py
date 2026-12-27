@@ -16,12 +16,22 @@ from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
 from cryptography.hazmat.primitives.hashes import SHA256
 
 from ferrite import store
-from ferrite.auth import CALLBACK_PATH, EARLY, REGISTRATION_ID, RESOURCE, SCOPES, Auth, SignedIn
+from ferrite.auth import (
+    CALLBACK_PATH,
+    CHATGPT,
+    EARLY,
+    OPENAI,
+    REGISTRATION_ID,
+    RESOURCE,
+    SCOPES,
+    Auth,
+    SignedIn,
+)
 from ferrite.auth import Saved as SavedSignIn
 from ferrite.errors import FerriteError
 from ferrite.models import Json
 
-ISSUER = "http://openai"
+ISSUER = OPENAI
 APPROVED = "code=c&client_id=oaiapp_1"
 
 
@@ -89,9 +99,13 @@ class OpenAi:
     async def sign_in(self, auth: Auth, answer: str, *, other: bool = False) -> SignedIn:
         """Signs in, with `answer` as the query the browser returns with."""
 
-        async def visit() -> None:
-            origin = self.asked["redirect_uri"].removesuffix(CALLBACK_PATH)
+        async def visit(url: str) -> None:
             async with httpx.AsyncClient(timeout=5) as browser:
+                launch = await browser.get(url)
+                assert launch.status_code == 302
+                assert "no-store" in launch.headers["cache-control"]
+                self.asked = dict(parse_qsl(urlsplit(launch.headers["location"]).query))
+                origin = self.asked["redirect_uri"].removesuffix(CALLBACK_PATH)
                 # Neither of these may count as the answer.
                 for stray in ("/favicon.ico", f"{CALLBACK_PATH}?state=forged&code=c"):
                     assert (await browser.get(origin + stray)).status_code == 404
@@ -100,8 +114,8 @@ class OpenAi:
                 assert "ferrite" in page.text
 
         def open_page(url: str) -> None:
-            self.asked = dict(parse_qsl(urlsplit(url).query))
-            task = asyncio.create_task(visit())
+            assert url.startswith("http://127.0.0.1:") and "?" not in url
+            task = asyncio.create_task(visit(url))
             self._visits.add(task)
 
         try:
@@ -124,7 +138,7 @@ def path(tmp_path: Path) -> Path:
 @pytest.fixture
 async def auth(openai: OpenAi, path: Path) -> AsyncIterator[Auth]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(openai.answer)) as http:
-        yield Auth(http, ISSUER, path)
+        yield Auth(http, CHATGPT, path)
 
 
 def expire(path: Path) -> None:
@@ -161,6 +175,18 @@ async def test_signs_in_refreshes_once_and_signs_out(openai: OpenAi, auth: Auth,
     assert not (await openai.sign_in(auth, "code=c")).first
     assert openai.asked["client_id"] == "oaiapp_1"
     assert openai.asked["ext_agent_host_id"] == host
+    assert "id_token_hint" not in openai.asked
+
+
+async def test_reauthorization_skips_the_account_prompt(openai: OpenAi, auth: Auth, path: Path):
+    await openai.sign_in(auth, APPROVED)
+    account = store.read(path, SavedSignIn).account
+    assert account and account.id_token
+    await openai.sign_in(auth, "code=c")
+    assert openai.asked["id_token_hint"] == account.id_token
+    assert openai.asked["login_hint"] == account.email
+    assert openai.asked["client_id"] == account.client_id
+    assert "agent_name_hint" not in openai.asked
 
 
 async def test_only_a_refused_refresh_ends_the_session(openai: OpenAi, auth: Auth, path: Path):

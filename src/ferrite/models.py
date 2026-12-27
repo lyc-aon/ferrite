@@ -30,6 +30,17 @@ class Provider(StrEnum):
     """The server at `--url`."""
     CHATGPT = "chatgpt"
     """OpenAI, on the user's ChatGPT plan."""
+    ANTHROPIC = "anthropic"
+
+    @property
+    def source(self) -> str:
+        match self:
+            case Provider.SERVER:
+                return "local server"
+            case Provider.CHATGPT:
+                return "ChatGPT plan"
+            case Provider.ANTHROPIC:
+                return "Anthropic"
 
 
 class Effort(StrEnum):

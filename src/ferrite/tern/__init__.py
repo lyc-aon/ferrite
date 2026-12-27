@@ -18,7 +18,7 @@ from ferrite import __version__
 from ferrite.app import App, Start, tokens
 from ferrite.backends.responses import USAGE_URL
 from ferrite.errors import FerriteError
-from ferrite.models import Provider
+from ferrite.login import Menu
 from ferrite.tern.chats import Chats
 from ferrite.tern.composer import Composer, chord
 from ferrite.tern.transcript import Transcript
@@ -56,6 +56,7 @@ class Window:
         self._composer = Composer()
         self._picker: int | None = None
         """The marked row of the open list of models."""
+        self._menu: Menu | None = None
         self._chats: Chats | None = None
         self._title: str | None = None
         self._changed = asyncio.Event()
@@ -95,8 +96,9 @@ class Window:
     def changed(self) -> None:
         self._changed.set()
 
-    def show_models(self) -> None:
-        self._picker = self._row_in_use()
+    def show_models(self, menu: Menu | None = None) -> None:
+        self._menu = menu
+        self._picker = 0 if menu else self._row_in_use()
 
     def show_chats(self) -> None:
         try:
@@ -162,7 +164,11 @@ class Window:
 
     def _picker_key(self, key: Key, row: int) -> bool:
         """Returns whether the key was for the list of models."""
-        rows = max(len(self._app.catalog.models) + self._offers_sign_in(), 1)
+        rows = (
+            len(self._menu.options)
+            if self._menu
+            else max(len(self._app.catalog.models) + self._offers_sign_in(), 1)
+        )
         match chord(key):
             case "up":
                 self._picker = (row - 1) % rows
@@ -172,7 +178,7 @@ class Window:
                 self._pick(row)
             case name:
                 # Anything else goes on with the message.
-                self._picker = None
+                self._close_picker()
                 return name in ("escape", "ctrl+c")
         return True
 
@@ -202,8 +208,7 @@ class Window:
     # The list of models
 
     def _offers_sign_in(self) -> bool:
-        """Whether signing in would add models."""
-        return self._app.account is None and not self._app.is_loading
+        return not self._app.is_loading
 
     def _row_in_use(self) -> int:
         """The row of the chat's model."""
@@ -215,18 +220,23 @@ class Window:
         if self._picker is None:
             self._app.choose_model()
         else:
-            self._picker = None
+            self._close_picker()
 
     def _close_picker(self) -> None:
         self._picker = None
+        self._menu = None
 
     def _pick(self, row: int) -> None:
-        self._picker = None
+        menu = self._menu
+        self._close_picker()
+        if menu:
+            self._app.connect(menu.options[row])
+            return
         models = self._app.catalog.models
         if row < len(models):
             self._app.pick_model(models[row])
         elif self._offers_sign_in():
-            self._app.sign_in()
+            self._app.accounts()
 
     # Drawing
 
@@ -262,7 +272,7 @@ class Window:
             ui.item(
                 model.name,
                 key=str(row),
-                detail="local server" if model.provider == Provider.SERVER else "ChatGPT plan",
+                detail=model.provider.source,
                 value=tokens(model.context_len) if model.context_len is not None else None,
                 on_click=lambda _, row=row: self._pick(row),
             )
@@ -272,15 +282,25 @@ class Window:
             row = len(rows)
             rows.append(
                 ui.item(
-                    "Continue with ChatGPT",
+                    "Accounts",
                     key=str(row),
-                    detail="use your plan's models",
+                    detail="ChatGPT and Anthropic",
                     on_click=lambda _: self._pick(row),
                 )
             )
+        if self._menu:
+            rows = [
+                ui.item(
+                    choice.label,
+                    key=str(i),
+                    detail=choice.detail,
+                    on_click=lambda _, i=i: self._pick(i),
+                )
+                for i, choice in enumerate(self._menu.options)
+            ]
         problems = (
             ui.text([span(problem, "muted")], key=f"problem{index}")
-            for index, problem in enumerate(app.catalog.problems)
+            for index, problem in enumerate([] if self._menu else app.catalog.problems)
         )
         return ui.overlay(
             ui.list(
@@ -291,7 +311,7 @@ class Window:
             ),
             *problems,
             key="picker",
-            head="Model",
+            head=self._menu.title if self._menu else "Model",
             anchor={"node": _MODEL_CHIP, "side": "above"},
             size="md",
             actions={"outside": "close"},

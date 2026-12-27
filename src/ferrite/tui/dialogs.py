@@ -17,7 +17,8 @@ from textual.widgets.option_list import Option
 from ferrite import sessions
 from ferrite.app import App, short_age, short_path, short_size, tokens
 from ferrite.errors import FerriteError
-from ferrite.models import Model, Provider
+from ferrite.login import Choice, Menu
+from ferrite.models import Model
 from ferrite.naming import without_icon
 
 SIGN_IN = "sign-in"
@@ -42,22 +43,23 @@ class Dialog[T](ModalScreen[T | None]):
         self.dismiss(None)
 
 
-class ModelDialog(Dialog[Model | Literal["sign-in"] | str]):
+class ModelDialog(Dialog[Model | Choice | Literal["sign-in"] | str]):
     """The models to choose from. Gives the one picked, or `SIGN_IN`. Text that
     was typed instead comes back as is, as it belongs to the message."""
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("ctrl+l", "close")]
 
-    def __init__(self, app: App, *, above: Region) -> None:
+    def __init__(self, app: App, *, above: Region, menu: Menu | None = None) -> None:
         super().__init__()
         self._app = app
+        self._menu = menu
         self._above = above
         """What it opens over."""
         self._models: list[Model] = []
 
     def compose(self) -> ComposeResult:
         with Vertical(id="models", classes="dialog") as box:
-            box.border_title = "Model"
+            box.border_title = self._menu.title if self._menu else "Model"
             yield OptionList(id="list")
             yield Static(id="problems")
 
@@ -71,21 +73,29 @@ class ModelDialog(Dialog[Model | Literal["sign-in"] | str]):
         app = self._app
         rows = self.query_one("#list", OptionList)
         marked = rows.highlighted_option.id if rows.highlighted_option else None
+        if self._menu:
+            if not rows.option_count:
+                width = rows.scrollable_content_region.width
+                rows.add_options(
+                    [
+                        Option(_line(Content(choice.label), choice.detail, width))
+                        for choice in self._menu.options
+                    ]
+                )
+                rows.highlighted = 0
+            return
         self._models = app.catalog.models
         width = rows.scrollable_content_region.width
         options: list[Option] = []
         for model in self._models:
-            source = "local server" if model.provider == Provider.SERVER else "ChatGPT plan"
+            source = model.provider.source
             size = tokens(model.context_len) if model.context_len is not None else ""
             name = Content.assemble((model.name, "bold"), "  ", (source, "dim"))
             options.append(Option(_line(name, size, width), id=_key(model)))
         if app.is_loading and not options:
             options.append(Option("Looking for models…", disabled=True))
-        elif app.account is None and not app.is_loading:
-            offer = Content.assemble(
-                ("Continue with ChatGPT", "bold"), "  ", ("use your plan's models", "dim")
-            )
-            options.append(Option(offer, id=SIGN_IN))
+        elif not app.is_loading:
+            options.append(Option("Accounts · ChatGPT and Anthropic", id=SIGN_IN))
         rows.clear_options()
         rows.add_options(options)
         ids = [option.id for option in options]
@@ -97,7 +107,9 @@ class ModelDialog(Dialog[Model | Literal["sign-in"] | str]):
 
     @on(OptionList.OptionSelected)
     def _pick(self, event: OptionList.OptionSelected) -> None:
-        if event.option.id == SIGN_IN:
+        if self._menu:
+            self.dismiss(self._menu.options[event.option_index])
+        elif event.option.id == SIGN_IN:
             self.dismiss(SIGN_IN)
         else:
             self.dismiss(self._models[event.option_index])

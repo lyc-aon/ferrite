@@ -1,4 +1,4 @@
-"""The Anthropic Messages API, as local model servers speak it."""
+"""The Anthropic Messages API on a local server or on a Claude plan."""
 
 import json
 from collections.abc import AsyncGenerator, Iterable
@@ -9,6 +9,7 @@ import httpx
 from pydantic import AliasChoices, BaseModel, Field
 
 from ferrite import tools
+from ferrite.auth import OAUTH_BETA, Auth
 from ferrite.backends.http import MODELS_TIMEOUT, api_error, check
 from ferrite.errors import FerriteError
 from ferrite.models import (
@@ -25,6 +26,7 @@ from ferrite.models import (
     Provider,
     Reasoning,
     Request,
+    Sealed,
     Thinking,
     ToolResult,
     ToolUse,
@@ -34,6 +36,9 @@ from ferrite.models import (
 
 class _Entry(BaseModel):
     id: str
+    display_name: str | None = None
+    capabilities: Json | None = None
+    max_tokens: int | None = None
     # SGLang and vLLM name the context length differently.
     context_len: int | None = Field(
         default=None, validation_alias=AliasChoices("max_model_len", "max_input_tokens")
@@ -42,6 +47,30 @@ class _Entry(BaseModel):
 
 class _Models(BaseModel):
     data: list[_Entry]
+    has_more: bool = False
+    last_id: str | None = None
+
+
+_CLAUDE_CODE_VERSION = "2.1.358"
+_CLAUDE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude."
+_MCP_TOOL_PREFIX = "mcp__"
+_CLAUDE_BETAS = (
+    "interleaved-thinking-2025-05-14",
+    "fine-grained-tool-streaming-2025-05-14",
+    "claude-code-20250219",
+    OAUTH_BETA,
+)
+
+
+def _wire_name(name: str) -> str:
+    """OAuth tool names match Hermes Agent's double-underscore wire format."""
+    if name.startswith(_MCP_TOOL_PREFIX):
+        return name
+    return _MCP_TOOL_PREFIX + name.removeprefix("mcp_")
+
+
+def _local_name(name: str) -> str:
+    return name.removeprefix(_MCP_TOOL_PREFIX)
 
 
 class Client:
@@ -71,14 +100,22 @@ class Client:
         async with self._send("POST", "/v1/messages", json=body) as response:
             yield response
 
+    async def _request_headers(self) -> dict[str, str]:
+        return self._headers
+
+    async def _check(self, response: httpx.Response) -> None:
+        await check(response)
+
     @asynccontextmanager
     async def _send(self, method: str, path: str, **options: Any) -> AsyncGenerator[httpx.Response]:
-        request = self._http.stream(method, self._base_url + path, headers=self._headers, **options)
+        request = self._http.stream(
+            method, self._base_url + path, headers=await self._request_headers(), **options
+        )
         connected = False
         try:
             async with request as response:
                 connected = True
-                await check(response)
+                await self._check(response)
                 yield response
         except httpx.InvalidURL as error:
             raise FerriteError(f"{self._base_url} is not an address") from error
@@ -95,6 +132,107 @@ class Client:
             raise FerriteError(f"cannot reach {self._base_url}: {reason}") from error
 
 
+class Subscription(Client):
+    """Never send a plan token to the configurable model server."""
+
+    def __init__(self, http: httpx.AsyncClient, auth: Auth) -> None:
+        super().__init__(http, "https://api.anthropic.com")
+        self.auth = auth
+        self._entries: dict[str, _Entry] = {}
+
+    async def _request_headers(self) -> dict[str, str]:
+        return {
+            **self._headers,
+            "anthropic-beta": ",".join(_CLAUDE_BETAS),
+            "user-agent": f"claude-code/{_CLAUDE_CODE_VERSION} (external, cli)",
+            "x-app": "cli",
+            "authorization": f"Bearer {await self.auth.token()}",
+        }
+
+    async def _check(self, response: httpx.Response) -> None:
+        if response.status_code == 429 and response.request.url.path == "/v1/messages":
+            await response.aread()
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            match body:
+                case {"error": {"type": "rate_limit_error", "message": str(message)} as error}:
+                    headers = response.headers
+                    delay = headers.get("retry-after", "")
+                    millis = headers.get("retry-after-ms", "")
+                    if millis.isdecimal():
+                        delay = str((int(millis) + 999) // 1000)
+                    if delay.isdecimal():
+                        reason = "Rate limit reached" if message == "Error" else message
+                        raise FerriteError(f"Anthropic (429): {reason} · retry in {delay}s")
+                    # A bare 429 is also returned for some third-party OAuth
+                    # requests. It does not establish an exhausted quota.
+                    if (
+                        message == "Error"
+                        and not error.get("details")
+                        and not delay
+                        and not millis
+                        and not any(h.startswith("anthropic-ratelimit-") for h in headers)
+                    ):
+                        raise FerriteError(
+                            "Anthropic declined this request (429) without quota or retry details. "
+                            "Your Claude plan may not allow access from Ferrite."
+                        )
+                case _:
+                    pass
+        await check(response)
+
+    async def models(self) -> list[Model]:
+        if self.auth.email() is None:
+            self._entries.clear()
+            return []
+        entries: dict[str, _Entry] = {}
+        params: dict[str, str] = {"limit": "100"}
+        while True:
+            async with self._send("GET", "/v1/models", params=params, timeout=MODELS_TIMEOUT) as r:
+                page = _Models.model_validate_json(await r.aread())
+            entries.update((entry.id, entry) for entry in page.data)
+            if not page.has_more:
+                break
+            if not page.last_id or page.last_id == params.get("after_id"):
+                raise FerriteError("invalid model list cursor")
+            params["after_id"] = page.last_id
+        self._entries = entries
+        models: list[Model] = []
+        for entry in entries.values():
+            levels: Json = (entry.capabilities or {}).get("effort") or {}
+            efforts = tuple(level for level in Effort if levels.get(level, {}).get("supported"))
+            models.append(
+                Model(
+                    Provider.ANTHROPIC,
+                    entry.id,
+                    entry.display_name or entry.id,
+                    entry.context_len,
+                    efforts or (Effort.OFF,),
+                )
+            )
+        return models
+
+    @asynccontextmanager
+    async def reply(self, body: Json) -> AsyncGenerator[httpx.Response]:
+        entry = self._entries.get(body["model"])
+        if not entry:
+            raise FerriteError("Claude model unavailable; choose a model with /model")
+        payload = body.copy()
+        if entry.max_tokens:
+            payload["max_tokens"] = min(payload["max_tokens"], entry.max_tokens)
+        # Only request adaptive thinking on models that advertise it.
+        thinking: Json = (entry.capabilities or {}).get("thinking") or {}
+        types: Json = thinking.get("types") or {}
+        if "output_config" in payload and types.get("adaptive", {}).get("supported"):
+            payload["thinking"] = {"type": "adaptive", "display": "summarized"}
+        elif "output_config" not in payload:
+            payload.pop("thinking", None)
+        async with super().reply(payload) as response:
+            yield response
+
+
 def _efforts(id: str) -> tuple[Effort, ...]:
     """Servers do not list these. Qwen4 has three strengths besides off, and
     servers map the others onto them."""
@@ -103,14 +241,14 @@ def _efforts(id: str) -> tuple[Effort, ...]:
     return tuple(effort for effort in Effort if effort != Effort.AUTO)
 
 
-def body(request: Request) -> Json:
+def body(request: Request, *, subscription: bool = False) -> Json:
     body: Json = {
         "model": request.model,
         "max_tokens": request.max_tokens,
-        "messages": messages(request.items),
+        "messages": messages(request.items, subscription=subscription),
         "tools": [
             {
-                "name": tool.name,
+                "name": _wire_name(tool.name) if subscription else tool.name,
                 "description": tool.description,
                 "input_schema": tool.parameters,
             }
@@ -119,7 +257,12 @@ def body(request: Request) -> Json:
         "tool_choice": {"type": "auto" if request.tools else "none"},
         "stream": True,
     }
-    if request.system is not None:
+    if subscription:
+        system = [{"type": "text", "text": _CLAUDE_SYSTEM_PREFIX}]
+        if request.system:
+            system.append({"type": "text", "text": request.system})
+        body["system"] = system
+    elif request.system is not None:
         body["system"] = request.system
     if request.effort == Effort.OFF:
         body["thinking"] = {"type": "disabled"}
@@ -128,7 +271,7 @@ def body(request: Request) -> Json:
     return body
 
 
-def messages(items: Iterable[Item]) -> list[Json]:
+def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]:
     """Roles must alternate, so what one side says in a row becomes one message."""
     messages: list[Json] = []
     for item in items:
@@ -137,6 +280,15 @@ def messages(items: Iterable[Item]) -> list[Json]:
                 role, block = "user", {"type": "text", "text": text}
             case AssistantText(text):
                 role, block = "assistant", {"type": "text", "text": text}
+            case Reasoning(sealed=sealed) if subscription:
+                # An unsigned thinking block is not valid on the hosted API.
+                blocks = [b for b in sealed if b.get("type") in ("thinking", "redacted_thinking")]
+                if blocks:
+                    if messages and messages[-1]["role"] == "assistant":
+                        messages[-1]["content"].extend(blocks)
+                    else:
+                        messages.append({"role": "assistant", "content": blocks})
+                continue
             case Reasoning(text=""):
                 continue
             case Reasoning(text):
@@ -147,7 +299,7 @@ def messages(items: Iterable[Item]) -> list[Json]:
                 block = {
                     "type": "tool_use",
                     "id": call.id,
-                    "name": call.name,
+                    "name": _wire_name(call.name) if subscription else call.name,
                     "input": _arguments(call),
                 }
             case ToolResult(call):
@@ -177,30 +329,59 @@ def _arguments(call: Call) -> Json:
 class Decoder:
     """Makes sense of a reply's events."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, subscription: bool = False) -> None:
         self._call: Call | None = None
         """The tool use being written."""
+        self._subscription = subscription
         self._input_tokens = 0
         self._output_tokens = 0
         self._cut_off = False
+        self._thinking: list[str] | None = None
+        self._signature: str = ""
 
     def decode(self, event: Json) -> Event | None:
         """`None` for events that say nothing about the reply."""
         match event:
             case {"type": "message_start", "message": {"usage": {"input_tokens": int(count)}}}:
                 self._input_tokens = count
+            case {"type": "content_block_start", "content_block": {"type": "thinking"}}:
+                self._thinking = []
+                self._signature = ""
+            case {
+                "type": "content_block_start",
+                "content_block": {"type": "redacted_thinking", **rest},
+            }:
+                return Sealed({"type": "redacted_thinking", **rest})
             case {
                 "type": "content_block_start",
                 "content_block": {"type": "tool_use", "id": str(id), "name": str(name)},
             }:
-                self._call = Call(id=id, name=name, arguments="")
+                local_name = _local_name(name) if self._subscription else name
+                self._call = Call(id=id, name=local_name, arguments="")
             case {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}:
                 return Answer(text)
             case {
                 "type": "content_block_delta",
                 "delta": {"type": "thinking_delta", "thinking": text},
             }:
+                if self._thinking is not None:
+                    self._thinking.append(text)
                 return Thinking(text)
+            case {
+                "type": "content_block_delta",
+                "delta": {"type": "signature_delta", "signature": str(part)},
+            }:
+                self._signature += part
+            case {"type": "content_block_stop"} if self._thinking is not None:
+                parts, self._thinking = self._thinking, None
+                if self._signature:
+                    return Sealed(
+                        {
+                            "type": "thinking",
+                            "thinking": "".join(parts),
+                            "signature": self._signature,
+                        }
+                    )
             case {
                 "type": "content_block_delta",
                 "delta": {"type": "input_json_delta", "partial_json": part},
