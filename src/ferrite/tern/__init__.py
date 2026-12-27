@@ -16,6 +16,7 @@ from tern_sdk import Key, Node, Session, Surface, span, ui
 
 from ferrite import __version__
 from ferrite.app import App, Start, tokens
+from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
 from ferrite.errors import FerriteError
 from ferrite.login import Menu
@@ -52,7 +53,7 @@ class Window:
         self._surface: Surface = session.open(
             mode="inline", title="ferrite", chat=True, font="sans"
         )
-        self._transcript = Transcript()
+        self._transcript = Transcript(session)
         self._composer = Composer()
         self._picker: int | None = None
         """The marked row of the open list of models."""
@@ -61,6 +62,8 @@ class Window:
         self._title: str | None = None
         self._changed = asyncio.Event()
         self._ended = asyncio.Event()
+        self._tray: Node | None = None
+        self._files: tuple[Attachment, ...] = ()
 
     async def run(self, start: Start) -> None:
         """Runs the chat until the user quits."""
@@ -91,6 +94,7 @@ class Window:
         return self._composer.text
 
     def put_draft(self, text: str) -> None:
+        self._composer.clear()
         self._composer.insert(text)
 
     def changed(self) -> None:
@@ -146,16 +150,19 @@ class Window:
                 composer.insert(app.suggestion)
             case "enter":
                 return self._send_draft()
+            case "ctrl+t":
+                app.begin_attach()
             case "ctrl+l":
                 app.choose_model()
             case "shift+tab":
                 app.chat.cycle_effort()
             case "escape" if app.interrupt():
                 pass
-            case "ctrl+c" if app.is_busy:
-                app.interrupt()
-            case "ctrl+c" if composer.text:
+            case "ctrl+c" if app.interrupt():
+                pass
+            case "ctrl+c" if composer.text or app.attachments:
                 composer.clear()
+                app.attachments = ()
             case "ctrl+c" | "ctrl+d" if not composer.text:
                 return False
             case _:
@@ -190,8 +197,11 @@ class Window:
         return self._app.send(self._composer.take())
 
     def _send(self, text: str) -> None:
+        if not self._app.can_send(text):
+            self.put_draft(text)
+            return
         self._composer.remember(text)
-        if not self._app.submit(text):
+        if not self._app.send(text):
             self._ended.set()
 
     def _click_send(self) -> None:
@@ -329,6 +339,11 @@ class Window:
             above.append(_working(f"working{len(app.chat.turns)}", "Working"))
         if app.notice:
             above.append(ui.md(app.notice, key="notice"))
+        if app.preparing:
+            above.append(ui.text("Preparing attachments…", key="preparing"))
+        if self._files is not app.attachments:
+            self._files = app.attachments
+            self._tray = self._transcript.tray(app) if self._files else None
         if above:
             # Keeps clear of the labels on the composer's context line.
             above.append(ui.spacer("lg", key="gap"))
@@ -340,7 +355,7 @@ class Window:
             placeholder="Message",
             ghost=f"{app.suggestion}  ⇥" if app.suggestion else "",
             max_lines=12,
-            sendable=not app.is_busy,
+            sendable=not (app.is_busy or app.preparing),
             grow=1,
             on_edit=self._composer.edit,
             on_undo=lambda _: self._composer.undo(),
@@ -349,6 +364,7 @@ class Window:
         )
         composer = ui.col(
             self._context(),
+            self._tray,
             ui.row(editor, key="line", role="omp.composer.line"),
             self._bar(),
             key="composer",
@@ -403,6 +419,14 @@ class Window:
                 on_click=lambda _: self._click_send(),
             )
         return ui.row(
+            ui.text(
+                "+ Attach",
+                key="attach",
+                title="Attach files  ^T",
+                on_click=lambda _: app.begin_attach(),
+            )
+            if not (app.is_busy or app.preparing)
+            else None,
             model,
             effort,
             plan if app.uses_plan else None,

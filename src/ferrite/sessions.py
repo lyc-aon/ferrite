@@ -8,7 +8,7 @@ import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 from pydantic import ValidationError
 
@@ -258,13 +258,21 @@ def _summarize(path: Path) -> Summary | None:
                 pass
             case {"title": str(title)} | {"renamed": str(title)}:
                 pass
-            case {"turn": {"turn": {"input": {"prompt": str(prompt)}}}}:
+            case {"turn": {"turn": {"input": {"prompt": str(prompt)} as message}}}:
                 asked.append(prompt)
+                if isinstance(files := message.get("attachments"), list):
+                    for file in cast(list[Any], files):
+                        match file:
+                            case {"path": str(name)}:
+                                asked.append(Path(name).name)
+                            case _:
+                                pass
             case _:
                 pass
     if folder is None or not asked:
         return None
-    title = title or next(iter(asked[0].strip().splitlines()), "")[:100]
+    first = next((text.strip() for text in asked if text.strip()), "")
+    title = title or first.partition("\n")[0][:100]
     return Summary(
         path=path,
         title=title,

@@ -276,8 +276,24 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
     messages: list[Json] = []
     for item in items:
         match item:
-            case UserText(text):
-                role, block = "user", {"type": "text", "text": text}
+            case UserText(text, files):
+                if not messages or messages[-1]["role"] != "user":
+                    messages.append({"role": "user", "content": []})
+                content: list[Json] = messages[-1]["content"]
+                for file in files:
+                    for mime, data in file.parts(documents=subscription):
+                        if mime == "text/plain":
+                            content.append({"type": "text", "text": data})
+                        else:
+                            content.append(
+                                {
+                                    "type": "document" if mime == "application/pdf" else "image",
+                                    "source": {"type": "base64", "media_type": mime, "data": data},
+                                }
+                            )
+                if text:
+                    content.append({"type": "text", "text": text})
+                continue
             case AssistantText(text):
                 role, block = "assistant", {"type": "text", "text": text}
             case Reasoning(sealed=sealed) if subscription:

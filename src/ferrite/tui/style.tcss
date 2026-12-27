@@ -112,6 +112,30 @@ Markdown MarkdownHeader, Markdown MarkdownFence, Markdown MarkdownTable {
     padding: 0 1;
 }
 
+#attachments {
+    display: none;
+    height: 5;
+    max-height: 25vh;
+    scrollbar-size-horizontal: 1;
+}
+
+Tile {
+    width: auto;
+    max-width: 34;
+    margin-right: 1;
+    padding: 0 1;
+    border-left: heavy $secondary;
+}
+
+Tile:hover {
+    border-left: heavy $error;
+    color: $error;
+}
+
+#attach {
+    color: $secondary;
+}
+
 Composer, Composer:focus {
     height: auto;
     max-height: 33vh;

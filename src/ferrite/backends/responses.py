@@ -159,6 +159,27 @@ def _input(items: Iterable[Item]) -> list[Json]:
     entries: list[Json] = []
     for item in items:
         match item:
+            case UserText(text, files) if files:
+                content: list[Json] = []
+                for file in files:
+                    for mime, data in file.parts(documents=True):
+                        if mime == "text/plain":
+                            content.append({"type": "input_text", "text": data})
+                        elif mime == "application/pdf":
+                            content.append(
+                                {
+                                    "type": "input_file",
+                                    "filename": file.name,
+                                    "file_data": f"data:{mime};base64,{data}",
+                                }
+                            )
+                        else:
+                            content.append(
+                                {"type": "input_image", "image_url": f"data:{mime};base64,{data}"}
+                            )
+                if text:
+                    content.append({"type": "input_text", "text": text})
+                entries.append({"role": "user", "content": content})
             case UserText(text):
                 entries.append({"role": "user", "content": text})
             case AssistantText(text):

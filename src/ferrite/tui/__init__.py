@@ -11,18 +11,20 @@ import textual.app
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
 from textual.widget import Widget
 from textual.widgets import Markdown, Static, TextArea
 
 from ferrite.app import App, Start, open_browser, tokens
+from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
 from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
+from ferrite.tui.attachments import Tile
 from ferrite.tui.composer import Composer
 from ferrite.tui.dialogs import SIGN_IN, ChatDialog, ModelDialog
 from ferrite.tui.transcript import Transcript, elapsed, spinner
@@ -39,6 +41,7 @@ class Tui(textual.app.App[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         # Also where a field would take it for copying.
         Binding("ctrl+c", "cancel", priority=True),
+        Binding("ctrl+t", "attach", priority=True),
     ]
 
     more_help = (
@@ -57,6 +60,7 @@ class Tui(textual.app.App[None]):
         self._working: tuple[tuple[bool, int], float] | None = None
         """What is being worked on, by count, and since when."""
         self._notice: str | None = None
+        self._files: tuple[Attachment, ...] = ()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="page"):
@@ -67,8 +71,10 @@ class Tui(textual.app.App[None]):
                 yield Markdown(id="notice", open_links=False)
                 yield ContextLine()
                 with Vertical(id="field"):
+                    yield HorizontalScroll(id="attachments", can_focus=False)
                     yield Composer()
                     with Horizontal(id="bar"):
+                        yield Chip("attach", id="attach")
                         yield Chip("choose_model", id="model")
                         yield Chip("cycle_effort", id="effort")
                         yield Chip("open_usage", id="plan")
@@ -96,6 +102,7 @@ class Tui(textual.app.App[None]):
         return self._composer.text
 
     def put_draft(self, text: str) -> None:
+        self._composer.clear()
         self._composer.insert(text)
 
     def changed(self) -> None:
@@ -168,13 +175,20 @@ class Tui(textual.app.App[None]):
             self.screen.action_close()
         elif self._core.interrupt():
             pass
-        elif self._composer.text:
+        elif self._composer.text or self._core.attachments:
             self._composer.clear()
+            self._core.attachments = ()
+            self.changed()
         else:
             self.exit()
 
     def action_interrupt(self) -> None:
         self._core.interrupt()
+
+    def action_attach(self) -> None:
+        if self.screen is self.screen_stack[0]:
+            self._core.begin_attach()
+            self._composer.focus()
 
     def action_choose_model(self) -> None:
         self._core.choose_model()
@@ -228,6 +242,17 @@ class Tui(textual.app.App[None]):
             await notice.update(_with_addresses(app.notice or ""))
         page.query_one(ContextLine).show(app)
         self._composer.suggest(app.suggestion)
+        tray = page.query_one("#attachments", HorizontalScroll)
+        if app.attachments is not self._files:
+            self._files = app.attachments
+            await tray.remove_children()
+            await tray.mount_all(Tile(app, f, i) for i, f in enumerate(self._files, 1))
+            tray.display = bool(self._files)
+            if self._files:
+                tray.query(Tile).last().scroll_visible(animate=False)
+        attach = page.query_one("#attach", Chip)
+        attach.display = not app.is_busy
+        attach.update("Preparing…" if app.preparing else "+ Attach")
 
         page.query_one("#model", Chip).update(Content(app.model_label))
         page.query_one("#effort", Chip).update(Content(app.effort[0]))
@@ -240,7 +265,7 @@ class Tui(textual.app.App[None]):
         submit = page.query_one("#submit", Chip)
         submit.update("Stop esc" if app.is_busy else "Send ⏎")
         submit.set_class(app.is_busy, "stop")
-        submit.display = app.is_busy or bool(self.draft)
+        submit.display = app.is_busy or app.can_send(self.draft)
 
         if isinstance(self.screen, ModelDialog) and self.screen.is_mounted:
             self.screen.show()

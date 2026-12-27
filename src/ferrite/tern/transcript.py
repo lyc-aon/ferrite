@@ -1,38 +1,122 @@
 """The conversation as Tern nodes."""
 
+import base64
 from typing import Literal
 
-from tern_sdk import Node, span, ui
+from tern_sdk import Node, Session, span, ui
 
 from ferrite import tools
 from ferrite.app import App, tokens
-from ferrite.chat import Compaction, Failed, Phase, Seen, Turn
+from ferrite.attachments import Attachment
+from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
 
 
 class Transcript:
-    def __init__(self) -> None:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+        self._last: tuple[int, Prompt, Node] | None = None
         self._chat = 0
         """The chat this is, as `App.chats` counts."""
         self._finished: list[Node] = []
         self._seen = Seen()
         """What `_finished` holds."""
 
+    def tray(self, app: App) -> Node:
+        def chip(file: Attachment, index: int) -> Node:
+            blob = (
+                self._session.blob(base64.b64decode(file.images[0]), "image/jpeg")
+                if file.images
+                else None
+            )
+            return ui.attachment(
+                file.name,
+                key=f"file{index}",
+                blob=blob,
+                path=str(file.path),
+                size=file.size,
+                mime=file.mime,
+                meta=file.detail,
+                removable=True,
+                on_action={"remove": lambda _: app.detach(file)},
+            )
+
+        return ui.row(
+            *(chip(f, i) for i, f in enumerate(app.attachments)), key="files", wrap=True, gap="xs"
+        )
+
+    def _prompt(self, index: int, prompt: Prompt) -> Node:
+        # Keep the native player and file lookups stable as the reply streams in.
+        if self._last and self._last[0] == index and self._last[1] is prompt:
+            return self._last[2]
+        parts = [self._file(file, i) for i, file in enumerate(prompt.attachments)]
+        if prompt.prompt:
+            parts.append(ui.md(prompt.prompt, key="text"))
+        card = ui.card(*parts, key=f"prompt{index}", role="omp.user", tone="user")
+        self._last = index, prompt, card
+        return card
+
+    def _file(self, file: Attachment, index: int) -> Node:
+        key = f"file{index}"
+        path = str(file.path)
+        video = file.mime.startswith("video/")
+        native = file.mime.startswith(("image/", "audio/", "model/")) or video
+        player = None
+        if (
+            native or (file.mime == "application/pdf" and not file.images)
+        ) and self._session.caps.draws("media"):
+            try:
+                info = file.path.stat()
+            except OSError:
+                pass
+            else:
+                if info.st_size == file.size and info.st_mtime_ns == file.modified:
+                    if not (video and file.images):
+                        return ui.media(path, key=key, title=file.label, min={"w": "34ch"})
+                    player = ui.section(
+                        ui.media(path, key="player"),
+                        key="play",
+                        head="Play video",
+                        collapsible=True,
+                        collapsed=True,
+                    )
+        parts = [
+            ui.attachment(
+                file.name, key="info", path=path, size=file.size, mime=file.mime, meta=file.detail
+            )
+        ]
+        pictures: list[Node] = []
+        for i, image in enumerate(file.images):
+            blob = self._session.blob(base64.b64decode(image), "image/jpeg")
+            pictures.append(ui.image(blob, key=f"image{i}", alt=file.name, grow=1))
+        if pictures:
+            parts.append(ui.row(*pictures, key="preview", gap="xs", min={"w": "34ch"}))
+        if player:
+            parts.append(player)
+        if file.text and not file.images:
+            parts.append(ui.text("\n".join(file.text[:400].splitlines()[:4]), key="excerpt"))
+        return ui.col(*parts, key=key, gap="xs")
+
     def nodes(self, app: App) -> list[Node]:
         if self._chat != app.chats:
             self._chat, self._finished, self._seen = app.chats, [], Seen()
+            self._last = None
         for index, what in app.chat.news(self._seen):
             match what:
                 case Turn():
+                    if isinstance(what.input, Prompt):
+                        self._finished.append(self._prompt(index, what.input))
                     self._finished += _turn(index, what)
                 case Compaction():
                     self._finished.append(_compaction(index, what))
         nodes = list(self._finished)
         index = self._seen.turns
         if app.chat.live:
+            if isinstance(app.chat.live.input, Prompt):
+                nodes.append(self._prompt(index, app.chat.live.input))
             nodes += _turn(index, app.chat.live)
         elif app.waiting_prompt is not None:
-            nodes.append(_prompt(index, app.waiting_prompt))
+            nodes.append(self._prompt(index, app.waiting_prompt))
         return nodes or [_welcome()]
 
 
@@ -46,12 +130,10 @@ def _welcome() -> Node:
 
 
 def _turn(index: int, turn: Turn) -> list[Node]:
-    """The prompt, the reasoning and the answer. The reasoning is a reply of its
+    """The reasoning and the answer. The reasoning is a reply of its
     own because Tern folds replies that hold only thoughts, and lines them up
     with tool calls."""
     nodes: list[Node] = []
-    if turn.prompt is not None:
-        nodes.append(_prompt(index, turn.prompt))
     if turn.phase == Phase.THINKING or turn.thought_for is not None:
         nodes.append(ui.col(_thoughts(turn), key=f"thoughts{index}", role="omp.assistant"))
 
@@ -87,10 +169,6 @@ def _turn(index: int, turn: Turn) -> list[Node]:
     if ending and turn.calls:
         nodes.append(reply(f"ended{index}", ending))
     return nodes
-
-
-def _prompt(index: int, prompt: str) -> Node:
-    return ui.card(ui.md(prompt, key="text"), key=f"prompt{index}", role="omp.user", tone="user")
 
 
 def _thoughts(turn: Turn) -> Node:

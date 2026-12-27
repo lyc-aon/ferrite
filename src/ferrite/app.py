@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 from ferrite import naming, sessions, store, suggest
 from ferrite.agent import Agent
+from ferrite.attachments import Attachment, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
 from ferrite.backends.responses import USAGE_URL
 from ferrite.chat import Chat, Phase, Prompt
@@ -26,6 +27,8 @@ SETTINGS = "settings.json"
 
 HELP = """\
 **/model** or **^L** choose a model · **/login** accounts · **/logout** sign out
+
+**/attach PATH** or **^T** add files · **/detach N** remove one · **/detach** clear files
 
 **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
 **/compact** shorten a long one
@@ -83,6 +86,9 @@ class App:
         self.notice: str | None = None
         """Shown above the composer until the next message, as Markdown."""
         self.session = sessions.Session()
+        self.attachments: tuple[Attachment, ...] = ()
+        self._before_attach: str | None = None
+        self._preparing: asyncio.Task[None] | None = None
         self.agent = Agent(backends, chat, on_event=self._on_event, on_problem=self._tell)
         self.view: View
         self._backends = backends
@@ -107,13 +113,17 @@ class App:
             case Start.NEW:
                 pass
             case Start.CONTINUE:
+                files = self.attachments
                 self._continue_last()
+                self.attachments = files
             case Start.RESUME:
                 view.show_chats()
         self._load_catalog()
 
     def close(self) -> None:
         """Leaves everything in good order."""
+        if self._preparing:
+            self._preparing.cancel()
         if self._login:
             self._login.cancel()
         self.stop()
@@ -159,17 +169,53 @@ class App:
     @property
     def suggestion(self) -> str | None:
         """The guess to show now."""
-        return None if self.is_busy or self.view.draft else self._suggestion
+        return None if self.is_busy or self.view.draft or self.attachments else self._suggestion
 
     @property
-    def waiting_prompt(self) -> str | None:
+    def waiting_prompt(self) -> Prompt | None:
         """A prompt that will be sent once the chat is compacted."""
         waiting = self.agent.waiting
         if self.agent.compacting and isinstance(waiting, Prompt):
-            return waiting.prompt
+            return waiting
         return None
 
     # Messages and commands
+
+    @property
+    def preparing(self) -> bool:
+        return self._preparing is not None
+
+    def begin_attach(self) -> None:
+        """Let the user enter paths without replacing a half-written message."""
+        if self._before_attach is None and not (self._login or self.preparing or self.is_busy):
+            self._before_attach = self.view.draft
+            self.view.put_draft("/attach ")
+            self.notice = "Type or drop file paths · **Enter** add · **Esc** cancel"
+            self.view.changed()
+
+    def _restore_draft(self) -> None:
+        if self._before_attach is not None:
+            self.view.put_draft(self._before_attach)
+            self._before_attach = None
+            self.notice = None
+
+    async def _attach(self, argument: str) -> None:
+        try:
+            self.attachments = await asyncio.to_thread(prepare, paths(argument), self.attachments)
+        except FerriteError as error:
+            self.notice = str(error)
+        finally:
+            if self._preparing is asyncio.current_task():
+                self._preparing = None
+
+    def detach(self, file: Attachment) -> None:
+        if not self.preparing:
+            self.attachments = tuple(f for f in self.attachments if f is not file)
+            self.view.changed()
+
+    def _prompt(self, text: str) -> Prompt:
+        files, self.attachments = self.attachments, ()
+        return Prompt(prompt=text, attachments=files)
 
     def submit(self, text: str) -> bool:
         """Runs a command or sends a message. Returns `False` to quit."""
@@ -177,10 +223,25 @@ class App:
         if self._login and text not in ("/quit", "/exit"):
             self.view.put_draft(text)
             return True
+        if self.preparing:
+            self.view.put_draft(text)
+            return True
+        if self._before_attach is not None:
+            self._restore_draft()
+            text = "/attach " + text.removeprefix("/attach").strip()
         self.notice = None
         self._drop_suggestion()
         command, _, argument = text.partition(" ")
         match command, argument.strip():
+            case "/attach", names:
+                self._preparing = self._spawn(self._attach(names))
+            case "/detach", "":
+                self.attachments = ()
+            case "/detach", number:
+                if number in map(str, range(1, len(self.attachments) + 1)):
+                    self.detach(self.attachments[int(number) - 1])
+                else:
+                    self.notice = "Use **/detach N** with a file number, or **/detach** for all."
             case "/quit" | "/exit", "":
                 return False
             case "/help", "":
@@ -208,6 +269,8 @@ class App:
                     self.notice = str(error)
             case _, "" if text.startswith("/") and "/" not in text[1:] and "\n" not in text:
                 self.notice = f"Unknown command `{text}`. Try **/help**."
+            case "", "" if not self.attachments:
+                pass
             case _:
                 self._ask(text)
         self.view.changed()
@@ -218,21 +281,28 @@ class App:
         compaction, which goes out afterwards."""
         if self._login:
             return text.strip() in ("/quit", "/exit")
+        if self.preparing or not (text.strip() or self.attachments):
+            return False
         if self.agent.compacting:
-            return self.agent.waiting is None and not text.startswith("/")
-        return not self.is_busy and bool(text.strip())
+            return self.agent.waiting is None and not text.lstrip().startswith("/")
+        return not self.is_busy
 
     def send(self, text: str) -> bool:
         """Submits what the user wrote, if `can_send`. Returns `False` to quit."""
         if self.agent.compacting:
-            self.agent.waiting = Prompt(prompt=text.strip())
+            self.agent.waiting = self._prompt(text.strip())
             self.view.changed()
             return True
         return self.submit(text)
 
     def interrupt(self) -> bool:
         """Stops what is going on. Returns whether anything was."""
-        if self.is_busy:
+        if self._before_attach is not None:
+            self._restore_draft()
+        elif self._preparing:
+            self._preparing.cancel()
+            self._preparing = None
+        elif self.is_busy:
             self.stop()
         elif self._login:
             self._login.cancel()
@@ -252,8 +322,11 @@ class App:
     def _settle(self) -> None:
         """Once the agent has ended, by itself or not: gives back what it did
         not send. The history has it too."""
+        waiting = self.agent.waiting
         unsent = self.agent.stop()
-        if unsent is not None and not self.view.draft:
+        if unsent is not None and not self.view.draft and not self.attachments:
+            if isinstance(waiting, Prompt):
+                self.attachments = waiting.attachments
             self.view.put_draft(unsent)
 
     def _on_event(self, event: Event | None) -> None:
@@ -272,7 +345,7 @@ class App:
             self.view.put_draft(prompt)
             return
         # Already here, so that it comes back if this is stopped before it starts.
-        waiting = self.agent.waiting = Prompt(prompt=prompt)
+        waiting = self.agent.waiting = self._prompt(prompt)
         self._start_work(lambda: self.agent.run(waiting))
 
     def _compact(self) -> None:
@@ -384,7 +457,7 @@ class App:
 
     def _suggest(self) -> None:
         """Asks the model what the user might say next."""
-        if self._settings.suggests and not self.view.draft:
+        if self._settings.suggests and not self.view.draft and not self.attachments:
             aside = self.chat.aside(suggest.PROMPT)
             if aside:
                 self._suggesting = self._spawn(self._guess(*aside))
@@ -472,7 +545,12 @@ class App:
 
     def _leave_chat(self) -> None:
         """Leaves the chat, which stays on disk, for an empty one."""
+        self._restore_draft()
+        if self._preparing:
+            self._preparing.cancel()
+            self._preparing = None
         self.stop()
+        self.attachments = ()
         self.save()
         self._drop_suggestion()
         if self._naming:

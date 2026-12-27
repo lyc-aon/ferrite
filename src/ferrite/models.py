@@ -7,6 +7,8 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer
 
+from ferrite.attachments import Attachment
+
 type Json = dict[str, Any]
 
 
@@ -110,6 +112,7 @@ class Call(BaseModel):
 @dataclass(frozen=True)
 class UserText:
     text: str
+    attachments: tuple[Attachment, ...] = ()
 
 
 @dataclass(frozen=True)

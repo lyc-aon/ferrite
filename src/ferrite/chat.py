@@ -16,6 +16,7 @@ from typing import Literal
 from pydantic import BaseModel, PrivateAttr
 
 from ferrite import compact
+from ferrite.attachments import Attachment
 from ferrite.backends import Backends, request_body, with_effort
 from ferrite.errors import FerriteError
 from ferrite.models import (
@@ -66,6 +67,11 @@ class Prompt(BaseModel, frozen=True):
     """A turn that replies to the user."""
 
     prompt: str
+    attachments: tuple[Attachment, ...] = ()
+
+    @property
+    def summary(self) -> str:
+        return "\n".join([*(f"[Attachment: {f.label}]" for f in self.attachments), self.prompt])
 
 
 RESULTS: Literal["results"] = "results"
@@ -136,13 +142,13 @@ class Turn(BaseModel):
         if not self.is_usable:
             return 0
         calls = sum(_size(call.arguments) + _size(call.result) for call in self.calls)
-        return _size(self.prompt or "") + _size(self.answer) + calls
+        return _input_size(self.input) + _size(self.answer) + calls
 
     def written_out(self) -> str:
         """The turn as text, for a summary."""
         parts: list[str] = []
-        if self.prompt is not None:
-            parts.append(f"User:\n{self.prompt}\n\n")
+        if isinstance(self.input, Prompt):
+            parts.append(f"User:\n{self.input.summary}\n\n")
         if self.answer:
             parts.append(f"Assistant:\n{self.answer}\n\n")
         parts += (
@@ -352,7 +358,7 @@ class Chat:
             rating = Request(
                 model=model.id,
                 system=system,
-                items=[*items[:-1], UserText(_rating_prompt(input.prompt))],
+                items=[*items[:-1], UserText(_rating_prompt(input.summary))],
                 effort=off,
                 # One word, unless the model cannot help thinking first.
                 max_tokens=8 if off == Effort.OFF else max_tokens,
@@ -420,7 +426,7 @@ class Chat:
 
     # What the model sees
 
-    def items(self, end: int | None = None) -> list[Item]:
+    def items(self, end: int | None = None, *, include_files: bool = True) -> list[Item]:
         """What the model sees of the turns before `end`: the note on the
         older ones, then the others. Turns that failed or produced nothing are
         left out."""
@@ -436,8 +442,11 @@ class Chat:
         # Earlier reasoning only matters within the task at hand.
         task = max((i for i, turn in enumerate(turns) if turn.prompt is not None), default=0)
         for index, turn in enumerate(turns):
-            if turn.prompt is not None and (turn.is_usable or turn.is_live):
-                items.append(UserText(turn.prompt))
+            if isinstance(turn.input, Prompt) and (turn.is_usable or turn.is_live):
+                if include_files:
+                    items.append(UserText(turn.input.prompt, turn.input.attachments))
+                else:
+                    items.append(UserText(turn.input.summary))
             if not turn.is_usable:
                 continue
             # Other models cannot read it, and finished turns do without.
@@ -457,7 +466,8 @@ class Chat:
         request = Request(
             model=self.model.id,
             system=self.system or _system_prompt(),
-            items=[*self.items(), UserText(question)],
+            # Suggestions run automatically, including on /resume. Don't upload files for them.
+            items=[*self.items(include_files=False), UserText(question)],
             effort=Effort.OFF.on(self.model),
             max_tokens=64,
         )
@@ -468,8 +478,8 @@ class Chat:
         without the work in between."""
         exchanges: list[tuple[str, str]] = []
         for turn in self.turns:
-            if turn.prompt is not None:
-                exchanges.append((turn.prompt, turn.answer))
+            if isinstance(turn.input, Prompt):
+                exchanges.append((turn.input.summary, turn.answer))
             elif exchanges:
                 exchanges[-1] = (exchanges[-1][0], turn.answer)
         written = [
@@ -518,7 +528,10 @@ class Chat:
             cut -= 1
 
         text = "".join(turn.written_out() for turn in self.turns[start:cut] if turn.is_usable)
-        if _size(text) < _MIN_COMPACT:
+        if _size(text) < _MIN_COMPACT and not any(
+            isinstance(t.input, Prompt) and t.input.attachments and t.is_usable
+            for t in self.turns[start:cut]
+        ):
             raise FerriteError("the chat is too short to compact yet")
 
         room = compact.note_tokens(model)
@@ -542,8 +555,12 @@ class Chat:
         before, old_size = self.used, sum(map(_item_size, self.items()))
         request = None
         if until < len(self.turns) and self.turns[until].input == RESULTS:
-            prompts = (turn.prompt for turn in reversed(self.turns[:until]))
-            prompt = next((prompt for prompt in prompts if prompt is not None), None)
+            prompts = (
+                turn.input.summary
+                for turn in reversed(self.turns[:until])
+                if isinstance(turn.input, Prompt)
+            )
+            prompt = next(prompts, None)
             request = prompt and _REQUEST_INTRO + prompt
         compaction = Compaction(
             at=len(self.turns),
@@ -617,12 +634,16 @@ def _estimate(size: int) -> int:
 def _input_size(input: Input) -> int:
     """What it adds to the conversation, in bytes. Tool output counts with the
     turn that asked for it."""
-    return _size(input.prompt) if isinstance(input, Prompt) else 0
+    if isinstance(input, Prompt):
+        return _size(input.prompt) + sum(f.estimate for f in input.attachments)
+    return 0
 
 
 def _item_size(item: Item) -> int:
     match item:
-        case UserText(text) | AssistantText(text) | Reasoning(text):
+        case UserText(text, files):
+            return _size(text) + sum(f.estimate for f in files)
+        case AssistantText(text) | Reasoning(text):
             return _size(text)
         case ToolUse(call):
             return _size(call.arguments)

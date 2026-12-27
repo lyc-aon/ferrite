@@ -7,7 +7,7 @@ import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 
-from ferrite import store
+from ferrite import attachments, store
 from ferrite.agent import Agent
 from ferrite.app import SETTINGS, App, Start, open_browser
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
@@ -72,6 +72,14 @@ def _parser() -> argparse.ArgumentParser:
         metavar="ID",
         default=os.environ.get("FERRITE_MODEL") or None,
         help="model [FERRITE_MODEL, default: the last one picked]",
+    )
+    add(
+        "-a",
+        "--attach",
+        metavar="FILE",
+        action="append",
+        default=[],
+        help="attach a local file (repeatable)",
     )
     add("--system", metavar="TEXT", help="system prompt, instead of ferrite's own")
     add(
@@ -141,19 +149,23 @@ async def _run(options: argparse.Namespace) -> int:
         # Naming a server means wanting its models, not the last one used.
         settings.model = None
     chat = Chat(system=options.system)
+    files = attachments.prepare(options.attach)
     async with _backends(options.url or DEFAULT_URL) as backends:
         if options.prompt:
             catalog = await backends.catalog()
             chat.model = catalog.choose(options.model, settings)
             if options.effort:
                 chat.set_effort(options.effort)
-            await _print_reply(backends, chat, " ".join(options.prompt))
+            await _print_reply(
+                backends, chat, Prompt(prompt=" ".join(options.prompt), attachments=files)
+            )
             return 0
         if options.effort:
             chat.set_effort(options.effort)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise FerriteError('the chat needs a terminal; `ferrite "a question"` works anywhere')
         app = App(backends, chat, settings, options.model)
+        app.attachments = files
         await _show(app, options.start, tui=options.tui)
     return 0
 
@@ -183,7 +195,7 @@ async def _show(app: App, start: Start, *, tui: bool) -> None:
     await Tui(app, start).run_async()
 
 
-async def _print_reply(backends: Backends, chat: Chat, prompt: str) -> None:
+async def _print_reply(backends: Backends, chat: Chat, prompt: Prompt) -> None:
     """Answers one prompt on stdout, using tools as needed."""
     ends_line = True
 
@@ -197,7 +209,7 @@ async def _print_reply(backends: Backends, chat: Chat, prompt: str) -> None:
             print(flush=True)
             ends_line = True
 
-    await Agent(backends, chat, on_event=show).run(Prompt(prompt=prompt))
+    await Agent(backends, chat, on_event=show).run(prompt)
     if not ends_line:
         print()
     match chat.turns[-1].phase:

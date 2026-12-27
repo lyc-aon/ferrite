@@ -13,8 +13,9 @@ from textual.widgets import Markdown, Static
 
 from ferrite import tools
 from ferrite.app import App, tokens
-from ferrite.chat import Compaction, Failed, Phase, Seen, Turn
+from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
+from ferrite.tui.attachments import preview
 
 _PREVIEW = 8
 """How many lines of a running command's output show while it is folded."""
@@ -139,7 +140,7 @@ class Transcript(VerticalScroll, can_focus=False):
             return TurnView(step, unfolded=self._unfolded)
         return NoteView(step, unfolded=self._unfolded)
 
-    async def _show_waiting(self, prompt: str | None) -> None:
+    async def _show_waiting(self, prompt: Prompt | None) -> None:
         """Shows a prompt that goes out once the chat is compacted."""
         if self._waiting and prompt is None:
             await self._waiting.remove()
@@ -313,8 +314,8 @@ class TurnView(Vertical):
         self._ended = False
 
     async def on_mount(self) -> None:
-        if self.turn.prompt is not None:
-            await self.mount(_prompt(self.turn.prompt))
+        if isinstance(self.turn.input, Prompt):
+            await self.mount(_prompt(self.turn.input))
         await self.show()
 
     async def show(self) -> None:
@@ -354,9 +355,21 @@ class TurnView(Vertical):
             await self._answer.append(answer[len(shown) :])
 
 
-def _prompt(text: str) -> Static:
+def _prompt(prompt: Prompt) -> Static:
     # As typed: what the user pasted is not always Markdown.
-    return Static(Content(text), classes="prompt")
+    if not prompt.attachments:
+        return Static(Content(prompt.prompt), classes="prompt")
+    shown = Text()
+    for file in prompt.attachments:
+        if shown:
+            shown.append("\n")
+        shown.append(file.label, "bold")
+        if picture := preview(file):
+            shown.append("\n")
+            shown.append(picture)
+    if prompt.prompt:
+        shown.append("\n" + prompt.prompt)
+    return Static(shown, classes="prompt")
 
 
 def _ending(turn: Turn) -> Static | None:

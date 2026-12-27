@@ -14,6 +14,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Anthropic models** through direct browser OAuth and the Messages API, without a Claude Code installation. Ferrite uses the same native OAuth request format as [Hermes Agent](https://github.com/NousResearch/hermes-agent): Claude Code betas and headers, the Claude Code system marker, and `mcp__` tool names mapped back to Ferrite's tools. This is an unofficial integration. [Anthropic does not allow third-party applications to use Claude subscription credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and may reject requests.
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
+- **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
 - **Saved chats.** `/resume` lists them. Each gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
 - **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request; `/suggest` turns them off.
@@ -39,6 +40,7 @@ ferrite login anthropic          # sign in with Anthropic
 ferrite logout                   # sign out of one account
 ferrite --tui                    # chat drawn as text, even in Tern
 ferrite "What does this do?"     # one answer
+ferrite -a photo.jpg -a notes.txt "Compare these"
 ferrite -c                       # go on with the last chat in this folder
 ferrite --url http://HOST:PORT   # another model server
 ```
@@ -53,6 +55,8 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 
 | Command | |
 |---|---|
+| `/attach PATH …` | add files to the next message; **Ctrl+T** or **+ Attach** keeps your draft |
+| `/detach N`, `/detach` | remove file number N (starting at 1), or clear all |
 | `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
 | `/compact` | shorten a long chat now |
@@ -74,6 +78,23 @@ Outside Tern, the chat works with keys and the mouse:
 | ⌥⏎ | new line, where the terminal does not pass on ⇧⏎ |
 | ^Z | undo typing |
 | drag, then ^C | copy |
+
+### Sending files
+
+Press **Ctrl+T**, type or drop one or more paths and press **Enter**. Quote names with spaces, as in `/attach "field notes.pdf" clip.mp4`. Review the previews, then send your message. Click a draft tile in a text terminal or its × in Tern to remove it. You can send files without text. Ordinary pasted paths stay text.
+
+The model gets the local path for its tools and, where possible, a snapshot:
+
+| File | Sent with the message |
+|---|---|
+| Image | First frame, up to 1536 pixels on the long side |
+| PDF | Original up to 5 MiB on ChatGPT and Claude; otherwise first page and a text excerpt with Poppler |
+| Video | Up to three sampled frames, not the soundtrack |
+| Audio | Waveform of up to five minutes, not a transcript |
+| Text | First 32 KiB |
+| Other binary or unavailable preview | Path, type and size only |
+
+Install FFmpeg 7+ and Poppler for local video, audio and PDF previews (`brew install ffmpeg poppler` on macOS). A model must accept the image or document inputs sent to it. Up to eight files and 16 MiB of encoded media fit in one message. Saved chats keep these inputs. Tern can play or browse the original while it remains in place; replay to a model uses the saved snapshot.
 
 ## Good to know
 
