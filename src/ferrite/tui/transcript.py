@@ -1,5 +1,6 @@
 """The conversation as widgets."""
 
+import re
 import time
 from itertools import takewhile
 
@@ -19,6 +20,9 @@ from ferrite.tui.attachments import preview
 
 _PREVIEW = 8
 """How many lines of a running command's output show while it is folded."""
+_REASON = 3
+"""And of what a failed one said last."""
+_DIFF = 12
 _SHOWN = 25
 """How many steps show at first. There can be twice as many before old ones go."""
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -249,8 +253,8 @@ class CallView(Fold):
             parts = [done.summary] if done.summary else []
             if done.took >= 0.1:
                 parts.append(took(done.took))
-            if done.failed and not parts:
-                parts.append("failed")
+            if done.failed and not done.summary:
+                parts.insert(0, "stopped" if self.stopped else "failed")
             mark, facts = self.mark, " · ".join(parts)
             style = "$error" if done.failed and not self.stopped else "dim"
         # The command makes room for the facts.
@@ -258,7 +262,9 @@ class CallView(Fold):
         command = Content(first + (" …" if more else ""))
         if room > 0:
             command = command.truncate(room, ellipsis=True)
-        return Content.assemble((mark, "dim"), (title, "bold"), " ", command, "  ", (facts, style))
+        return Content.assemble(
+            (mark, "dim"), (title, "bold"), " " if first else "", command, "  ", (facts, style)
+        )
 
     def on_resize(self) -> None:
         self.refold()
@@ -275,30 +281,63 @@ class CallView(Fold):
     def _text(self) -> Text | None:
         done = self.call.output
         if done and done.diff:
-            return _diff(done.diff, whole=self._open)
+            return _diff(done.diff, None if self._open else self.content_size.width - 4)
         if done and done.files and done.files[0].images:
             return preview(done.files[0])
         output = (done.text if done else self.call.live).rstrip()
-        if not self._open:
+        if self._open:
+            _, target = tools.describe(self.call)
+            target = target.strip()
+            # Only if the line above cannot show all of it.
+            whole = "\n" not in target and len(target) < self.content_size.width - 30
+            return Text("" if whole else f"{target}\n\n") + Text.from_ansi(output)
+        if done is None:
             lines = output.splitlines()[-_PREVIEW:]
-            return Text.from_ansi("\n".join(lines)) if lines and done is None else None
-        _, target = tools.describe(self.call)
-        return Text(f"{target.strip()}\n\n") + Text.from_ansi(output)
+        elif done.failed and not self.stopped:
+            # Why it failed tends to be at the end. The line above has the rest.
+            lines = output.removesuffix(f"[{done.summary}]").rstrip().splitlines()[-_REASON:]
+        else:
+            return None
+        return Text.from_ansi("\n".join(lines)) if any(lines) else None
 
 
-def _diff(diff: str, *, whole: bool) -> Text:
-    """The changed lines, in color. Folded, just the first of them."""
+def _diff(diff: str, width: int | None) -> Text:
+    """The changed lines with their numbers, in color. If there is only so much
+    `width`, just the first of them and what is right beside them."""
+    rows: list[tuple[str, str, str]] = []
+    old = new = 0
     # The two before name the file, which the line above does too.
-    lines = diff.split("\n")[2:]
-    shown = lines if whole else lines[:_PREVIEW]
-    text = Text()
-    for line in shown:
-        style = {"+": "green", "-": "red", "@": "dim"}.get(line[:1], "")
-        text.append(f"{line}\n", style)
-    if len(shown) < len(lines):
-        text.append(f"… {len(lines) - len(shown)} more lines", "dim")
-    text.rstrip()
-    return text
+    for line in diff.split("\n")[2:]:
+        if found := re.match(r"@@ -(\d+)\S* \+(\d+)", line):
+            old, new = int(found[1]), int(found[2])
+            if rows:
+                rows.append(("", "", "⋯"))
+            continue
+        sign, text = line[:1], line[1:].expandtabs(4)
+        if text.startswith("[… "):
+            rows.append(("", "", text))
+            continue
+        rows.append((str(old if sign == "-" else new), sign, text))
+        old += sign != "+"
+        new += sign != "-"
+    if width is not None:
+        changed = [sign in ("+", "-") for _, sign, _ in rows]
+        rows = [
+            row for i, row in enumerate(rows) if not row[0] or any(changed[max(i - 1, 0) : i + 2])
+        ]
+    shown = rows if width is None or len(rows) <= _DIFF + 2 else rows[:_DIFF]
+    digits = max((len(number) for number, _, _ in shown), default=0)
+    room = None if width is None else max(width - digits - 3, 1)
+    out = Text()
+    for number, sign, text in shown:
+        style = {"+": "green", "-": "red"}.get(sign, "" if number else "dim")
+        if room is not None and len(text) > room:
+            text = f"{text[: room - 1]}…"
+        out.append(f"{number:>{digits}} ", "dim").append(f"{sign or ' '} {text}\n", style)
+    if len(shown) < len(rows):
+        out.append(f"{'':{digits}}   … {len(rows) - len(shown)} more lines", "dim")
+    out.rstrip()
+    return out
 
 
 class NoteView(Fold):

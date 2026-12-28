@@ -96,7 +96,7 @@ async def test_the_diff_shows_without_unfolding(serve: Serve, tmp_path: Path):
         await write(user, tui, "go")
         await until(user, lambda: not app.is_busy and bool(tui.query(".output")))
         shown = str(tui.query_one(".output", Static).render())
-        assert "-before\n+after" in shown
+        assert shown == "1 - before\n1 + after"
         assert file.read_text() == "after\n"
 
 

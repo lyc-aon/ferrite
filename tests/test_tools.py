@@ -77,6 +77,8 @@ async def test_what_goes_wrong_is_told_to_the_model():
 
 def test_calls_are_described_whatever_the_model_wrote():
     assert tools.describe(Call(id="", name="bash", arguments='{"command": "ls"}')) == ("Run", "ls")
+    assert tools.describe(Call(id="", name="job", arguments='{"id": 2}')) == ("Job", "2")
+    assert tools.describe(Call(id="", name="job", arguments="{}")) == ("Jobs", "")
     for odd in ("{", "[]", '{"command": 1}'):
         assert tools.describe(Call(id="", name="bash", arguments=odd)) == ("Run", odd)
 

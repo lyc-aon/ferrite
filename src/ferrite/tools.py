@@ -318,8 +318,11 @@ def describe(call: Call) -> tuple[str, str]:
         target = json.loads(call.arguments)[argument]
     except (ValueError, LookupError, TypeError):
         target = None
-    if call.name == "job" and isinstance(target, int):
-        target = str(target)
+    if call.name == "job":
+        if target is None and call.arguments.strip() in ("", "{}"):
+            return "Jobs", ""
+        if isinstance(target, int):
+            target = str(target)
     # Shown as written if it is not what it should be.
     return title, target if isinstance(target, str) else call.arguments
 
