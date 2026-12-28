@@ -291,6 +291,8 @@ class Chat:
     model: Model | None = None
     system: str | None = None
     """Replaces ferrite's own system prompt."""
+    display: str = ""
+    """What the model should know of how its replies are shown."""
     wanted: Effort = Effort.HIGH
     """The level asked for, kept while a model without it runs another."""
     turns: list[Turn] = field(default_factory=list[Turn])
@@ -301,6 +303,11 @@ class Chat:
 
     def clear(self) -> None:
         self.turns, self.compactions, self.used = [], [], 0
+
+    @property
+    def instructions(self) -> str:
+        """The system prompt."""
+        return self.system or "\n\n".join(filter(None, (_system_prompt(), self.display)))
 
     # Effort
 
@@ -349,7 +356,7 @@ class Chat:
         picked = self.turns[-1].picked if input == RESULTS and self.turns else None
         self.turns.append(Turn(input=input, model=(model.provider, model.id), picked=picked))
         items = self.items()
-        system = self.system or _system_prompt()
+        system = self.instructions
         # For auto, the rating replaces this.
         effort = picked if picked and self.wanted == Effort.AUTO else self.wanted
         request = Request(
@@ -497,7 +504,7 @@ class Chat:
             return None
         request = Request(
             model=self.model.id,
-            system=self.system or _system_prompt(),
+            system=self.instructions,
             # Suggestions run automatically, including on /resume. Don't upload files for them.
             items=[*self.items(include_files=False), UserText(question)],
             effort=Effort.OFF.on(self.model),
@@ -571,7 +578,7 @@ class Chat:
         if not too_long and (model.context_len is None or needed <= model.context_len):
             request = Request(
                 model=model.id,
-                system=self.system or _system_prompt(),
+                system=self.instructions,
                 items=[*self.items(cut), UserText(compact.handoff_prompt(model))],
                 effort=Effort.OFF.on(model),
                 max_tokens=room,

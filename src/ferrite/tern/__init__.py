@@ -33,6 +33,22 @@ _FRAME = 1 / 60
 _FLUSH_AFTER = 0.06
 """When the SDK has given up on the rest of an unfinished key."""
 
+_DISPLAY = """\
+Your replies are shown as Markdown in Tern, which can draw. Where a picture says more than \
+words, put one in your reply:
+- A ```mermaid block for how parts connect: flows, sequences, states, dependencies. Put labels \
+with punctuation in quotes.
+- A ```svg block for what Mermaid cannot draw, such as a layout, a sketch or geometry. Give it a \
+viewBox at most 800 wide, where a unit is a pixel, and text of size 14. It takes its colors from \
+the user's theme, light or dark: use only var(--fg) and var(--muted) for text, var(--border) for \
+lines, and var(--surface), var(--accent), var(--success), var(--warning), var(--error) and \
+var(--c1) to var(--c6) for shapes. Shapes with text on them get fill-opacity 0.2, or it cannot be \
+read. Paint no background. No scripts, animation or links.
+- $…$ and $$…$$ for math.
+Most replies need none of this. Do not draw what a sentence says as well, nor describe what a \
+picture already shows."""
+"""For the model."""
+
 
 class Window:
     """The chat's surface in Tern."""
@@ -49,6 +65,7 @@ class Window:
 
     def __init__(self, app: App, session: Session) -> None:
         self._app = app
+        app.chat.display = _DISPLAY
         self._session = session
         self._surface: Surface = session.open(
             mode="inline", title="ferrite", chat=True, font="sans"

@@ -45,6 +45,16 @@ def sent(chat: Chat) -> list[str]:
     return shown
 
 
+def test_what_the_view_can_do_joins_the_instructions():
+    chat = Chat(model=make_model())
+    plain = chat.instructions
+    chat.display = "It can draw."
+    assert chat.instructions == f"{plain}\n\nIt can draw."
+    # Not if the user wrote their own.
+    chat.system = "Be brief."
+    assert chat.instructions == "Be brief."
+
+
 def chat_with_note() -> Chat:
     """A chat with tool use, a compaction and a turn after it."""
     chat = Chat(model=make_model())
