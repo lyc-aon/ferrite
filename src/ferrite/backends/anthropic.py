@@ -9,6 +9,7 @@ import httpx
 from pydantic import AliasChoices, BaseModel, Field
 
 from ferrite import tools
+from ferrite.attachments import Attachment
 from ferrite.auth import OAUTH_BETA, Auth
 from ferrite.backends.http import MODELS_TIMEOUT, api_error, check
 from ferrite.errors import FerriteError
@@ -280,17 +281,7 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
                 if not messages or messages[-1]["role"] != "user":
                     messages.append({"role": "user", "content": []})
                 content: list[Json] = messages[-1]["content"]
-                for file in files:
-                    for mime, data in file.parts(documents=subscription):
-                        if mime == "text/plain":
-                            content.append({"type": "text", "text": data})
-                        else:
-                            content.append(
-                                {
-                                    "type": "document" if mime == "application/pdf" else "image",
-                                    "source": {"type": "base64", "media_type": mime, "data": data},
-                                }
-                            )
+                content += _files(files, documents=subscription)
                 if text:
                     content.append({"type": "text", "text": text})
                 continue
@@ -318,12 +309,12 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
                     "name": _wire_name(call.name) if subscription else call.name,
                     "input": _arguments(call),
                 }
-            case ToolResult(call):
+            case ToolResult(call, files):
                 role = "user"
                 block = {
                     "type": "tool_result",
                     "tool_use_id": call.id,
-                    "content": call.result,
+                    "content": _files(files, documents=subscription) or item.text,
                     "is_error": call.output is not None and call.output.failed,
                 }
         if messages and messages[-1]["role"] == role:
@@ -331,6 +322,19 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
         else:
             messages.append({"role": role, "content": [block]})
     return messages
+
+
+def _files(files: Iterable[Attachment], *, documents: bool) -> list[Json]:
+    blocks: list[Json] = []
+    for file in files:
+        for mime, data in file.parts(documents=documents):
+            if mime == "text/plain":
+                blocks.append({"type": "text", "text": data})
+            else:
+                source = {"type": "base64", "media_type": mime, "data": data}
+                kind = "document" if mime == "application/pdf" else "image"
+                blocks.append({"type": kind, "source": source})
+    return blocks
 
 
 def _arguments(call: Call) -> Json:

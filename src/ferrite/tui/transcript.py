@@ -276,6 +276,8 @@ class CallView(Fold):
         done = self.call.output
         if done and done.diff:
             return _diff(done.diff, whole=self._open)
+        if done and done.files and done.files[0].images:
+            return preview(done.files[0])
         output = (done.text if done else self.call.live).rstrip()
         if not self._open:
             lines = output.splitlines()[-_PREVIEW:]

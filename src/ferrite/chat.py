@@ -48,6 +48,9 @@ _MAX_REPLY_TOKENS = 16_384
 _MIN_REPLY_TOKENS = 1024
 _KEEP_TOKENS = 20_000
 """Compaction keeps up to this many tokens of the latest turns as they are."""
+_MAX_SHOWN = 16 * 1024 * 1024
+"""The most that pictures and documents the model looked up may add to a request,
+in bytes. Services refuse requests that are too large."""
 _MIN_COMPACT = 3_000
 """Less than this, in bytes, is not worth compacting."""
 
@@ -141,7 +144,10 @@ class Turn(BaseModel):
         """What it adds to the conversation, in bytes."""
         if not self.is_usable:
             return 0
-        calls = sum(_size(call.arguments) + _size(call.result) for call in self.calls)
+        calls = sum(
+            _size(call.arguments) + (_output_size(call.output) if call.output else 0)
+            for call in self.calls
+        )
         return _input_size(self.input) + _size(self.answer) + calls
 
     def written_out(self) -> str:
@@ -393,7 +399,7 @@ class Chat:
         """Takes the output of one of the live turn's calls. The turn is
         complete once all of them have theirs."""
         turn = self.turns[-1]
-        self.used += _estimate(_size(output.text))
+        self.used += _estimate(_output_size(output))
         turn.calls[index].output = output
         if all(call.output for call in turn.calls):
             turn.enter(Phase.DONE)
@@ -441,6 +447,7 @@ class Chat:
         turns = self.turns[first:end]
         # Earlier reasoning only matters within the task at hand.
         task = max((i for i, turn in enumerate(turns) if turn.prompt is not None), default=0)
+        shown = self._shown(turns) if include_files else set[str]()
         for index, turn in enumerate(turns):
             if isinstance(turn.input, Prompt) and (turn.is_usable or turn.is_live):
                 if include_files:
@@ -455,8 +462,29 @@ class Chat:
             if turn.answer:
                 items.append(AssistantText(turn.answer))
             items += map(ToolUse, turn.calls)
-            items += map(ToolResult, turn.calls)
+            items += (
+                ToolResult(call, call.output.files if call.output and call.id in shown else ())
+                for call in turn.calls
+            )
         return items
+
+    def _shown(self, turns: list[Turn]) -> set[str]:
+        """The calls whose pictures and documents the model still gets, by id:
+        the latest ones."""
+        shown: set[str] = set()
+        room = _MAX_SHOWN
+        after = None
+        for turn in reversed(turns):
+            # Some models refuse pictures, and would do so again every time.
+            refused = after is not None and isinstance(after.phase, Failed)
+            after = turn
+            for call in reversed(turn.calls):
+                if call.output and call.output.files and not refused:
+                    room -= sum(file.encoded for file in call.output.files)
+                    if room < 0:
+                        return shown
+                    shown.add(call.id)
+        return shown
 
     def aside(self, question: str) -> tuple[Provider, Json] | None:
         """A request that asks something about the chat without becoming part
@@ -639,6 +667,10 @@ def _input_size(input: Input) -> int:
     return 0
 
 
+def _output_size(output: Output) -> int:
+    return _size(output.text) + sum(file.picture_estimate for file in output.files)
+
+
 def _item_size(item: Item) -> int:
     match item:
         case UserText(text, files):
@@ -647,5 +679,5 @@ def _item_size(item: Item) -> int:
             return _size(text)
         case ToolUse(call):
             return _size(call.arguments)
-        case ToolResult(call):
-            return _size(call.result)
+        case ToolResult(files=files):
+            return _size(item.text) + sum(file.picture_estimate for file in files)

@@ -52,8 +52,17 @@ class Attachment(BaseModel, frozen=True):
 
     @property
     def estimate(self) -> int:
+        return len(self.text.encode()) + self.picture_estimate + len(self.name) + 80
+
+    @property
+    def picture_estimate(self) -> int:
         # In text-equivalent bytes. Base64 length says little about vision tokens.
-        return len(self.text.encode()) + 4500 * len(self.images) + len(self.name) + 80
+        return 4500 * len(self.images)
+
+    @property
+    def encoded(self) -> int:
+        """What it adds to a request at most, besides text."""
+        return len(self.pdf) + sum(map(len, self.images))
 
     def parts(self, *, documents: bool) -> Iterator[tuple[str, str]]:
         """Label the representation so the model knows what it has, and what needs tools."""
@@ -139,7 +148,7 @@ def prepare(names: Sequence[str], previous: tuple[Attachment, ...] = ()) -> tupl
             files[path] = _read(path, info.st_size, info.st_mtime_ns)
         except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as error:
             raise FerriteError(f"Cannot attach {name}: {error}") from error
-        if sum(len(f.pdf) + sum(map(len, f.images)) for f in files.values()) > 16 * 1024 * 1024:
+        if sum(file.encoded for file in files.values()) > 16 * 1024 * 1024:
             raise FerriteError("These previews exceed 16 MiB. Send fewer files together.")
     return tuple(files.values())
 

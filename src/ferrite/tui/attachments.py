@@ -2,6 +2,7 @@
 
 import base64
 import io
+from functools import lru_cache
 from typing import cast
 
 from PIL import Image
@@ -14,6 +15,7 @@ from ferrite.app import App
 from ferrite.attachments import Attachment
 
 
+@lru_cache(64)
 def preview(file: Attachment, *, small: bool = False) -> Text:
     pictures = file.images[:1] if small else file.images
     if not pictures:

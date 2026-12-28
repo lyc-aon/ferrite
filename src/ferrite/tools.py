@@ -9,7 +9,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
-from ferrite import edits, shell
+from ferrite import attachments, edits, shell
+from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.models import Call, Json, Model, Output
 
@@ -32,9 +33,11 @@ ALL = (
     Tool(
         name="read",
         description=(
-            "Reads a text file, or lists a folder. Lines come numbered as `12: text`; the "
-            "numbers are not part of the file. Long files come in parts: the last line then "
-            "says which offset to go on from. Read only the parts you need."
+            "Reads a text file, looks at a picture or PDF, or lists a folder. Lines of text come "
+            "numbered as `12: text`; the numbers are not part of the file. Long files come in "
+            "parts: the last line then says which offset to go on from. Read only the parts you "
+            "need. Of video and sound you get frames and a waveform. For one page of a PDF, make "
+            "a picture of it with pdftoppm."
         ),
         parameters={
             "type": "object",
@@ -143,6 +146,7 @@ class Result:
     """A few words for the user."""
     failed: bool = False
     diff: str = ""
+    files: tuple[Attachment, ...] = ()
 
 
 async def run(
@@ -168,6 +172,7 @@ async def run(
                 failed=result.failed,
                 took=took,
                 diff=result.diff,
+                files=result.files,
             ),
         )
 
@@ -250,6 +255,10 @@ def read(args: Read, room: int) -> Result:
     # Devices and pipes may never end.
     if not path.is_file():
         raise FerriteError(f"{path} is not a file")
+    with path.open("rb") as file:
+        head = file.read(8_192)
+    if b"\0" in head or head.startswith(b"%PDF-"):
+        return _look(path, room)
 
     first = max(args.offset or 1, 1)
     end = first + args.limit if args.limit is not None else None
@@ -283,6 +292,15 @@ def read(args: Read, room: int) -> Result:
     if last < number:
         lines.append(f"[{summary}; go on with offset {last + 1}]")
     return Result("".join(lines), summary)
+
+
+def _look(path: Path, room: int) -> Result:
+    [file] = attachments.prepare([str(path)])
+    if not file.encoded:
+        raise FerriteError(f"{path} is not text, nor a picture or document that can be shown")
+    file = file.model_copy(update={"text": file.text.encode()[:room].decode(errors="ignore")})
+    _, text = next(file.parts(documents=False))
+    return Result(text, file.detail, files=(file,))
 
 
 def _list(path: Path, room: int) -> Result:

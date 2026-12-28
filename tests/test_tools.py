@@ -45,7 +45,7 @@ def test_odd_files(tmp_path: Path):
     assert cut.endswith("[line cut]\n")
     assert len(cut.encode()) < 600
     file.write_bytes(b"\x7fELF\0\0")
-    with pytest.raises(FerriteError, match="not a text file"):
+    with pytest.raises(FerriteError, match="not text"):
         read(Read(path=str(file)), 500)
     file.write_text("")
     assert read(Read(path=str(file)), 500).summary == "empty"

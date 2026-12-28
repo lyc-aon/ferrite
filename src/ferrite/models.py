@@ -89,6 +89,8 @@ class Output(BaseModel):
     took: Seconds
     diff: str = ""
     """What changed in a file, for the user."""
+    files: tuple[Attachment, ...] = ()
+    """Pictures and documents for the model to look at. `text` describes them."""
 
 
 class Call(BaseModel):
@@ -138,6 +140,14 @@ class ToolUse:
 @dataclass(frozen=True)
 class ToolResult:
     call: Call
+    files: tuple[Attachment, ...] = ()
+    """Those of the output, unless they are left out by now."""
+
+    @property
+    def text(self) -> str:
+        if self.call.output and self.call.output.files and not self.files:
+            return f"{self.call.result}\n[no longer shown; read it again to see it]"
+        return self.call.result
 
 
 type Item = UserText | AssistantText | Reasoning | ToolUse | ToolResult

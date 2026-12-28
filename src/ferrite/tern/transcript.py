@@ -1,6 +1,7 @@
 """The conversation as Tern nodes."""
 
 import base64
+from collections.abc import Callable
 from typing import Literal
 
 from tern_sdk import Node, Session, span, ui
@@ -16,6 +17,8 @@ class Transcript:
     def __init__(self, session: Session) -> None:
         self._session = session
         self._last: tuple[int, Prompt, Node] | None = None
+        self._blobs: dict[str, str] = {}
+        """What Tern calls the pictures it has been sent."""
         self._chat = 0
         """The chat this is, as `App.chats` counts."""
         self._finished: list[Node] = []
@@ -85,28 +88,34 @@ class Transcript:
                 file.name, key="info", path=path, size=file.size, mime=file.mime, meta=file.detail
             )
         ]
-        pictures: list[Node] = []
-        for i, image in enumerate(file.images):
-            blob = self._session.blob(base64.b64decode(image), "image/jpeg")
-            pictures.append(ui.image(blob, key=f"image{i}", alt=file.name, grow=1))
-        if pictures:
-            parts.append(ui.row(*pictures, key="preview", gap="xs", min={"w": "34ch"}))
+        if file.images:
+            parts.append(self._pictures(file))
         if player:
             parts.append(player)
         if file.text and not file.images:
             parts.append(ui.text("\n".join(file.text[:400].splitlines()[:4]), key="excerpt"))
         return ui.col(*parts, key=key, gap="xs")
 
+    def _pictures(self, file: Attachment) -> Node:
+        pictures: list[Node] = []
+        for i, image in enumerate(file.images):
+            if image not in self._blobs:
+                blob = self._session.blob(base64.b64decode(image), "image/jpeg")
+                self._blobs[image] = blob
+            pictures.append(ui.image(self._blobs[image], key=f"image{i}", alt=file.name, grow=1))
+        return ui.row(*pictures, key="preview", gap="xs", min={"w": "34ch"})
+
     def nodes(self, app: App) -> list[Node]:
         if self._chat != app.chats:
             self._chat, self._finished, self._seen = app.chats, [], Seen()
             self._last = None
+            self._blobs.clear()
         for index, what in app.chat.news(self._seen):
             match what:
                 case Turn():
                     if isinstance(what.input, Prompt):
                         self._finished.append(self._prompt(index, what.input))
-                    self._finished += _turn(index, what)
+                    self._finished += _turn(index, what, self._pictures)
                 case Compaction():
                     self._finished.append(_compaction(index, what))
         nodes = list(self._finished)
@@ -114,7 +123,7 @@ class Transcript:
         if app.chat.live:
             if isinstance(app.chat.live.input, Prompt):
                 nodes.append(self._prompt(index, app.chat.live.input))
-            nodes += _turn(index, app.chat.live)
+            nodes += _turn(index, app.chat.live, self._pictures)
         elif app.waiting_prompt is not None:
             nodes.append(self._prompt(index, app.waiting_prompt))
         return nodes or [_welcome()]
@@ -129,7 +138,7 @@ def _welcome() -> Node:
     )
 
 
-def _turn(index: int, turn: Turn) -> list[Node]:
+def _turn(index: int, turn: Turn, pictures: Callable[[Attachment], Node]) -> list[Node]:
     """The reasoning and the answer. The reasoning is a reply of its
     own because Tern folds replies that hold only thoughts, and lines them up
     with tool calls."""
@@ -163,7 +172,7 @@ def _turn(index: int, turn: Turn) -> list[Node]:
     if answer or first:
         nodes.append(reply(f"reply{index}", answer, first))
     nodes += [
-        _call(f"call{index}-{number}", call, stopped=stopped)
+        _call(f"call{index}-{number}", call, pictures, stopped=stopped)
         for number, call in enumerate(turn.calls)
     ]
     if ending and turn.calls:
@@ -202,7 +211,7 @@ def _thoughts(turn: Turn) -> Node:
     )
 
 
-def _call(key: str, call: Call, *, stopped: bool) -> Node:
+def _call(key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopped: bool) -> Node:
     """A tool call, unfolding to its output."""
     title, target = tools.describe(call)
     kinds: dict[str, tuple[ui.TargetKind, str]] = {
@@ -221,11 +230,15 @@ def _call(key: str, call: Call, *, stopped: bool) -> Node:
     else:
         status = "done"
     output = done.text if done else call.live
-    # Tern draws a diff with the file's own colors.
+    body = ui.ansi(output, key="output") if output or done else None
+    preview: ui.LinesPreview | ui.TailPreview | None = {"tail": 8}
     if done and done.diff:
+        # In the file's own colors.
         body = ui.diff(done.diff, key="diff", path=target)
-    else:
-        body = ui.ansi(output, key="output") if output or done else None
+        preview = {"lines": 12}
+    elif done and done.files and done.files[0].images:
+        body = pictures(done.files[0])
+        preview = None
     return ui.tool(
         body,
         key=key,
@@ -239,7 +252,7 @@ def _call(key: str, call: Call, *, stopped: bool) -> Node:
         took=round(done.took * 1000) if done else None,
         collapsible=True,
         collapsed=True,
-        preview={"lines": 12} if done and done.diff else {"tail": 8},
+        preview=preview,
         props={"access": access},
     )
 
