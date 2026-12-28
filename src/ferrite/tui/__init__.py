@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import textual.app
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, HorizontalScroll, Vertical
@@ -72,6 +72,7 @@ class Tui(textual.app.App[None]):
                 yield Static(id="queue")
                 yield Static(id="status")
                 yield Markdown(id="notice", open_links=False)
+                yield Static(id="completions")
                 yield ContextLine()
                 with Vertical(id="field"):
                     yield HorizontalScroll(id="attachments", can_focus=False)
@@ -171,8 +172,17 @@ class Tui(textual.app.App[None]):
         self.exit()
 
     @on(TextArea.Changed)
+    @on(TextArea.SelectionChanged)
     def _drafted(self) -> None:
         self.changed()
+
+    @on(events.Click, "#completions")
+    def _choose_completion(self, event: events.Click) -> None:
+        offset = event.get_content_offset(self.query_one("#completions"))
+        menu = self._composer.completions
+        if offset and offset.y < len(menu.rows):
+            menu.choose(menu.rows[offset.y][0])
+            self._composer.focus()
 
     @on(Markdown.LinkClicked)
     def _open_link(self, event: Markdown.LinkClicked) -> None:
@@ -261,6 +271,20 @@ class Tui(textual.app.App[None]):
             await notice.update(_with_addresses(app.notice or ""))
         page.query_one(ContextLine).show(app)
         self._composer.suggest(app.suggestion)
+        self._composer.update_completions()
+        menu = self._composer.completions
+        popup = page.query_one("#completions", Static)
+        popup.display = bool(menu.title)
+        if menu.title:
+            rows = [
+                Content.assemble(
+                    ("› " if i == menu.marked else "  ", "$secondary"),
+                    (choice.label, "bold" if i == menu.marked else ""),
+                    (f"  {choice.detail}", "dim"),
+                )
+                for i, choice in menu.rows
+            ]
+            popup.update(Content("\n").join(rows) if rows else Content.styled(menu.empty, "dim"))
         tray = page.query_one("#attachments", HorizontalScroll)
         if app.attachments is not self._files:
             self._files = app.attachments

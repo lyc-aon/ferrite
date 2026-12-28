@@ -46,11 +46,11 @@ class Composer:
             self._history.append(text)
 
     def clear(self) -> None:
-        self._replace(0, len(self.text), "")
+        self.replace(0, len(self.text), "")
 
     def insert(self, text: str) -> None:
         """Types `text` at the caret."""
-        self._replace(self.caret, self.caret, text)
+        self.replace(self.caret, self.caret, text)
 
     def edit(self, edit: EditEvent) -> None:
         """Applies a native edit, unless the text changed since Tern saw it."""
@@ -58,7 +58,7 @@ class Composer:
             return
         start, end = _index(self.text, edit.from_), _index(self.text, edit.to)
         if start != end or edit.text:
-            self._replace(start, end, edit.text or "")
+            self.replace(start, end, edit.text or "")
         if edit.cursor is not None:
             self._move(_index(self.text, edit.cursor))
 
@@ -76,17 +76,17 @@ class Composer:
             case "paste":
                 self.insert((key.text or "").replace("\r\n", "\n").replace("\r", "\n"))
             case "backspace" | "shift+backspace":
-                self._replace(max(caret - 1, 0), caret, "")
+                self.replace(max(caret - 1, 0), caret, "")
             case "delete":
-                self._replace(caret, min(caret + 1, end), "")
+                self.replace(caret, min(caret + 1, end), "")
             case "alt+backspace" | "ctrl+w":
-                self._replace(self._word_left(), caret, "")
+                self.replace(self._word_left(), caret, "")
             case "alt+delete" | "alt+d":
-                self._replace(caret, self._word_right(), "")
+                self.replace(caret, self._word_right(), "")
             case "ctrl+u" | "meta+backspace":
-                self._replace(self._line_start(), caret, "")
+                self.replace(self._line_start(), caret, "")
             case "ctrl+k":
-                self._replace(caret, self._line_end(), "")
+                self.replace(caret, self._line_end(), "")
             case "left" | "ctrl+b":
                 self._move(max(caret - 1, 0))
             case "right" | "ctrl+f":
@@ -118,12 +118,12 @@ class Composer:
     def _type(self, text: str) -> None:
         """Typing joins the undo step before it; a space starts a new one."""
         joins = self._typing and text != " "
-        self._replace(self.caret, self.caret, text)
+        self.replace(self.caret, self.caret, text)
         if joins:
             self._undo.pop()
         self._typing = True
 
-    def _replace(self, start: int, end: int, text: str) -> None:
+    def replace(self, start: int, end: int, text: str) -> None:
         if start == end and not text:
             return
         self._undo.append((self.text, self.caret))
@@ -140,7 +140,7 @@ class Composer:
         to = min(max(at + step, 0), len(self._history))
         if to != at:
             text = self._history[to] if to < len(self._history) else draft
-            self._replace(0, len(self.text), text)
+            self.replace(0, len(self.text), text)
         self._browsing = (to, draft) if to < len(self._history) else None
 
     def _word_left(self) -> int:

@@ -76,6 +76,10 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
 
+### Composer shortcuts
+
+Type `@` at the start of a word to search for files and folders under the current directory. `@agt` can find `src/agent.py`. Use ↑/↓ to choose, Enter or Tab to insert the path, or Esc to dismiss. This inserts text, not file contents; use `/attach` for a preview. The search skips hidden entries, symlinks and common build and dependency folders, and stops at 20,000 paths or about two seconds.
+
 ### Instructions from AGENTS.md
 
 Ferrite loads personal instructions from `~/.config/ferrite/AGENTS.md` (or `$XDG_CONFIG_HOME/ferrite/AGENTS.md`). It then looks for `AGENTS.md` in each parent directory from the filesystem root down to the working directory. More specific instructions take precedence. It doesn't scan subfolders.

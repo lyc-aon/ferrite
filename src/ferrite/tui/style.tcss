@@ -110,6 +110,16 @@ Markdown MarkdownHeader, Markdown MarkdownFence, Markdown MarkdownTable {
     margin: 0;
 }
 
+#completions {
+    display: none;
+    height: auto;
+    padding: 0 1;
+    margin: 0 1;
+    background: $foreground 6%;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
 #context {
     height: 1;
     padding: 0 1;

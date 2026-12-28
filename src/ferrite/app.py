@@ -28,6 +28,8 @@ SETTINGS = "settings.json"
 HELP = """\
 **/model** or **^L** choose a model · **/login** accounts · **/logout** sign out
 
+**@** find a file or folder · **↑/↓** select · **Tab** or **Enter** insert · **Esc** dismiss
+
 Drop or paste files to attach them · **^V** attach a copied file or picture · **^T** or \
 **/attach PATH** type a path · **/detach N** remove one · **/detach** clear files
 

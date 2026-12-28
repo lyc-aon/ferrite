@@ -6,8 +6,10 @@ from textual import events
 from textual.binding import Binding, BindingType
 from textual.message import Message
 from textual.widgets import TextArea
+from textual.widgets.text_area import Document
 
 from ferrite.app import App
+from ferrite.completion import Completions
 
 
 class Composer(TextArea):
@@ -30,6 +32,7 @@ class Composer(TextArea):
     def __init__(self, core: App) -> None:
         super().__init__(placeholder="Message", highlight_cursor_line=False)
         self._core = core
+        self.completions = Completions(lambda: core.view.changed(), self._complete)
         self._guess: str | None = None
         self._history: list[str] = []
         """Sent messages, oldest first."""
@@ -51,7 +54,27 @@ class Composer(TextArea):
             self._history.append(text)
         return text
 
+    def on_unmount(self) -> None:
+        self.completions.close()
+
+    def update_completions(self) -> None:
+        assert isinstance(self.document, Document)
+        caret = self.document.get_index_from_location(self.cursor_location)
+        self.completions.update(self.text, caret)
+        if not self.selection.is_empty:
+            self.completions.close()
+
+    def _complete(self, start: int, end: int, text: str) -> None:
+        assert isinstance(self.document, Document)
+        location = self.document.get_location_from_index
+        self.replace(text, location(start), location(end), maintain_selection_offset=False)
+
     async def _on_key(self, event: events.Key) -> None:
+        self.update_completions()
+        if self.completions.key(event.key):
+            event.stop()
+            event.prevent_default()
+            return
         match event.key:
             case "enter":
                 self.post_message(self.Sent())

@@ -18,6 +18,7 @@ from ferrite import __version__
 from ferrite.app import App, Start, tokens
 from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
+from ferrite.completion import Completions
 from ferrite.errors import FerriteError
 from ferrite.login import Menu
 from ferrite.tern.chats import Chats
@@ -74,6 +75,7 @@ class Window:
         )
         self._transcript = Transcript(session)
         self._composer = Composer()
+        self._completions = Completions(self.changed, self._composer.replace)
         self._picker: int | None = None
         """The marked row of the open list of models."""
         self._menu: Menu | None = None
@@ -104,6 +106,7 @@ class Window:
             finally:
                 loop.remove_reader(sys.stdin)
                 drawing.cancel()
+                self._completions.close()
                 self._app.close()
                 # Gives the tab back to the shell.
                 self._show_folder(self._start_folder)
@@ -166,6 +169,9 @@ class Window:
         if self._picker is not None and self._picker_key(key, self._picker):
             return True
         app, composer = self._app, self._composer
+        self._completions.update(composer.text, composer.caret)
+        if self._completions.key(chord(key)):
+            return True
         match chord(key):
             case "tab" | "right" if app.suggestion:
                 # Into the composer, to be sent or changed.
@@ -228,6 +234,13 @@ class Window:
         return self._app.send(self._composer.take(), follow_up=follow_up)
 
     def _send(self, text: str) -> None:
+        # Native submit can arrive instead of a key event.
+        self._completions.update(text, len(text))
+        if self._completions.title:
+            self._composer.text = text
+            self._composer.caret = len(text)
+            if self._completions.key("enter"):
+                return
         if not text and not self._app.attachments:
             self._app.steer_now()
             return
@@ -301,10 +314,13 @@ class Window:
     def _draw(self) -> None:
         app = self._app
         layer = None
+        self._completions.update(self._composer.text, self._composer.caret)
         if self._chats:
             layer = ui.col(self._chats.view())
         elif self._picker is not None:
             layer = ui.col(self._picker_view(self._picker))
+        elif self._completions.title:
+            layer = ui.col(self._completion_view())
         self._surface.render(
             main=ui.col(*self._transcript.nodes(app)),
             dock=ui.col(ui.col(*self._dock(), key="stack")),
@@ -313,6 +329,30 @@ class Window:
         if app.title != self._title:
             self._title = app.title
             self._session.write(f"\x1b]0;{app.title}\x07".encode())
+
+    def _completion_view(self) -> Node:
+        menu = self._completions
+        rows = [
+            ui.item(
+                choice.label,
+                key=str(index),
+                icon="folder" if choice.label.endswith("/") else "file",
+                detail=choice.detail or None,
+                on_click=lambda _, i=index: menu.choose(i),
+            )
+            for index, choice in menu.rows
+        ]
+        return ui.overlay(
+            ui.list(
+                *rows, key="list", selected=f"layer.complete.list.{menu.marked}", empty=menu.empty
+            ),
+            key="complete",
+            head=menu.title,
+            anchor={"node": _EDITOR, "side": "above"},
+            size="md",
+            actions={"outside": "close"},
+            on_action={"close": lambda _: menu.close()},
+        )
 
     def _picker_view(self, marked: int) -> Node:
         """The models to choose from, over the composer's model chip."""
@@ -406,6 +446,7 @@ class Window:
             ghost=f"{app.suggestion}  ⇥" if app.suggestion else "",
             max_lines=12,
             sendable=not app.preparing,
+            typeahead=bool(self._completions.title),
             grow=1,
             on_edit=self._composer.edit,
             on_undo=lambda _: self._composer.undo(),
