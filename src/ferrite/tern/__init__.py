@@ -45,6 +45,8 @@ lines, and var(--surface), var(--accent), var(--success), var(--warning), var(--
 var(--c1) to var(--c6) for shapes. Shapes with text on them get fill-opacity 0.2, or it cannot be \
 read. Paint no background. No scripts, animation or links.
 - $…$ and $$…$$ for math.
+- A table for numbers to compare, with plain numbers and one unit in a column. Where it fits, a \
+bar or line chart of it appears underneath by itself, so do not draw one, nor mention it.
 Most replies need none of this. Do not draw what a sentence says as well, nor describe what a \
 picture already shows."""
 """For the model."""

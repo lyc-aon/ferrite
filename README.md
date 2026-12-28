@@ -20,6 +20,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Editing and writing files**, with a diff of every change in the chat. Edits replace exact text, and are refused if it is missing or not unique.
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Diagrams, sketches and math** in replies, in Tern. The model writes them as Mermaid, SVG and TeX, and Tern draws them in your theme's colors.
+- **Charts under tables**, in Tern. If a table compares numbers of one kind, ferrite adds bars, or lines where the rows follow each other in time. They come from the table itself, not from the model.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
 - **Saved chats.** `/resume` lists them. Each gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
 - **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request; `/suggest` turns them off.
@@ -124,6 +125,7 @@ Everything runs on one asyncio event loop.
 | [`auth.py`](src/ferrite/auth.py), [`login.py`](src/ferrite/login.py) | browser sign-in and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |
 | [`app.py`](src/ferrite/app.py) | commands, and what goes on beside the chat |
+| [`tern/charts.py`](src/ferrite/tern/charts.py) | which tables get a chart, and which |
 | [`tern/`](src/ferrite/tern), [`tui/`](src/ferrite/tui) | the two ways to show it |
 
 ## Tests

@@ -11,6 +11,7 @@ from ferrite.app import App, tokens
 from ferrite.attachments import Attachment
 from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
+from ferrite.tern import charts
 
 
 class Transcript:
@@ -164,15 +165,16 @@ def _turn(index: int, turn: Turn, pictures: Callable[[Attachment], Node]) -> lis
             *parts, key=key, role="omp.assistant", gap="md", props={"interrupted": stopped}
         )
 
-    answer = (
-        ui.md(turn.answer, key="answer", stream=turn.phase == Phase.ANSWERING)
-        if turn.answer
-        else None
-    )
+    writing = turn.phase == Phase.ANSWERING
+    answer: list[Node] = []
+    for number, (text, chart) in enumerate(charts.split(turn.answer, complete=not writing)):
+        answer.append(ui.md(text, key=f"answer{number}", stream=writing and not chart))
+        if chart:
+            answer.append(chart.node(f"chart{number}"))
     # The ending goes last, which is after the calls if there are any.
     first = None if turn.calls else ending
     if answer or first:
-        nodes.append(reply(f"reply{index}", answer, first))
+        nodes.append(reply(f"reply{index}", *answer, first))
     nodes += [
         _call(f"call{index}-{number}", call, pictures, stopped=stopped)
         for number, call in enumerate(turn.calls)
