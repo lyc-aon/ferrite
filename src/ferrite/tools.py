@@ -74,6 +74,21 @@ ALL = (
         },
     ),
     Tool(
+        name="write",
+        description=(
+            "Makes a text file, and the folders it needs, or replaces everything in one. Change "
+            "a part of a file with edit instead."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string", "description": "All of the file"},
+            },
+            "required": ["path", "content"],
+        },
+    ),
+    Tool(
         name="bash",
         description=(
             "Runs a bash command in the working directory and returns its output, stdout and "
@@ -108,6 +123,11 @@ class Edit(BaseModel):
     old: str
     new: str
     all: bool = False
+
+
+class Write(BaseModel):
+    path: str
+    content: str
 
 
 class Bash(BaseModel):
@@ -162,6 +182,10 @@ async def _run(call: Call, room: int, on_output: Callable[[str], object]) -> Res
                 edits.edit, _locate(args.path), args.old, args.new, everywhere=args.all
             )
             return Result(change.text, change.summary, diff=change.diff)
+        case "write":
+            args = _arguments(call, Write)
+            change = await asyncio.to_thread(edits.write, _locate(args.path), args.content)
+            return Result(change.text, change.summary, diff=change.diff)
         case "bash":
             args = _arguments(call, Bash)
             seconds = max(args.timeout or 120, 1)
@@ -190,7 +214,12 @@ def _explain(error: Exception) -> str:
     return str(error)
 
 
-_TITLES = {"read": ("Read", "path"), "edit": ("Edit", "path"), "bash": ("Run", "command")}
+_TITLES = {
+    "read": ("Read", "path"),
+    "edit": ("Edit", "path"),
+    "write": ("Write", "path"),
+    "bash": ("Run", "command"),
+}
 """What the user sees of a call: a verb, and the argument it is about."""
 
 

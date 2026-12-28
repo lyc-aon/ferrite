@@ -50,6 +50,19 @@ def edit(path: Path, old: str, new: str, *, everywhere: bool = False) -> Change:
     return _change(f"Changed {path} at {where}.", path, before, after)
 
 
+def write(path: Path, content: str) -> Change:
+    """Makes a file, with the folders it needs, or replaces all of it."""
+    try:
+        before = _text(path)
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        before, did = "", "Made"
+    else:
+        did = "Replaced"
+    path.write_bytes(content.encode())
+    return _change(f"{did} {path}.", path, before, content)
+
+
 def _text(path: Path) -> str:
     path.stat()
     if not path.is_file():
@@ -70,7 +83,8 @@ def _change(text: str, path: Path, before: str, after: str) -> Change:
     removed = sum(line.startswith("-") for line in diff[2:])
     if len(diff) > _MAX_DIFF:
         diff[_MAX_DIFF:] = [f" [… {len(diff) - _MAX_DIFF} more lines]"]
-    return Change(text, f"+{added} −{removed}", "\n".join(diff))
+    summary = "no change" if before == after else f"+{added} −{removed}"
+    return Change(text, summary, "\n".join(diff))
 
 
 def _lines(text: str) -> list[str]:

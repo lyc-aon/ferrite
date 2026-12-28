@@ -208,6 +208,7 @@ def _call(key: str, call: Call, *, stopped: bool) -> Node:
     kinds: dict[str, tuple[ui.TargetKind, str]] = {
         "read": ("path", "read"),
         "edit": ("path", "write"),
+        "write": ("path", "write"),
         "bash": ("command", "execute"),
     }
     kind, access = kinds.get(call.name, ("text", "read"))

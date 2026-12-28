@@ -97,3 +97,35 @@ async def test_the_diff_shows_without_unfolding(serve: Serve, tmp_path: Path):
         shown = str(tui.query_one(".output", Static).render())
         assert "-before\n+after" in shown
         assert file.read_text() == "after\n"
+
+
+async def test_write_makes_and_replaces_files(tmp_path: Path):
+    file = tmp_path / "new" / "folder" / "a.sh"
+    made = await use("write", path=str(file), content="echo é\r\n")
+    assert file.read_bytes() == "echo é\r\n".encode()
+    assert (made.failed, made.summary) == (False, "+1 −0")
+    assert made.text.startswith("Made")
+    file.chmod(0o755)
+    replaced = await use("write", path=str(file), content="")
+    assert file.read_bytes() == b""
+    assert file.stat().st_mode & 0o777 == 0o755
+    assert (replaced.text.split()[0], replaced.summary) == ("Replaced", "+0 −1")
+    assert (await use("write", path=str(file), content="")).summary == "no change"
+
+    assert "not a file" in (await use("write", path=str(tmp_path), content="x")).text
+    # Replacing what cannot be shown as text would lose it unseen.
+    file.write_bytes(b"\xff\xfe\x00")
+    assert (await use("write", path=str(file), content="x")).failed
+    assert file.read_bytes() == b"\xff\xfe\x00"
+    assert (await use("write", path=str(file / "below"), content="x")).failed
+
+
+async def test_a_huge_diff_is_cut_for_the_user_only(tmp_path: Path):
+    file = tmp_path / "a.txt"
+    content = "line\n" * 5_000
+    done = await use("write", path=str(file), content=content)
+    assert file.read_text() == content
+    assert done.summary == "+5000 −0"
+    assert len(done.diff.split("\n")) == 1_001
+    assert done.diff.endswith("more lines]")
+    assert len(done.text) < 500
