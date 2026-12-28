@@ -144,8 +144,9 @@ ALL = (
     Tool(
         name="job",
         description=(
-            "Looks at a background job: its state, and the output since you last looked. There is "
-            "no need to keep checking whether it has ended, as you will be told."
+            "Looks at a background job: its state, and the output since you last looked. If all "
+            "that is left is for a job to end, do not wait for it here, as the user cannot write "
+            "to you meanwhile. End your reply; you get to go on once the job has ended."
         ),
         parameters={
             "type": "object",
@@ -153,7 +154,9 @@ ALL = (
                 "id": {"type": "integer", "description": "Which job; lists all if left out"},
                 "wait": {
                     "type": "integer",
-                    "description": "Seconds to wait for its end first, at most 600; 0 if left out",
+                    "description": (
+                        "Seconds to wait for its end first, for jobs about to end; 0 if left out"
+                    ),
                 },
                 "stop": {"type": "boolean", "description": "Stop it first"},
             },

@@ -93,8 +93,8 @@ class Jobs:
         if await _ends(job, _AT_ONCE):
             return job.report(), job.failure
         return (
-            f"[job {job.number} is running; you will be told when it ends. Look at its output, "
-            "wait for it or stop it with the job tool.]",
+            f"[job {job.number} is running. Go on with something else or end your reply: you will "
+            "be told when it ends. The job tool shows its output and stops it.]",
             None,
         )
 
