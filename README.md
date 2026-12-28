@@ -5,7 +5,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 ![ferrite reading its own source to explain how compaction works](docs/chat.png)
 
 > [!WARNING]
-> The model runs shell commands without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that.
+> The model changes files and runs shell commands without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that.
 
 ## What it does
 
@@ -14,6 +14,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Anthropic models** through direct browser OAuth and the Messages API, without a Claude Code installation. Ferrite uses the same native OAuth request format as [Hermes Agent](https://github.com/NousResearch/hermes-agent): Claude Code betas and headers, the Claude Code system marker, and `mcp__` tool names mapped back to Ferrite's tools. This is an unofficial integration. [Anthropic does not allow third-party applications to use Claude subscription credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and may reject requests.
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Reading files and folders**, in parts sized to the model's context. ferrite also knows where its own source is, so you can ask it about itself.
+- **Editing files** by exact replacement, with a diff of every change in the chat.
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
 - **Saved chats.** `/resume` lists them. Each gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
@@ -112,7 +113,7 @@ Everything runs on one asyncio event loop.
 | [`agent.py`](src/ferrite/agent.py) | the agent loop: ask the model, run the tools it calls, make room when the chat is full, and go on until it is done |
 | [`chat.py`](src/ferrite/chat.py) | the conversation, and what of it the model gets to see |
 | [`compact.py`](src/ferrite/compact.py) | writing the note that replaces older turns |
-| [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py) | what the model can do |
+| [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py) | what the model can do |
 | [`backends/`](src/ferrite/backends) | the Anthropic Messages and OpenAI Responses APIs, as one stream of events |
 | [`auth.py`](src/ferrite/auth.py), [`login.py`](src/ferrite/login.py) | browser sign-in and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |

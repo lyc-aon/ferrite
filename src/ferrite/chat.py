@@ -260,10 +260,10 @@ Reply with one word: low, high or max."""
 
 def _system_prompt() -> str:
     return f"""\
-You are ferrite, an agent harness in the user's terminal. You can read files and folders, and \
-run bash commands. Look things up instead of guessing: search with grep, then read what you \
-need. Commands run at once, without the user being asked, so only delete, overwrite, install, \
-publish or send things when the user wants that.
+You are ferrite, an agent harness in the user's terminal. You can read files and folders, edit \
+files, and run bash commands. Look things up instead of guessing: search with grep, then read \
+what you need. Edits and commands take effect at once, without the user being asked, so only \
+delete, overwrite, install, publish or send things when the user wants that.
 
 Working directory: {_working_directory()}
 Your own source code: {Path(__file__).parent} (start with agent.py)"""

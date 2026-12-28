@@ -207,6 +207,7 @@ def _call(key: str, call: Call, *, stopped: bool) -> Node:
     title, target = tools.describe(call)
     kinds: dict[str, tuple[ui.TargetKind, str]] = {
         "read": ("path", "read"),
+        "edit": ("path", "write"),
         "bash": ("command", "execute"),
     }
     kind, access = kinds.get(call.name, ("text", "read"))
@@ -219,8 +220,13 @@ def _call(key: str, call: Call, *, stopped: bool) -> Node:
     else:
         status = "done"
     output = done.text if done else call.live
+    # Tern draws a diff with the file's own colors.
+    if done and done.diff:
+        body = ui.diff(done.diff, key="diff", path=target)
+    else:
+        body = ui.ansi(output, key="output") if output or done else None
     return ui.tool(
-        ui.ansi(output, key="output") if output or done else None,
+        body,
         key=key,
         name=call.name,
         title=title,
@@ -232,7 +238,7 @@ def _call(key: str, call: Call, *, stopped: bool) -> Node:
         took=round(done.took * 1000) if done else None,
         collapsible=True,
         collapsed=True,
-        preview={"tail": 8},
+        preview={"lines": 12} if done and done.diff else {"tail": 8},
         props={"access": access},
     )
 

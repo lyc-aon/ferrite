@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
-from ferrite import shell
+from ferrite import edits, shell
 from ferrite.errors import FerriteError
 from ferrite.models import Call, Json, Model, Output
 
@@ -53,6 +53,27 @@ ALL = (
         },
     ),
     Tool(
+        name="edit",
+        description=(
+            "Changes part of a text file by replacing `old` with `new`. `old` has to match the "
+            "file exactly, indentation included, and be there only once: take in enough lines "
+            "around the change. Use this rather than shell commands to change files."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old": {"type": "string", "description": "The text to replace"},
+                "new": {"type": "string", "description": "What to put there; may be empty"},
+                "all": {
+                    "type": "boolean",
+                    "description": "Replace every place `old` is found; false if left out",
+                },
+            },
+            "required": ["path", "old", "new"],
+        },
+    ),
+    Tool(
         name="bash",
         description=(
             "Runs a bash command in the working directory and returns its output, stdout and "
@@ -82,6 +103,13 @@ class Read(BaseModel):
     limit: int | None = None
 
 
+class Edit(BaseModel):
+    path: str
+    old: str
+    new: str
+    all: bool = False
+
+
 class Bash(BaseModel):
     command: str
     timeout: int | None = None
@@ -94,6 +122,7 @@ class Result:
     summary: str = ""
     """A few words for the user."""
     failed: bool = False
+    diff: str = ""
 
 
 async def run(
@@ -113,7 +142,13 @@ async def run(
         took = time.monotonic() - began
         yield (
             index,
-            Output(text=result.text, summary=result.summary, failed=result.failed, took=took),
+            Output(
+                text=result.text,
+                summary=result.summary,
+                failed=result.failed,
+                took=took,
+                diff=result.diff,
+            ),
         )
 
 
@@ -121,6 +156,12 @@ async def _run(call: Call, room: int, on_output: Callable[[str], object]) -> Res
     match call.name:
         case "read":
             return await asyncio.to_thread(read, _arguments(call, Read), room)
+        case "edit":
+            args = _arguments(call, Edit)
+            change = await asyncio.to_thread(
+                edits.edit, _locate(args.path), args.old, args.new, everywhere=args.all
+            )
+            return Result(change.text, change.summary, diff=change.diff)
         case "bash":
             args = _arguments(call, Bash)
             seconds = max(args.timeout or 120, 1)
@@ -149,11 +190,13 @@ def _explain(error: Exception) -> str:
     return str(error)
 
 
+_TITLES = {"read": ("Read", "path"), "edit": ("Edit", "path"), "bash": ("Run", "command")}
+"""What the user sees of a call: a verb, and the argument it is about."""
+
+
 def describe(call: Call) -> tuple[str, str]:
     """What a call does, for the user, and what it does it to."""
-    title, argument = {"read": ("Read", "path"), "bash": ("Run", "command")}.get(
-        call.name, (call.name, "")
-    )
+    title, argument = _TITLES.get(call.name, (call.name, ""))
     try:
         target = json.loads(call.arguments)[argument]
     except (ValueError, LookupError, TypeError):
@@ -162,13 +205,16 @@ def describe(call: Call) -> tuple[str, str]:
     return title, target if isinstance(target, str) else call.arguments
 
 
-def read(args: Read, room: int) -> Result:
-    if not args.path:
+def _locate(name: str) -> Path:
+    if not name:
         raise FerriteError("the path is empty")
-    path = Path(args.path)
+    path = Path(name)
     # `~name` is someone else's home; leave it alone.
-    if path.parts[0] == "~":
-        path = path.expanduser()
+    return path.expanduser() if path.parts[0] == "~" else path
+
+
+def read(args: Read, room: int) -> Result:
+    path = _locate(args.path)
     if path.is_dir():
         return _list(path, room)
     path.stat()

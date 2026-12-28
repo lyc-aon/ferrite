@@ -274,12 +274,29 @@ class CallView(Fold):
 
     def _text(self) -> Text | None:
         done = self.call.output
+        if done and done.diff:
+            return _diff(done.diff, whole=self._open)
         output = (done.text if done else self.call.live).rstrip()
         if not self._open:
             lines = output.splitlines()[-_PREVIEW:]
             return Text.from_ansi("\n".join(lines)) if lines and done is None else None
         _, target = tools.describe(self.call)
         return Text(f"{target.strip()}\n\n") + Text.from_ansi(output)
+
+
+def _diff(diff: str, *, whole: bool) -> Text:
+    """The changed lines, in color. Folded, just the first of them."""
+    # The two before name the file, which the line above does too.
+    lines = diff.split("\n")[2:]
+    shown = lines if whole else lines[:_PREVIEW]
+    text = Text()
+    for line in shown:
+        style = {"+": "green", "-": "red", "@": "dim"}.get(line[:1], "")
+        text.append(f"{line}\n", style)
+    if len(shown) < len(lines):
+        text.append(f"… {len(lines) - len(shown)} more lines", "dim")
+    text.rstrip()
+    return text
 
 
 class NoteView(Fold):

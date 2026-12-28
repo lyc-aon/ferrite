@@ -13,7 +13,7 @@ import httpx
 import pytest
 from conftest import STOP, events, text, usage
 
-from ferrite import cli, store
+from ferrite import cli, store, tools
 from ferrite.auth import ANTHROPIC, CHATGPT, Account, Auth, Saved, Tokens
 from ferrite.backends import Backends, anthropic, request_body, responses
 from ferrite.errors import FerriteError
@@ -221,7 +221,7 @@ async def test_anthropic_login_refresh_and_stream(config: Path):
             {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
             {"type": "text", "text": "You are ferrite."},
         ]
-        assert [tool["name"] for tool in sent[0]["tools"]] == ["mcp__read", "mcp__bash"]
+        assert [t["name"] for t in sent[0]["tools"]] == [f"mcp__{t.name}" for t in tools.ALL]
         assert sent[0]["max_tokens"] == 256
         assert sent[0]["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert refreshed == 1

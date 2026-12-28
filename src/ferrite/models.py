@@ -87,6 +87,8 @@ class Output(BaseModel):
     """A few words for the user."""
     failed: bool
     took: Seconds
+    diff: str = ""
+    """What changed in a file, for the user."""
 
 
 class Call(BaseModel):
