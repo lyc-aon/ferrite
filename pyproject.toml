@@ -53,4 +53,4 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.per-file-ignores]
 # Nobody waits for the tests' event loop.
-"tests/*" = ["ASYNC240"]
+"tests/*" = ["ASYNC220", "ASYNC221", "ASYNC240"]

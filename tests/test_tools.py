@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import signal
 import time
@@ -11,6 +12,7 @@ from ferrite import shell, tools
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
 from ferrite.models import Call
+from ferrite.python import Python
 from ferrite.tools import Read, read
 
 
@@ -68,7 +70,8 @@ async def test_what_goes_wrong_is_told_to_the_model():
     def ignore(index: int, text: str) -> None:
         pass
 
-    outputs = [output async for _, output in tools.run(calls, make_model(), Jobs(), ignore)]
+    running = tools.run(calls, make_model(), Jobs(), Python(), ignore)
+    outputs = [output async for _, output in running]
     assert all(output.failed for output in outputs)
     assert "/no/such: No such file" in outputs[0].text
     assert "path: Field required" in outputs[1].text
@@ -79,6 +82,12 @@ def test_calls_are_described_whatever_the_model_wrote():
     assert tools.describe(Call(id="", name="bash", arguments='{"command": "ls"}')) == ("Run", "ls")
     assert tools.describe(Call(id="", name="job", arguments='{"id": 2}')) == ("Job", "2")
     assert tools.describe(Call(id="", name="job", arguments="{}")) == ("Jobs", "")
+    code = {"code": "import os\n\n# Count them\nlen(os.listdir())\n"}
+    counted = Call(id="", name="python", arguments=json.dumps(code))
+    assert tools.describe(counted) == ("Python", "Count them …")
+    assert tools.code(counted) == code["code"].strip()
+    counted.arguments = '{"code": 1}'
+    assert (tools.describe(counted), tools.code(counted)) == (("Python", '{"code": 1}'), "")
     for odd in ("{", "[]", '{"command": 1}'):
         assert tools.describe(Call(id="", name="bash", arguments=odd)) == ("Run", odd)
 

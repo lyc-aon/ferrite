@@ -11,7 +11,6 @@ import httpx
 from pydantic import BaseModel
 
 from ferrite import tools
-from ferrite.attachments import Attachment
 from ferrite.auth import Auth
 from ferrite.backends.http import MODELS_TIMEOUT, api_error, check
 from ferrite.errors import FerriteError
@@ -161,7 +160,9 @@ def _input(items: Iterable[Item]) -> list[Json]:
     for item in items:
         match item:
             case UserText(text, files) if files:
-                content = _files(files)
+                content = [
+                    part for file in files for part in _parts(file.parts(documents=True), file.name)
+                ]
                 if text:
                     content.append({"type": "input_text", "text": text})
                 entries.append({"role": "user", "content": content})
@@ -181,26 +182,26 @@ def _input(items: Iterable[Item]) -> list[Json]:
                     }
                 )
             case ToolResult(call, files):
-                output = _files(files) or item.text
+                output = _parts(item.parts(documents=True), files[0].name) if files else item.text
                 entries.append(
                     {"type": "function_call_output", "call_id": call.id, "output": output}
                 )
     return entries
 
 
-def _files(files: Iterable[Attachment]) -> list[Json]:
-    parts: list[Json] = []
-    for file in files:
-        for mime, data in file.parts(documents=True):
-            url = f"data:{mime};base64,{data}"
-            match mime:
-                case "text/plain":
-                    parts.append({"type": "input_text", "text": data})
-                case "application/pdf":
-                    parts.append({"type": "input_file", "filename": file.name, "file_data": url})
-                case _:
-                    parts.append({"type": "input_image", "image_url": url})
-    return parts
+def _parts(parts: Iterable[tuple[str, str]], name: str) -> list[Json]:
+    """`name` is that of the document, if there is one."""
+    made: list[Json] = []
+    for mime, data in parts:
+        url = f"data:{mime};base64,{data}"
+        match mime:
+            case "text/plain":
+                made.append({"type": "input_text", "text": data})
+            case "application/pdf":
+                made.append({"type": "input_file", "filename": name, "file_data": url})
+            case _:
+                made.append({"type": "input_image", "image_url": url})
+    return made
 
 
 class Decoder:

@@ -5,7 +5,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 ![ferrite reading its own source to explain how compaction works](docs/chat.png)
 
 > [!WARNING]
-> The model changes files and runs shell commands without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that. Web pages and files it reads can also try to talk it into something.
+> The model changes files and runs shell commands and Python code without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that. Web pages and files it reads can also try to talk it into something.
 
 ## What it does
 
@@ -13,6 +13,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **OpenAI models** through [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source). Usage counts toward your plan.
 - **Anthropic models** through direct browser OAuth and the Messages API, without a Claude Code installation. Ferrite uses the same native OAuth request format as [Hermes Agent](https://github.com/NousResearch/hermes-agent): Claude Code betas and headers, the Claude Code system marker, and `mcp__` tool names mapped back to Ferrite's tools. This is an unofficial integration. [Anthropic does not allow third-party applications to use Claude subscription credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and may reject requests.
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
+- **Python**, in a session that stays open for the whole chat, so what the model has loaded or defined is still there for its next step. It sees the charts and pictures its code makes. It uses the project's own Python if there is a `.venv`, and otherwise yours. Esc stops the code but keeps the session.
 - **Background jobs** for servers and long builds. When one ends, the model is told and goes on with its work, unless you had stopped it. `/jobs` lists and stops them; they end when ferrite closes or the chat is left.
 - **Reading files and folders**, in parts sized to the model's context. Models that can see also look at pictures and PDFs this way, such as a screenshot they just made. ferrite also knows where its own source is, so you can ask it about itself.
 - **Searching the web and reading pages** as plain text. Searches go to [Exa](https://exa.ai), which allows some without a key; set `EXA_API_KEY` to use your own. Pages that only work with JavaScript come out empty.
@@ -116,7 +117,8 @@ Everything runs on one asyncio event loop.
 | [`agent.py`](src/ferrite/agent.py) | the agent loop: ask the model, run the tools it calls, make room when the chat is full, and go on until it is done |
 | [`chat.py`](src/ferrite/chat.py) | the conversation, and what of it the model gets to see |
 | [`compact.py`](src/ferrite/compact.py) | writing the note that replaces older turns |
-| [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`jobs.py`](src/ferrite/jobs.py), [`web.py`](src/ferrite/web.py) | what the model can do |
+| [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`python.py`](src/ferrite/python.py), [`jobs.py`](src/ferrite/jobs.py), [`web.py`](src/ferrite/web.py) | what the model can do |
+| [`kernel.py`](src/ferrite/kernel.py) | the other side of `python.py`: a separate process that runs the model's Python code |
 | [`backends/`](src/ferrite/backends) | the Anthropic Messages and OpenAI Responses APIs, as one stream of events |
 | [`auth.py`](src/ferrite/auth.py), [`login.py`](src/ferrite/login.py) | browser sign-in and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |

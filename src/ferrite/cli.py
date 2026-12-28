@@ -209,7 +209,11 @@ async def _print_reply(backends: Backends, chat: Chat, prompt: Prompt) -> None:
             print(flush=True)
             ends_line = True
 
-    await Agent(backends, chat, on_event=show).run(prompt)
+    agent = Agent(backends, chat, on_event=show)
+    try:
+        await agent.run(prompt)
+    finally:
+        agent.end()
     if not ends_line:
         print()
     match chat.turns[-1].phase:

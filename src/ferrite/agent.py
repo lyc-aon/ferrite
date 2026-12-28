@@ -10,6 +10,7 @@ from ferrite.compact import Plan
 from ferrite.errors import FerriteError, TooLongError
 from ferrite.jobs import Jobs
 from ferrite.models import Event
+from ferrite.python import Python
 
 
 def _ignore(_: object) -> None:
@@ -31,6 +32,7 @@ class Agent:
     ) -> None:
         self.chat = chat
         self.jobs = Jobs(on_job_end)
+        self.python = Python()
         self.waiting: Input | None = None
         """What to send next. A prompt can be left here during a compaction."""
         self.compacting = False
@@ -88,6 +90,11 @@ class Agent:
         # What ferrite wrote itself is nothing to give back.
         return unsent.prompt if isinstance(unsent, Prompt) and not unsent.label else None
 
+    def end(self) -> None:
+        """Ends what the tools have left running, for good."""
+        self.jobs.clear()
+        self.python.stop()
+
     async def _reply(self, input: Input) -> None:
         ask = self.chat.ask(input)
         self._on_event(None)
@@ -104,7 +111,9 @@ class Agent:
             calls[index].live = text
             self._on_event(None)
 
-        async for index, output in tools.run(calls, self.chat.model, self.jobs, on_output):
+        async for index, output in tools.run(
+            calls, self.chat.model, self.jobs, self.python, on_output
+        ):
             # Files go out in place of the text. The next result will do.
             last = index == len(calls) - 1 and not output.files
             if last and (news := self.jobs.news()):

@@ -5,6 +5,7 @@ import io
 import json
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
 from ferrite.models import Call, Json, Model, Output
+from ferrite.python import Python
 
 _MAX_OUTPUT = 50_000
 """The most one call returns, in bytes."""
@@ -142,6 +144,34 @@ ALL = (
         },
     ),
     Tool(
+        name="python",
+        description=(
+            "Runs Python code in a session that stays open: variables, functions and imports are "
+            "still there the next time, so do not load or define things twice. Good for working "
+            "with data, and for trying things out in steps. It is the project's own Python if "
+            "there is a .venv, without API keys in its environment. You get what is printed and "
+            "the value of the last line. Pictures and charts you get to see if they are the last "
+            "line or go through `display(…)`; pyplot charts come by themselves. A module stays as "
+            "it was when imported, so reload it once its file has changed. There is no input. "
+            "Long output is cut as for bash."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+                "timeout": {
+                    "type": "integer",
+                    "description": "Seconds before it is stopped; 120 if left out",
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "description": "Start a new session first, without the old variables",
+                },
+            },
+            "required": ["code"],
+        },
+    ),
+    Tool(
         name="job",
         description=(
             "Looks at a background job: its state, and the output since you last looked. If all "
@@ -193,6 +223,12 @@ class Bash(BaseModel):
     background: bool = False
 
 
+class Code(BaseModel):
+    code: str
+    timeout: int | None = None
+    fresh: bool = False
+
+
 class Look(BaseModel):
     id: int | None = None
     wait: int = 0
@@ -211,7 +247,11 @@ class Result:
 
 
 async def run(
-    calls: Sequence[Call], model: Model, jobs: Jobs, on_output: Callable[[int, str], object]
+    calls: Sequence[Call],
+    model: Model,
+    jobs: Jobs,
+    python: Python,
+    on_output: Callable[[int, str], object],
 ) -> AsyncIterator[tuple[int, Output]]:
     """Runs a reply's calls in order, and gives the output of each with its
     index. Together they take at most a quarter of the model's context.
@@ -221,7 +261,9 @@ async def run(
     for index, call in enumerate(calls):
         began = time.monotonic()
         try:
-            result = await _run(call, room, jobs, lambda text, index=index: on_output(index, text))
+            result = await _run(
+                call, room, jobs, python, lambda text, index=index: on_output(index, text)
+            )
         except (FerriteError, OSError) as error:
             result = Result(f"Error: {_explain(error)}", failed=True)
         took = time.monotonic() - began
@@ -238,7 +280,9 @@ async def run(
         )
 
 
-async def _run(call: Call, room: int, jobs: Jobs, on_output: Callable[[str], object]) -> Result:
+async def _run(
+    call: Call, room: int, jobs: Jobs, python: Python, on_output: Callable[[str], object]
+) -> Result:
     match call.name:
         case "read":
             args = _arguments(call, Read)
@@ -268,11 +312,27 @@ async def _run(call: Call, room: int, jobs: Jobs, on_output: Callable[[str], obj
             if args.background:
                 text, failure = await jobs.start(args.command)
                 return Result(text, summary=failure or "in the background", failed=bool(failure))
-            seconds = max(args.timeout or 120, 1)
             text, failure = await shell.run(
-                args.command, seconds=seconds, room=room, on_output=on_output
+                args.command, seconds=_seconds(args.timeout), room=room, on_output=on_output
             )
             return Result(text, summary=failure or "", failed=failure is not None)
+        case "python":
+            args = _arguments(call, Code)
+            ran = await python.run(
+                args.code,
+                seconds=_seconds(args.timeout),
+                room=room,
+                fresh=args.fresh,
+                on_output=on_output,
+            )
+            count = len(ran.pictures)
+            shown = f"{count} picture{'s' if count > 1 else ''}" if count else ""
+            return Result(
+                ran.text,
+                summary=ran.failure or shown,
+                failed=ran.failure is not None,
+                files=ran.pictures,
+            )
         case "job":
             args = _arguments(call, Look)
             text, summary = await jobs.look(
@@ -281,6 +341,10 @@ async def _run(call: Call, room: int, jobs: Jobs, on_output: Callable[[str], obj
             return Result(text, summary)
         case name:
             raise FerriteError(f"there is no tool called {name}")
+
+
+def _seconds(timeout: int | None) -> int:
+    return max(timeout or 120, 1)
 
 
 def _arguments[T: BaseModel](call: Call, kind: type[T]) -> T:
@@ -306,6 +370,7 @@ _TITLES = {
     "edit": ("Edit", "path"),
     "write": ("Write", "path"),
     "bash": ("Run", "command"),
+    "python": ("Python", "code"),
     "job": ("Job", "id"),
 }
 """What the user sees of a call: a verb, and the argument it is about."""
@@ -323,8 +388,25 @@ def describe(call: Call) -> tuple[str, str]:
             return "Jobs", ""
         if isinstance(target, int):
             target = str(target)
+    if call.name == "python" and isinstance(target, str):
+        target = _gist(target)
     # Shown as written if it is not what it should be.
     return title, target if isinstance(target, str) else call.arguments
+
+
+def _gist(code: str) -> str:
+    """The first line that says something, which may be a comment."""
+    lines = [line.strip() for line in code.splitlines() if line.strip()] or [""]
+    telling = (line for line in lines if not line.startswith(("import ", "from ")))
+    return next(telling, lines[0]).removeprefix("# ") + (" …" if len(lines) > 1 else "")
+
+
+def code(call: Call) -> str:
+    """All of the Python code in a call, for the user."""
+    if call.name == "python":
+        with suppress(ValidationError):
+            return Code.model_validate_json(call.arguments).code.strip("\n")
+    return ""
 
 
 def _locate(name: str) -> Path:

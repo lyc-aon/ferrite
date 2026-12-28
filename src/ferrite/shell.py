@@ -6,14 +6,14 @@ import signal
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 
-_LIVE_EVERY = 0.1
+LIVE_EVERY = 0.1
 """How often the user sees new output, in seconds."""
 _LIVE_BYTES = 4_000
 _GRACE = 0.3
 """How long to wait for the last output once a command has ended."""
 _KILL_AFTER = 2.0
 
-_ENVIRONMENT = {
+ENVIRONMENT = {
     # Nobody is there to page through output or answer questions.
     "PAGER": "cat",
     "GIT_PAGER": "cat",
@@ -56,7 +56,7 @@ async def follow(
                 await process.wait()
                 ending = f"timed out after {seconds:g} s"
             else:
-                ending = _ending(status)
+                ending = how_it_ended(status)
             # Take what is left, but do not wait for what runs on in the
             # background.
             await asyncio.wait([reading], timeout=_GRACE)
@@ -86,7 +86,7 @@ async def _started(
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=write_end,
                 stderr=write_end,
-                env=os.environ | _ENVIRONMENT,
+                env=os.environ | ENVIRONMENT,
                 # A session of its own has no terminal, so nothing can draw over
                 # the chat or wait there for a password. It also groups what the
                 # command starts.
@@ -111,7 +111,7 @@ async def _read(
     shown = 0.0
     while chunk := await output.read(64 * 1024):
         kept.push(chunk)
-        if (wait := shown + _LIVE_EVERY - loop.time()) > 0:
+        if (wait := shown + LIVE_EVERY - loop.time()) > 0:
             # More may come meanwhile, but not without end.
             try:
                 async with asyncio.timeout(wait):
@@ -136,7 +136,7 @@ def _stop(group: int) -> None:
     asyncio.get_running_loop().call_later(_KILL_AFTER, send, signal.SIGKILL)
 
 
-def _ending(status: int) -> str | None:
+def how_it_ended(status: int) -> str | None:
     """How a command failed, if it did."""
     if status == 0:
         return None

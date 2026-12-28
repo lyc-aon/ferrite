@@ -136,7 +136,7 @@ class App:
         if self._login:
             self._login.cancel()
         self.stop()
-        self.agent.jobs.clear()
+        self.agent.end()
         self.save()
         self.session.close()
 
@@ -649,7 +649,7 @@ class App:
         self._restore_draft()
         self._stop_preparing()
         self.stop()
-        self.agent.jobs.clear()
+        self.agent.end()
         self.attachments = ()
         self.save()
         self._drop_suggestion()

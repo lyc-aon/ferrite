@@ -1,6 +1,6 @@
 """What passes between the chat and a model, whichever service runs it."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Any
@@ -146,8 +146,20 @@ class ToolResult:
     @property
     def text(self) -> str:
         if self.call.output and self.call.output.files and not self.files:
-            return f"{self.call.result}\n[no longer shown; read it again to see it]"
+            return f"{self.call.result}\n[no longer shown; open it again to see it]"
         return self.call.result
+
+    def parts(self, *, documents: bool) -> Iterator[tuple[str, str]]:
+        """The text and what is in the files, each with its type."""
+        if documents and any(file.pdf for file in self.files):
+            # Those come with less of a text.
+            for file in self.files:
+                yield from file.parts(documents=True)
+            return
+        yield "text/plain", self.text
+        for file in self.files:
+            for data in file.images:
+                yield "image/jpeg", data
 
 
 type Item = UserText | AssistantText | Reasoning | ToolUse | ToolResult

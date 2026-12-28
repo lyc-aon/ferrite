@@ -222,6 +222,7 @@ def _call(key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopp
         "edit": ("path", "write"),
         "write": ("path", "write"),
         "bash": ("command", "execute"),
+        "python": ("text", "execute"),
         "job": ("text", "execute"),
     }
     kind, access = kinds.get(call.name, ("text", "read"))
@@ -235,14 +236,24 @@ def _call(key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopp
         status = "done"
     output = done.text if done else call.live
     body = ui.ansi(output, key="output") if output or done else None
+    files = done.files if done else ()
+    shown = [
+        ui.col(pictures(file), key=f"file{index}")
+        for index, file in enumerate(files)
+        if file.images
+    ]
     preview: ui.LinesPreview | ui.TailPreview | None = {"tail": 8}
     if done and done.diff:
         # In the file's own colors.
         body = ui.diff(done.diff, key="diff", path=target)
         preview = {"lines": 12}
-    elif done and done.files and done.files[0].images:
-        body = pictures(done.files[0])
+    elif shown:
+        body = ui.col(*shown, key="pictures", gap="xs")
         preview = None
+    if code := tools.code(call):
+        ran = ui.code(code, "python", key="code", numbers=True)
+        text = ui.ansi(output, key="output") if output or done else None
+        body = ui.col(ran, text, *shown, key="ran", gap="sm")
     return ui.tool(
         body,
         key=key,

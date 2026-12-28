@@ -9,7 +9,6 @@ import httpx
 from pydantic import AliasChoices, BaseModel, Field
 
 from ferrite import tools
-from ferrite.attachments import Attachment
 from ferrite.auth import OAUTH_BETA, Auth
 from ferrite.backends.http import MODELS_TIMEOUT, api_error, check
 from ferrite.errors import FerriteError
@@ -281,7 +280,8 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
                 if not messages or messages[-1]["role"] != "user":
                     messages.append({"role": "user", "content": []})
                 content: list[Json] = messages[-1]["content"]
-                content += _files(files, documents=subscription)
+                for file in files:
+                    content += _blocks(file.parts(documents=subscription))
                 if text:
                     content.append({"type": "text", "text": text})
                 continue
@@ -314,7 +314,7 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
                 block = {
                     "type": "tool_result",
                     "tool_use_id": call.id,
-                    "content": _files(files, documents=subscription) or item.text,
+                    "content": _blocks(item.parts(documents=subscription)) if files else item.text,
                     "is_error": call.output is not None and call.output.failed,
                 }
         if messages and messages[-1]["role"] == role:
@@ -324,16 +324,15 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
     return messages
 
 
-def _files(files: Iterable[Attachment], *, documents: bool) -> list[Json]:
+def _blocks(parts: Iterable[tuple[str, str]]) -> list[Json]:
     blocks: list[Json] = []
-    for file in files:
-        for mime, data in file.parts(documents=documents):
-            if mime == "text/plain":
-                blocks.append({"type": "text", "text": data})
-            else:
-                source = {"type": "base64", "media_type": mime, "data": data}
-                kind = "document" if mime == "application/pdf" else "image"
-                blocks.append({"type": kind, "source": source})
+    for mime, data in parts:
+        if mime == "text/plain":
+            blocks.append({"type": "text", "text": data})
+        else:
+            source = {"type": "base64", "media_type": mime, "data": data}
+            kind = "document" if mime == "application/pdf" else "image"
+            blocks.append({"type": kind, "source": source})
     return blocks
 
 

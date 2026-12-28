@@ -43,8 +43,8 @@ What was worked out, read or finished, with the results.
 ## Open
 Unanswered questions and what comes next.
 ## Details
-Every other fact, however small: names, numbers, dates, places, paths, commands, code, and what \
-the user said about themselves.
+Every other fact, however small: names, numbers, dates, places, paths, commands, code, what the \
+Python session holds, and what the user said about themselves.
 ## Pictures and documents
 Where each one is, and everything it shows: text, things, colors and layout. You will not see \
 them again unless you read the file again.

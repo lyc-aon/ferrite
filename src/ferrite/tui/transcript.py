@@ -4,6 +4,7 @@ import re
 import time
 from itertools import takewhile
 
+from rich.console import Group
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
@@ -278,13 +279,19 @@ class CallView(Fold):
         if text is not None and isinstance(body, Static):
             body.update(text)
 
-    def _text(self) -> Text | None:
+    def _text(self) -> Text | Group | None:
         done = self.call.output
         if done and done.diff:
             return _diff(done.diff, None if self._open else self.content_size.width - 4)
-        if done and done.files and done.files[0].images:
-            return preview(done.files[0])
+        code = tools.code(self.call)
+        pictures = [preview(file) for file in done.files if file.images] if done else []
+        if pictures and not (self._open and code):
+            more = f"\n… {len(pictures) - 1} more" if len(pictures) > 1 else ""
+            return pictures[0] + Text(more, "dim")
         output = (done.text if done else self.call.live).rstrip()
+        if self._open and code:
+            text = _numbered(code) + Text("\n\n") + Text.from_ansi(output)
+            return Group(text, *pictures) if pictures else text
         if self._open:
             _, target = tools.describe(self.call)
             target = target.strip()
@@ -296,9 +303,20 @@ class CallView(Fold):
         elif done.failed and not self.stopped:
             # Why it failed tends to be at the end. The line above has the rest.
             lines = output.removesuffix(f"[{done.summary}]").rstrip().splitlines()[-_REASON:]
+            if code:
+                # Not where in a library it went wrong.
+                lines = [line for line in lines if not line.startswith(" ")]
         else:
             return None
         return Text.from_ansi("\n".join(lines)) if any(lines) else None
+
+
+def _numbered(code: str) -> Text:
+    lines = code.expandtabs(4).split("\n")
+    digits = len(str(len(lines)))
+    return Text("\n").join(
+        Text.assemble((f"{number:>{digits}} ", "dim"), line) for number, line in enumerate(lines, 1)
+    )
 
 
 def _diff(diff: str, width: int | None) -> Text:
