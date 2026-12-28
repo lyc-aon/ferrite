@@ -7,7 +7,7 @@ import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 
-from ferrite import attachments, store
+from ferrite import attachments, guidance, store
 from ferrite.agent import Agent
 from ferrite.app import SETTINGS, App, Start, open_browser
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
@@ -81,7 +81,7 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="attach a local file (repeatable)",
     )
-    add("--system", metavar="TEXT", help="system prompt, instead of ferrite's own")
+    add("--system", metavar="TEXT", help="replace ferrite's own prompt and skip AGENTS.md")
     add(
         "--effort",
         metavar="LEVEL",
@@ -152,6 +152,10 @@ async def _run(options: argparse.Namespace) -> int:
     files = attachments.prepare(options.attach)
     async with _backends(options.url or DEFAULT_URL) as backends:
         if options.prompt:
+            if chat.system is None:
+                chat.guidance = guidance.discover()
+                if notice := chat.guidance.report(brief=True):
+                    print(notice, file=sys.stderr)
             catalog = await backends.catalog()
             chat.model = catalog.choose(options.model, settings)
             if options.effort:

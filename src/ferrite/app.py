@@ -13,7 +13,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Protocol
 
-from ferrite import clipboard, naming, sessions, store, suggest
+from ferrite import clipboard, guidance, naming, sessions, store, suggest
 from ferrite.agent import Agent, Queued
 from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
@@ -34,7 +34,8 @@ Drop or paste files to attach them · **^V** attach a copied file or picture · 
 **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
 **/compact** shorten a long one · **/jobs** what runs in the background
 
-**/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit
+**/agents** AGENTS.md instructions · **/effort** how hard to think · **/suggest** suggestions \
+on or off · **/quit** exit
 
 While working: **Enter** queue a steer · **Enter on empty** send a pending steer now · \
 **Ctrl+Enter** or **Ctrl+Q** follow up afterwards · \
@@ -125,6 +126,7 @@ class App:
 
     def start(self, view: View, start: Start) -> None:
         self.view = view
+        self._load_guidance()
         match start:
             case Start.NEW:
                 pass
@@ -317,8 +319,11 @@ class App:
                 return False
             case "/help", "":
                 self.notice = f"{HELP}\n\n{self.view.more_help}".strip()
+            case "/agents", action:
+                self._agents(action)
             case "/new", "":
                 self._leave_chat()
+                self._load_guidance()
             case "/rename", name:
                 self._rename(name)
             case "/resume", "":
@@ -679,6 +684,36 @@ class App:
         except FerriteError as error:
             self._not_saved(error)
 
+    # Instructions
+
+    def _load_guidance(self) -> None:
+        if self.chat.system is None:
+            self.chat.guidance = guidance.discover()
+            if report := self.chat.guidance.report(brief=True):
+                self.notice = "\n\n".join(filter(None, (self.notice, report)))
+
+    def _agents(self, action: str) -> None:
+        if self.chat.system is not None:
+            self.notice = "**--system** replaces the default instructions, including AGENTS.md."
+            return
+        match action:
+            case "reload":
+                self._load_guidance()
+            case "trust" | "forget":
+                try:
+                    self.chat.guidance.approve(forget=action == "forget")
+                except (FerriteError, OSError) as error:
+                    self.notice = f"Could not save AGENTS.md approvals: {error}"
+                    return
+            case "":
+                pass
+            case _:
+                self.notice = (
+                    "Use **/agents**, **/agents reload**, **/agents trust** or **/agents forget**."
+                )
+                return
+        self.notice = self.chat.guidance.report()
+
     # Saved chats
 
     def save(self) -> None:
@@ -748,6 +783,7 @@ class App:
         self.chat.turns = loaded.turns
         self.chat.compactions = loaded.compactions
         self.chat.used = loaded.used
+        self._load_guidance()
         self._suggest()
         self.view.changed()
 

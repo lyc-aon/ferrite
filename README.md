@@ -66,6 +66,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
 | `/compact` | shorten a long chat now |
+| `/agents` | list loaded and pending AGENTS.md files · `/agents trust` approve · `/agents reload` reread · `/agents forget` revoke |
 | `/jobs`, `/jobs stop N` | what runs in the background; stop one, or all without a number |
 | `/suggest` | suggested messages on or off |
 | `/new` | start over |
@@ -73,6 +74,14 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/rename NAME` | name this chat yourself |
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
+
+### Instructions from AGENTS.md
+
+Ferrite loads personal instructions from `~/.config/ferrite/AGENTS.md` (or `$XDG_CONFIG_HOME/ferrite/AGENTS.md`). It then looks for `AGENTS.md` in each parent directory from the filesystem root down to the working directory. More specific instructions take precedence. It doesn't scan subfolders.
+
+Run `/agents` to see the paths. **Review all pending files before running `/agents trust`**: their instructions go to the model, which can run commands. Approval is remembered for each exact path and file content. New or changed project files are skipped until approved. `/agents forget` removes approvals for the listed project files. This governs automatic loading, not what the model can read with its tools.
+
+Instructions are snapshots. `/new`, resuming a chat and `/agents reload` discover them again. One-shot prompts use the same approvals and report skipped files on stderr. `--system` replaces the entire prompt, bypassing discovery. Use regular UTF-8 files, not symlinks; the combined limit is 32 KiB.
 
 ### While ferrite works
 

@@ -19,6 +19,7 @@ from ferrite import compact
 from ferrite.attachments import Attachment
 from ferrite.backends import Backends, request_body, with_effort
 from ferrite.errors import FerriteError
+from ferrite.guidance import Guidance
 from ferrite.models import (
     Answer,
     AssistantText,
@@ -311,14 +312,19 @@ class Chat:
     """The last one is in effect; it builds on those before."""
     used: int = 0
     """Tokens the conversation takes up."""
+    guidance: Guidance = field(default_factory=Guidance)
+    """For this folder, not part of the saved conversation."""
 
     def clear(self) -> None:
         self.turns, self.compactions, self.used = [], [], 0
+        self.guidance = Guidance()
 
     @property
     def instructions(self) -> str:
         """The system prompt."""
-        return self.system or "\n\n".join(filter(None, (_system_prompt(), self.display)))
+        if self.system is not None:
+            return self.system
+        return "\n\n".join(filter(None, (_system_prompt(), self.display, self.guidance.prompt)))
 
     # Effort
 
