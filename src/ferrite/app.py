@@ -27,8 +27,8 @@ from ferrite.preferences import Panel, Row
 SETTINGS = "settings.json"
 
 HELP = """\
-**/settings** preferences · **/model** or **^L** choose a model · **/login** accounts · \
-**/logout** sign out
+**/settings** preferences · **/mcp** tool servers · **/model** or **^L** model · \
+**/login** accounts · **/logout** sign out
 
 **/** find a command · **@** find a file · **Tab** complete a path · **↑/↓** select · \
 **Tab** or **Enter** insert · **Esc** dismiss
@@ -114,6 +114,7 @@ class App:
             on_event=self._on_event,
             on_problem=self._tell,
             on_job_end=self._job_ended,
+            on_mcp_change=lambda: self.view.changed(),
         )
         self.view: View
         self._backends = backends
@@ -329,6 +330,8 @@ class App:
                 self.notice = f"{HELP}\n\n{self.view.more_help}".strip()
             case "/settings", "":
                 self.view.show_panel(Panel("Settings", self._preferences))
+            case "/mcp", action:
+                self._mcp(action)
             case "/agents", action:
                 self._agents(action)
             case "/new", "":
@@ -797,6 +800,71 @@ class App:
         self._suggest()
         self.view.changed()
 
+    # MCP servers
+
+    def _mcp(self, action: str = "") -> None:
+        hub = self.agent.mcp
+        if action == "help":
+            self._mcp_help()
+            return
+        try:
+            if action == "reload":
+                hub.reload()
+            elif action:
+                hub.configure(action)
+        except (FerriteError, OSError) as error:
+            self._tell(str(error))
+            return
+        if hub.problem:
+            self._tell(hub.problem)
+            return
+        if not hub.servers:
+            self._mcp_help()
+            return
+        if self._settings.access == "Full":
+            hub.start()
+        self.view.show_panel(Panel("MCP servers & tools", self._mcp_rows))
+        self.view.changed()
+
+    def _mcp_help(self) -> None:
+        self._tell(
+            "**/mcp add NAME COMMAND [ARGS…]** local · **/mcp add NAME HTTPS_URL** remote\n\n"
+            "**/mcp auth NAME ENV_VAR** bearer token from environment · **/mcp remove NAME** · "
+            "**/mcp reload** reconnect\n\n"
+            "Only enable servers you trust. Local commands run as you. "
+            "Select a server to turn it on, then allow individual tools. Requires Full access."
+        )
+
+    def _mcp_rows(self) -> list[Row]:
+        hub = self.agent.mcp
+        full = self._settings.access == "Full"
+
+        def toggle(name: str, tool: str | None = None) -> Callable[[int], None]:
+            def change(step: int) -> None:
+                try:
+                    hub.change(name, tool)
+                except (FerriteError, OSError) as error:
+                    self._tell(str(error))
+                    return
+                if full:
+                    hub.start()
+                self.view.changed()
+
+            return change
+
+        rows: list[Row] = []
+        for name, server in hub.servers.items():
+            link = hub.connections.get(name)
+            status = link.status if link else "Paused" if server.enabled else "Off"
+            kind = "HTTP" if server.url else "Local"
+            rows.append(Row(f"{name} · {kind}", status, toggle(name)))
+            if link:
+                for tool in link.tools:
+                    state = "Allowed" if tool in server.tools else "Blocked"
+                    rows.append(Row(f"  ↳ {tool}", state, toggle(name, tool)))
+        rows.append(Row("Setup & permissions", "Help", open=self._mcp_help))
+        return rows
+
     # Settings
 
     def _preferences(self) -> list[Row]:
@@ -816,6 +884,8 @@ class App:
                     self._drop_suggestion()
                     if settings.suggests:
                         self._suggest()
+                elif key == "access" and settings.access != "Full":
+                    self.agent.mcp.close()
                 elif key in ("reasoning", "expand"):
                     self.chats += 1  # Redraw turns with their new display defaults.
                 self.view.changed()
@@ -834,6 +904,7 @@ class App:
             option("Parallel reads", "parallel", (1, 2, 4, 8)),
             option("Web search & pages", "web", toggle),
             Row("AGENTS.md", "Review", open=lambda: self.submit("/agents")),
+            Row("MCP servers", "Manage", open=self._mcp),
         ]
 
     def _remember(self, **changes: object) -> None:

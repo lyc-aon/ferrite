@@ -15,6 +15,7 @@ from ferrite import attachments, edits, shell, web
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
+from ferrite.mcp_client import Hub
 from ferrite.models import Call, Model, Output, Tool
 from ferrite.preferences import Settings
 from ferrite.python import Python
@@ -249,6 +250,7 @@ async def run(
     on_output: Callable[[int, str], object],
     *,
     settings: Settings | None = None,
+    mcp: Hub | None = None,
 ) -> AsyncGenerator[tuple[int, Output]]:
     """Yield results as they finish, indexed by the model's original call order.
     Only consecutive reads and searches may overlap. `on_output` hears what a
@@ -264,15 +266,18 @@ async def run(
         try:
             if not policy.allows(call.name):
                 raise FerriteError(f"{call.name} is disabled by /settings")
-            result = await _run(
-                call,
-                room,
-                jobs,
-                python,
-                page_locks,
-                policy.web,
-                lambda text: on_output(index, text),
-            )
+            if mcp and call.name.startswith("ext_"):
+                result = await external(mcp, call, room)
+            else:
+                result = await _run(
+                    call,
+                    room,
+                    jobs,
+                    python,
+                    page_locks,
+                    policy.web,
+                    lambda text: on_output(index, text),
+                )
         except (FerriteError, OSError) as error:
             result = Result(f"Error: {_explain(error)}", failed=True)
         return index, Output(
@@ -310,6 +315,31 @@ async def run(
             task.cancel()
         if reads:
             await asyncio.gather(*reads, return_exceptions=True)
+
+
+async def external(mcp: Hub, call: Call, room: int) -> Result:
+    result = await mcp.call(call)
+    parts: list[str] = []
+    files: list[Attachment] = []
+    for block in result.content:
+        if block.type == "text":
+            parts.append(block.text)
+        elif block.type == "image" and len(files) < 4:
+            file = await asyncio.to_thread(attachments.inline_picture, block.data, len(files) + 1)
+            if file:
+                files.append(file)
+                parts.append(f"[picture: {file.detail}]")
+            else:
+                parts.append("[invalid or oversized picture omitted]")
+        else:
+            parts.append(f"[MCP {block.type} omitted]")
+    if result.structuredContent is not None and not any(b.type == "text" for b in result.content):
+        parts.append(json.dumps(result.structuredContent, ensure_ascii=False))
+    text = "\n".join(parts) or "[no output]"
+    data = text.encode()
+    if len(data) > room:
+        text = data[: room - 16].decode(errors="ignore") + "\n[truncated]"
+    return Result(text, failed=result.isError, files=tuple(files))
 
 
 async def _run(
@@ -420,6 +450,8 @@ _TITLES = {
 
 def describe(call: Call) -> tuple[str, str]:
     """What a call does, for the user, and what it does it to."""
+    if call.name.startswith("ext_"):
+        return "MCP · " + call.name[4:].replace("__", " / ", 1), call.arguments
     title, argument = _TITLES.get(call.name, (call.name, ""))
     try:
         target = json.loads(call.arguments)[argument]

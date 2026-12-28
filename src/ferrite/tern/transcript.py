@@ -234,7 +234,7 @@ def _call(
         "python": ("text", "execute"),
         "job": ("text", "execute"),
     }
-    kind, access = kinds.get(call.name, ("text", "read"))
+    kind, access = kinds.get(call.name, ("text", "execute"))
     done = call.output
     status: Literal["running", "cancelled", "error", "done"]
     if done is None:
@@ -257,6 +257,8 @@ def _call(
         body = ui.diff(done.diff, key="diff", path=target)
         preview = {"lines": 12}
     elif shown:
+        if body and call.name.startswith("ext_"):
+            shown.insert(0, body)
         body = ui.col(*shown, key="pictures", gap="xs")
         preview = None
     if code := tools.code(call):

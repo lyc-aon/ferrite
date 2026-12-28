@@ -170,7 +170,10 @@ async def _run(options: argparse.Namespace) -> int:
             raise FerriteError('the chat needs a terminal; `ferrite "a question"` works anywhere')
         app = App(backends, chat, settings, options.model)
         app.attachments = files
-        await _show(app, options.start, tui=options.tui)
+        try:
+            await _show(app, options.start, tui=options.tui)
+        finally:
+            await app.agent.mcp.finish()
     return 0
 
 
@@ -218,6 +221,7 @@ async def _print_reply(backends: Backends, chat: Chat, prompt: Prompt) -> None:
         await agent.run(prompt)
     finally:
         agent.end()
+        await agent.mcp.finish()
     if not ends_line:
         print()
     match chat.turns[-1].phase:

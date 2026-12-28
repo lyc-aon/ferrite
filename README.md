@@ -65,6 +65,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/attach PATH …` | add files to the next message by path; **Ctrl+T** or **+ Attach** keeps your draft |
 | `/detach N`, `/detach` | remove file number N (starting at 1), or clear all |
 | `/settings` | change saved preferences for both interfaces |
+| `/mcp` | connect tool servers, check their status and allow individual tools |
 | `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
 | `/compact` | shorten a long chat now |
@@ -84,6 +85,24 @@ Open `/settings` in Tern or the text interface. ↑/↓ selects a row, ←/→ o
 Choose the model, default effort, suggested messages, when to compact (60–90% of context), reasoning visibility, whether tool results start expanded, and parallel reads (1, 2, 4 or 8). Hiding reasoning only changes the display. The AGENTS.md row shows the current instructions and approval commands.
 
 **Tool access** defaults to Full. Read only permits only `read` and `search`; Off disables model tool calls. The web switch disables built-in searches and URL reads. These controls do not sandbox shell commands or Python, restrict which local files can be read, or stop existing background jobs.
+
+### MCP tool servers
+
+Use `/mcp` or **MCP servers** in `/settings`. Ferrite supports local stdio servers and remote Streamable HTTP servers (HTTPS except on loopback). Examples:
+
+```text
+/mcp add blender uvx mcp-for-blender
+/mcp add docs https://example.org/mcp
+/mcp auth docs DOCS_TOKEN
+```
+
+**New servers start off.** Select a server and press Enter to connect, then select each tool you want to allow. Esc closes the panel. For Blender, start the [Blender MCP add-on](https://github.com/ahujasid/mcp-for-blender) in Blender first. Allow just `get_scene_info` to try inspecting a scene. `execute_blender_code` can run Python inside Blender and change your work.
+
+Only enable servers you trust. Local commands run as you, starting in your home folder. A server can receive tool arguments, and its approved tool definitions and results go to your model provider. Ferrite never discovers servers from a project. **Full** tool access is required, independently of the built-in web switch. Allowed tools run without further prompts, one at a time. Ferrite handles text, structured results and inline PNG, JPEG and WebP images. This is a tool client, not an MCP prompt or resource browser.
+
+`/mcp auth` takes the **name** of an environment variable containing a bearer token, not the token itself. Set it before launching Ferrite. Use `/mcp auth docs -` to clear it. Don't put secrets in URLs or command arguments. For local servers, `env` maps child variable names to variable names in Ferrite's environment, e.g. `"env": {"API_KEY": "DOCS_TOKEN"}`. The SDK also passes a small default environment including `PATH` and `HOME`.
+
+Servers and permissions are saved in `~/.config/ferrite/mcp.json` (or `$XDG_CONFIG_HOME/ferrite/mcp.json`), under `mcpServers` keyed by server name. Each entry uses `command` with optional `args` and `env`, or `url` with optional `tokenEnv`, plus `enabled` and a `tools` allowlist. Use `/mcp reload` after editing the file, changing permissions in another window, or to reconnect after an error. `/mcp remove NAME` forgets a server. Leaving a chat closes its connections; enabled servers connect on the next request or when opening `/mcp`.
 
 ### Composer shortcuts
 

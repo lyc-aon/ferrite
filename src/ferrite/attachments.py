@@ -198,13 +198,7 @@ def _read(path: Path, size: int, modified: int) -> Attachment:
                 detail = f"{image.width}×{image.height}" + (
                     " · first frame" if getattr(image, "is_animated", False) else ""
                 )
-                image.thumbnail((1536, 1536))
-                rgb = ImageOps.exif_transpose(image).convert("RGBA")
-                flat = Image.new("RGB", rgb.size, "white")
-                flat.paste(rgb, mask=rgb.getchannel("A"))
-                data = io.BytesIO()
-                flat.save(data, "JPEG", quality=90, subsampling=0)
-                images = (base64.b64encode(data.getvalue()).decode("ascii"),)
+                images = (_jpeg(image),)
     return Attachment(
         path=path,
         size=size,
@@ -215,6 +209,37 @@ def _read(path: Path, size: int, modified: int) -> Attachment:
         images=images,
         pdf=pdf,
     )
+
+
+def _jpeg(image: Image.Image) -> str:
+    image.thumbnail((1536, 1536))
+    rgb = ImageOps.exif_transpose(image).convert("RGBA")
+    flat = Image.new("RGB", rgb.size, "white")
+    flat.paste(rgb, mask=rgb.getchannel("A"))
+    data = io.BytesIO()
+    flat.save(data, "JPEG", quality=90, subsampling=0)
+    return base64.b64encode(data.getvalue()).decode("ascii")
+
+
+def inline_picture(encoded: str, index: int) -> Attachment | None:
+    """A tool's inline image. Never open a path or URL supplied by the server."""
+    if len(encoded) > 12 * 1024 * 1024:
+        return None
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as image:
+            if image.width * image.height > 16_000_000:
+                return None
+            return Attachment(
+                path=Path(f"mcp-{index}.jpg"),
+                size=len(raw),
+                modified=0,
+                mime="image/jpeg",
+                detail=f"{image.width}×{image.height}",
+                images=(_jpeg(image),),
+            )
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
 
 
 def _decode(path: Path, program: str, *args: str) -> bytes:

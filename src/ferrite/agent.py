@@ -10,7 +10,8 @@ from ferrite.chat import RESULTS, Chat, Input, Phase, Prompt
 from ferrite.compact import Plan
 from ferrite.errors import FerriteError, TooLongError
 from ferrite.jobs import Jobs
-from ferrite.models import Event
+from ferrite.mcp_client import Hub
+from ferrite.models import Event, Tool
 from ferrite.python import Python
 
 
@@ -44,10 +45,12 @@ class Agent:
         on_event: Callable[[Event | None], object] = _ignore,
         on_problem: Callable[[str], object] = _ignore,
         on_job_end: Callable[[], object] = lambda: None,
+        on_mcp_change: Callable[[], object] = lambda: None,
     ) -> None:
         self.chat = chat
         self.jobs = Jobs(on_job_end)
         self.python = Python()
+        self.mcp = Hub(on_mcp_change)
         self.waiting: Input | None = None
         """Input already committed to the next request, including retries."""
         self.queued: list[Queued] = []
@@ -93,13 +96,15 @@ class Agent:
         while (input := self._next()) is not None:
             if not resent:
                 await self._make_room(input)
-            # The user can add or take back messages during compaction.
+            # Keep the prompt recoverable on Esc while MCP servers connect.
+            extra = await self.mcp.discover() if self.chat.settings.access == "Full" else ()
+            # The user can add or take back messages during compaction or discovery.
             input = self._next(take=True)
             if input is None:
                 return
             self.waiting = None
             try:
-                await self._reply(input)
+                await self._reply(input, extra)
             except TooLongError as error:
                 plan = None if resent else self._plan(too_long=True)
                 if plan is None:
@@ -145,9 +150,10 @@ class Agent:
         """Ends what the tools have left running, for good."""
         self.jobs.clear()
         self.python.stop()
+        self.mcp.close()
 
-    async def _reply(self, input: Input) -> None:
-        ask = self.chat.ask(input)
+    async def _reply(self, input: Input, extra: tuple[Tool, ...]) -> None:
+        ask = self.chat.ask(input, extra=extra)
         self._on_event(None)
         async with aclosing(ask.reply(self._backends)) as events:
             async for event in events:
@@ -164,7 +170,13 @@ class Agent:
 
         remaining = len(calls)
         running = tools.run(
-            calls, self.chat.model, self.jobs, self.python, on_output, settings=self.chat.settings
+            calls,
+            self.chat.model,
+            self.jobs,
+            self.python,
+            on_output,
+            settings=self.chat.settings,
+            mcp=self.mcp,
         )
         async with aclosing(running):
             async for index, output in running:

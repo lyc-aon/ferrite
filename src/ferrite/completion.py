@@ -30,6 +30,7 @@ _COMMANDS = {
     "/jobs": "Show background jobs",
     "/suggest": "Toggle suggested messages",
     "/settings": "Change preferences",
+    "/mcp": "Manage tool servers and permissions",
     "/login": "Sign in or switch accounts",
     "/logout": "Sign out",
     "/quit": "Quit Ferrite",
