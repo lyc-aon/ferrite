@@ -151,6 +151,9 @@ class Tui(textual.app.App[None]):
 
     @on(Composer.Sent)
     def _send(self) -> None:
+        if not self.draft and not self._core.attachments:
+            self._core.steer_now()
+            return
         self._send_draft(follow_up=False)
 
     def action_follow_up(self) -> None:

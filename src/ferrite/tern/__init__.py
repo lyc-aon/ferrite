@@ -167,6 +167,8 @@ class Window:
             case "tab" | "right" if app.suggestion:
                 # Into the composer, to be sent or changed.
                 composer.insert(app.suggestion)
+            case "enter" if not composer.text and not app.attachments:
+                app.steer_now()
             case "enter":
                 return self._send_draft()
             case "ctrl+enter" | "ctrl+q":
@@ -223,6 +225,9 @@ class Window:
         return self._app.send(self._composer.take(), follow_up=follow_up)
 
     def _send(self, text: str) -> None:
+        if not text and not self._app.attachments:
+            self._app.steer_now()
+            return
         if not self._app.can_send(text):
             self.put_draft(text)
             return

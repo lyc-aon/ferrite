@@ -101,6 +101,8 @@ class Phase(StrEnum):
     CUT_OFF = "cut_off"
     """The reply hit a length limit."""
     STOPPED = "stopped"
+    STEERED = "steered"
+    """Interrupted by a correction, not abandoned like an unanswered Esc."""
 
 
 class Failed(BaseModel, frozen=True):
@@ -145,6 +147,9 @@ class Turn(BaseModel):
     @property
     def is_usable(self) -> bool:
         """Whether it can be sent back to the model."""
+        if self.phase == Phase.STEERED:
+            # The correction may refer to the question even before the first token.
+            return True
         return bool(self.answer or self.calls) and not isinstance(self.phase, Failed)
 
     @property
@@ -426,12 +431,13 @@ class Chat:
         if self.live:
             self.live.enter(Failed(failed=error))
 
-    def stop(self) -> None:
+    def stop(self, *, steered: bool = False) -> None:
         """Ends the live turn early, keeping what arrived."""
         turn = self.live
         if turn is None:
             return
         counted = turn.phase == Phase.CALLING
+        assert not (steered and counted)
         # The model must get an answer to each of its calls.
         for call in turn.calls:
             if call.output is None:
@@ -439,7 +445,7 @@ class Chat:
                 call.output = Output(text=text, summary="stopped", failed=True, took=0)
                 if counted:
                     self.used += _estimate(_size(text))
-        turn.enter(Phase.STOPPED)
+        turn.enter(Phase.STEERED if steered else Phase.STOPPED)
         if not counted:
             self.used += _estimate(turn.size)
 

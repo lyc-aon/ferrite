@@ -217,6 +217,8 @@ async def test_stopping_and_quitting(serve: Serve):
         await write(user, tui, "next")
         assert not app.view.draft
         assert app.agent.queued[0].prompt.prompt == "next"
+        await user.press("enter")  # A double tap must not kill a running command.
+        assert app.chat.pending_calls and app.agent.queued
         await user.press("escape")
         assert app.view.draft == "next"
         assert app.chat.turns[-1].phase == Phase.STOPPED
@@ -224,6 +226,54 @@ async def test_stopping_and_quitting(serve: Serve):
         assert app.view.draft == ""
         await user.press("ctrl+c")
         await until(user, lambda: not tui.is_running)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_empty_enter_interrupts_the_stream_with_a_pending_steer(serve: Serve, partial: bool):
+    started, closed = asyncio.Event(), asyncio.Event()
+    requests: list[Json] = []
+
+    async def stream() -> AsyncGenerator[bytes]:
+        try:
+            if partial:
+                yield events(text("partway")).encode()
+            started.set()
+            await asyncio.Event().wait()  # Only cancellation can finish this reply.
+        finally:
+            closed.set()
+
+    def reply(body: Json) -> httpx.Response | str:
+        requests.append(body)
+        if len(requests) == 1:
+            return httpx.Response(200, content=stream())
+        return events(text("received"), STOP)
+
+    async with running(serve(reply)) as (user, app, tui):
+        app.submit("/suggest")
+        app.session.set_name("named", own=True)
+        await write(user, tui, "original")
+        await until(user, started.is_set)
+        app.view.put_draft("later")
+        await user.press("ctrl+enter", "enter")
+        assert not closed.is_set()  # Follow-ups alone never interrupt.
+        app.view.put_draft("test")
+        await user.press("enter")
+        if partial:
+            # Even after the old double-tap window, with a newer follow-up.
+            app.view.put_draft("last")
+            await user.press("ctrl+enter")
+            await user.pause(0.6)
+            assert not closed.is_set()
+        await user.press("enter")
+        await until(user, lambda: closed.is_set() and not app.is_busy)
+        expected = ["original", "test", "later"] + (["last"] if partial else [])
+        assert [turn.prompt for turn in app.chat.turns] == expected
+        assert app.chat.turns[0].phase == Phase.STEERED
+        assert app.chat.turns[1].input == Prompt(prompt="test", steering=True)
+        assert not app.agent.queued and not app.view.draft
+        assert len(requests) == len(expected)
+        blocks = [b["text"] for m in requests[1]["messages"] for b in m["content"]]
+        assert blocks == (["original", "partway", "test"] if partial else ["original", "test"])
 
 
 async def test_queue_during_stream_and_resume(serve: Serve):

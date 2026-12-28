@@ -150,6 +150,8 @@ def _turn(index: int, turn: Turn, pictures: Callable[[Attachment], Node]) -> lis
         nodes.append(ui.col(_thoughts(turn), key=f"thoughts{index}", role="omp.assistant"))
 
     match turn.phase:
+        case Phase.STEERED:
+            ending = ui.text([span("Steered", "muted")], key="ending")
         case Phase.STOPPED:
             ending = ui.text([span("Stopped", "muted")], key="ending")
         case Phase.CUT_OFF:
@@ -158,7 +160,7 @@ def _turn(index: int, turn: Turn, pictures: Callable[[Attachment], Node]) -> lis
             ending = ui.text([span(error, "error")], key="ending")
         case _:
             ending = None
-    stopped = turn.phase == Phase.STOPPED
+    stopped = turn.phase in (Phase.STOPPED, Phase.STEERED)
 
     def reply(key: str, *parts: Node | None) -> Node:
         return ui.col(

@@ -403,7 +403,7 @@ class TurnView(Vertical):
             self._calls.append(CallView(call, stopped=False, unfolded=self.unfolded))
             await self.mount(self._calls[-1])
         for view in self._calls:
-            view.stopped = turn.phase == Phase.STOPPED
+            view.stopped = turn.phase in (Phase.STOPPED, Phase.STEERED)
             view.refold()
         if (ending := _ending(turn)) and not self._ended:
             self._ended = True
@@ -452,6 +452,8 @@ def _prompt(prompt: Prompt) -> Static:
 
 def _ending(turn: Turn) -> Static | None:
     match turn.phase:
+        case Phase.STEERED:
+            return Static(Content.styled("Steered", "dim"), classes="ending")
         case Phase.STOPPED:
             return Static(Content.styled("Stopped", "dim"), classes="ending")
         case Phase.CUT_OFF:

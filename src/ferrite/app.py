@@ -36,7 +36,8 @@ Drop or paste files to attach them · **^V** attach a copied file or picture · 
 
 **/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit
 
-While working: **Enter** steer · **Ctrl+Enter** or **Ctrl+Q** follow up afterwards · \
+While working: **Enter** queue a steer · **Enter on empty** send a pending steer now · \
+**Ctrl+Enter** or **Ctrl+Q** follow up afterwards · \
 **Alt+↑** or **Shift+↑** edit the last queued message
 
 **⇧⇥** next effort level · **⇧⏎** new line · **↑** earlier messages · **esc** stop a reply"""
@@ -365,6 +366,23 @@ class App:
             return True
         return self.submit(text)
 
+    def steer_now(self) -> None:
+        """Empty Enter delivers a pending steer without waiting for the reply.
+        Cancel only a model stream, never a tool or compaction."""
+        live = self.chat.live
+        if not self._work or not live or live.phase == Phase.CALLING or self.preparing:
+            return
+        index = self.agent.next_steer
+        if index is None:
+            return
+        # Esc would also recover the whole queue. Leave the other messages alone.
+        self._work.cancel()
+        self.chat.stop(steered=True)
+        prompt = self.agent.queued.pop(index).prompt
+        waiting = self.agent.waiting = prompt.model_copy(update={"steering": True})
+        self._start_work(lambda: self.agent.run(waiting))
+        self.view.changed()
+
     @property
     def queue_rows(self) -> list[Queued]:
         """Keep the newest few visible without pushing the chat off screen."""
@@ -452,6 +470,9 @@ class App:
 
     def _start_work(self, work: Callable[[], Awaitable[None]]) -> None:
         async def then_follow_up() -> None:
+            # Textual starts tasks eagerly. Set _work before a fast reply can
+            # finish and clear it, and let an interrupted stream unwind first.
+            await asyncio.sleep(0)
             await work()
             self._work = None
             self._settle()

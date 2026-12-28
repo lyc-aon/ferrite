@@ -79,6 +79,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | Key | |
 |---|---|
 | Enter | **Steer** the current task. The model gets the message at its next step, after the current reply and any tools it called. This does not stop a command or prevent an edit already underway. |
+| Enter with an empty composer | **Steer now.** While a steer is queued, press Enter at any time to interrupt the streaming reply and send the oldest pending steer. Follow-ups alone never interrupt. Running tools and compaction still finish first. |
 | Ctrl+Enter or Ctrl+Q | **Follow up** after the task finishes. |
 | Alt+↑ or Shift+↑ | Take the last queued message back into the composer, files included. Use Ctrl+Enter or Ctrl+Q to send it again as a follow-up. |
 | Esc | Stop the reply or command. Unsent messages become drafts, not new tasks. |

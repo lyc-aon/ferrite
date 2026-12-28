@@ -65,12 +65,17 @@ class Agent:
         self.waiting = input
         await self._drain()
 
+    @property
+    def next_steer(self) -> int | None:
+        """Index of the oldest pending steer, skipping follow-ups."""
+        return next((i for i, entry in enumerate(self.queued) if not entry.follow_up), None)
+
     def _next(self, *, take: bool = False) -> Input | None:
         """Steers go with tool results, follow-ups only after a final answer.
         A prompt already awaiting a reply or retry always goes first."""
         if isinstance(self.waiting, Prompt):
             return self.waiting
-        i = next((i for i, entry in enumerate(self.queued) if not entry.follow_up), None)
+        i = self.next_steer
         if i is None:
             if self.waiting == RESULTS or not self.queued:
                 return self.waiting
