@@ -38,7 +38,7 @@ def test_long_files_come_in_parts_without_gaps(tmp_path: Path):
         read(Read(path=str(file), offset=101), 500)
 
 
-def test_odd_files(tmp_path: Path):
+def test_odd_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     file = tmp_path / "a.txt"
     # One line longer than the room, and what is not text at all.
     file.write_text("é" * 1_000)
@@ -54,6 +54,8 @@ def test_odd_files(tmp_path: Path):
         read(Read(path="/dev/zero"), 500)
     (tmp_path / "sub").mkdir()
     assert read(Read(path=str(tmp_path)), 500).text == "a.txt  0 bytes\nsub/\n"
+    monkeypatch.chdir(tmp_path)
+    assert read(Read(path="."), 500).text == "a.txt  0 bytes\nsub/\n"
 
 
 async def test_what_goes_wrong_is_told_to_the_model():

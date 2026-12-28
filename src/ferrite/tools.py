@@ -326,7 +326,7 @@ def _locate(name: str) -> Path:
         raise FerriteError("the path is empty")
     path = Path(name)
     # `~name` is someone else's home; leave it alone.
-    return path.expanduser() if path.parts[0] == "~" else path
+    return path.expanduser() if path.parts[:1] == ("~",) else path
 
 
 def read(args: Read, room: int) -> Result:
