@@ -173,10 +173,14 @@ async def test_search_gives_what_it_found(
         ({"error": {"message": "No such tool"}}, "No such tool"),
         ({"result": None}, "unexpected"),
     ]
+    monkeypatch.setattr(web, "_PAUSE", 0)
+    before = len(asked)
     for failure, says in failures:
         reply = failure
         failed = await use("search", query="tea")
         assert failed.failed
         assert says in failed.text
         assert "Sign up" not in failed.text
+    # Only the limit is worth another try, and only one.
+    assert len(asked) - before == len(failures) + 1
     assert (await use("search", query=" ")).failed

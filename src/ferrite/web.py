@@ -1,5 +1,6 @@
 """Web pages as text, and finding them."""
 
+import asyncio
 import codecs
 import json
 import os
@@ -16,6 +17,8 @@ from ferrite.errors import FerriteError
 _SEARCH = "https://mcp.exa.ai/mcp"
 """Meant for programs, and free without a key up to a limit."""
 _RESULTS = 5
+_PAUSE = 2.0
+"""How long to wait before asking again, in seconds, if it was too often."""
 _MAX_PAGE = 5 * 1024 * 1024
 _TIMEOUT = 30.0
 _KEPT = 8
@@ -53,7 +56,7 @@ async def page(url: str, *, again: bool = False) -> str:
     return text
 
 
-async def search(query: str) -> str:
+async def search(query: str, *, again: bool = False) -> str:
     """What Exa finds, with excerpts. Empty if that is nothing."""
     if not query.strip():
         raise FerriteError("the query is empty")
@@ -75,6 +78,10 @@ async def search(query: str) -> str:
         raise FerriteError("unexpected answer from Exa") from error
     match answer:
         case {"result": {"_meta": {"ai.exa/rateLimited": True}}}:
+            if not again:
+                # That tends to be over in a moment.
+                await asyncio.sleep(_PAUSE)
+                return await search(query, again=True)
             raise FerriteError(
                 "Exa's free searches are used up. Try again in a moment. If that keeps failing, "
                 "tell the user that ferrite takes a key of their own from EXA_API_KEY."
