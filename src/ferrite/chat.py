@@ -560,10 +560,8 @@ class Chat:
             cut -= 1
 
         text = "".join(turn.written_out() for turn in self.turns[start:cut] if turn.is_usable)
-        if _size(text) < _MIN_COMPACT and not any(
-            isinstance(t.input, Prompt) and t.input.attachments and t.is_usable
-            for t in self.turns[start:cut]
-        ):
+        size = sum(turn.size for turn in self.turns[start:cut])
+        if size < _MIN_COMPACT:
             raise FerriteError("the chat is too short to compact yet")
 
         room = compact.note_tokens(model)
@@ -580,7 +578,9 @@ class Chat:
             )
             handoff = request_body(model.provider, request)
         earlier = self.compactions[-1].note if self.compactions else ""
-        return compact.Plan(model=model, until=cut, handoff=handoff, earlier=earlier, text=text)
+        return compact.Plan(
+            model=model, until=cut, handoff=handoff, earlier=earlier, text=text, size=size
+        )
 
     def compacted(self, note: str, until: int) -> None:
         """Puts `note` in place of the turns before `until`."""

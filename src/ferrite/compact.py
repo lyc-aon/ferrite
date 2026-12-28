@@ -45,6 +45,9 @@ Unanswered questions and what comes next.
 ## Details
 Every other fact, however small: names, numbers, dates, places, paths, commands, code, and what \
 the user said about themselves.
+## Pictures and documents
+Where each one is, and everything it shows: text, things, colors and layout. You will not see \
+them again unless you read the file again.
 
 Copy names, numbers and code exactly. Where something changed, give the latest state. Keep \
 everything from an earlier note that still holds. Only record what was said: add no advice, and \
@@ -66,9 +69,11 @@ class Plan:
     """The note that already stands in for what came before `text`, if any."""
     text: str
     """What to replace, written out."""
+    size: int
+    """How much room that takes in the chat, with pictures and documents, in bytes."""
 
     async def write_note(self, backends: Backends) -> str:
-        replaced = len(self.text) + len(self.earlier)
+        replaced = self.size + len(self.earlier)
         if self.handoff is not None:
             try:
                 note = await self._ask(backends, self.handoff)

@@ -15,6 +15,7 @@ def plan(text: str) -> Plan:
         handoff={"messages": [{"role": "user", "content": [{"text": "handoff"}]}]},
         earlier="earlier note",
         text=text,
+        size=len(text),
     )
 
 

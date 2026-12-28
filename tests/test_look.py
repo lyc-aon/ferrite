@@ -148,3 +148,26 @@ async def test_the_user_sees_it_too(serve: Serve, tmp_path: Path):
         await write(user, tui, "go")
         await until(user, lambda: not app.is_busy and bool(tui.query(".output")))
         assert "▀" in str(tui.query_one(".output", Static).render())
+
+
+async def test_a_chat_of_pictures_can_be_compacted(serve: Serve, tmp_path: Path):
+    picture = tmp_path / "a.png"
+    Image.new("RGB", (40, 20), "teal").save(picture)
+    chat = await looked(picture)
+    chat.ask(RESULTS)
+    chat.receive(Answer("Teal."))
+    chat.receive(Done(3_000, 1))
+    # Longer than all that was said, but not than what the picture takes.
+    note = f"{picture} shows teal. " * 20
+    asked: list[Json] = []
+
+    def answer(body: Json) -> str:
+        asked.append(body)
+        return events(text(note), STOP)
+
+    plan = chat.plan_compaction()
+    chat.compacted(await plan.write_note(serve(answer)), plan.until)
+    assert "image" in json.dumps(asked[0])
+    assert len(asked) == 1
+    assert chat.used < 3_000
+    assert '"image"' not in json.dumps(anthropic.messages(chat.items()))
