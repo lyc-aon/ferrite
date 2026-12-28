@@ -71,6 +71,8 @@ class Prompt(BaseModel, frozen=True):
 
     prompt: str
     attachments: tuple[Attachment, ...] = ()
+    steering: bool = False
+    """Delivered alongside tool results, continuing the same task."""
     label: str = ""
     """Set if ferrite wrote the prompt: what the user sees in place of it."""
 
@@ -83,6 +85,10 @@ RESULTS: Literal["results"] = "results"
 """A turn that replies to the output of the calls in the turn before."""
 
 type Input = Prompt | Literal["results"]
+
+
+def _continues(input: Input) -> bool:
+    return not isinstance(input, Prompt) or input.steering
 
 
 class Phase(StrEnum):
@@ -353,7 +359,7 @@ class Chat:
         # Tool output is counted already.
         max_tokens = self._reply_budget(model, input)
         # A task goes on with the effort picked for its prompt.
-        picked = self.turns[-1].picked if input == RESULTS and self.turns else None
+        picked = self.turns[-1].picked if _continues(input) and self.turns else None
         self.turns.append(Turn(input=input, model=(model.provider, model.id), picked=picked))
         items = self.items()
         system = self.instructions
@@ -457,7 +463,7 @@ class Chat:
                 items.append(UserText(last.request))
         turns = self.turns[first:end]
         # Earlier reasoning only matters within the task at hand.
-        task = max((i for i, turn in enumerate(turns) if turn.prompt is not None), default=0)
+        task = max((i for i, turn in enumerate(turns) if not _continues(turn.input)), default=0)
         shown = self._shown(turns) if include_files else set[str]()
         for index, turn in enumerate(turns):
             if isinstance(turn.input, Prompt) and (turn.is_usable or turn.is_live):
@@ -593,14 +599,15 @@ class Chat:
         """Puts `note` in place of the turns before `until`."""
         before, old_size = self.used, sum(map(_item_size, self.items()))
         request = None
-        if until < len(self.turns) and self.turns[until].input == RESULTS:
-            prompts = (
-                turn.input.summary
-                for turn in reversed(self.turns[:until])
-                if isinstance(turn.input, Prompt)
-            )
-            prompt = next(prompts, None)
-            request = prompt and _REQUEST_INTRO + prompt
+        if until < len(self.turns) and _continues(self.turns[until].input):
+            prompts: list[str] = []
+            for turn in reversed(self.turns[:until]):
+                if isinstance(turn.input, Prompt):
+                    prompts.append(turn.input.summary)
+                    if not turn.input.steering:
+                        break
+            if prompts:
+                request = _REQUEST_INTRO + "\n\n".join(reversed(prompts))
         compaction = Compaction(
             at=len(self.turns),
             message=_NOTE_INTRO + note,

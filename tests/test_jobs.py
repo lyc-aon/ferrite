@@ -11,7 +11,7 @@ from test_edits import use
 from test_tools import is_running
 from test_tui import running, until, write
 
-from ferrite.agent import Agent
+from ferrite.agent import Agent, Queued
 from ferrite.chat import Chat, Phase, Prompt
 from ferrite.jobs import Jobs
 from ferrite.models import Json
@@ -92,6 +92,7 @@ async def test_a_busy_model_hears_of_it_with_the_next_result(serve: Serve):
                 quick = {"command": "sleep 0.7; echo built", "background": True}
                 return events(*call("a", "bash", quick), STOP)
             case 2:
+                agent.queued.append(Queued(Prompt(prompt="one more thing")))
                 return events(*call("b", "bash", {"command": "sleep 1; echo mine"}), STOP)
             case _:
                 return events(text("ok"), STOP)
@@ -99,7 +100,9 @@ async def test_a_busy_model_hears_of_it_with_the_next_result(serve: Serve):
     chat = Chat(model=make_model())
     agent = Agent(serve(answer), chat)
     await agent.run(Prompt(prompt="go"))
-    result = bodies[2]["messages"][-1]["content"][-1]["content"]
+    block, steer = bodies[2]["messages"][-1]["content"]
+    assert steer["text"] == "one more thing"
+    result = block["content"]
     assert result.startswith("mine\n")
     assert "built\n[job 1: done]" in result
     assert agent.jobs.news() is None

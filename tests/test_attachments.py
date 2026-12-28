@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pytest
-from conftest import STOP, Serve, events, make_model, text, usage
+from conftest import STOP, Serve, call, events, make_model, text, usage
 from PIL import Image
 from test_tui import running, until, write
 from textual import events as tui_events
@@ -154,6 +154,38 @@ async def test_attach_remove_and_send_without_a_caption(serve: Serve, tmp_path: 
         await until(user, lambda: bool(app.attachments))
         await write(user, tui, "/new")
         assert not app.attachments
+
+
+async def test_recover_separate_drafts_and_files_on_stop(serve: Serve, tmp_path: Path):
+    slow = {"command": "sleep 30"}
+    backends = serve(lambda _: events(*call("c", "bash", slow), STOP))
+    file = tmp_path / "example.txt"
+    file.write_text("original")
+    async with running(backends) as (user, app, tui):
+        await write(user, tui, "go")
+        await until(user, lambda: bool(app.chat.pending_calls))
+        assert app.paste(str(file))
+        await until(user, lambda: not app.preparing)
+        await user.press("enter")  # No caption.
+        assert app.agent.queued[0].preview == file.name
+        assert not app.attachments
+        file.write_text("replacement")
+        await user.press("shift+up")
+        assert app.attachments[0].text == "original"
+        await write(user, tui, "with file")
+        app.view.put_draft("afterwards")
+        await user.press("ctrl+q")
+        app.view.put_draft("draft")
+        await user.press("escape")
+        assert app.view.draft == "draft" and not app.attachments
+        assert not app.agent.queued and not app.is_busy
+        await user.press("alt+up")
+        assert app.view.draft == "with file" and app.attachments[0].text == "original"
+        await user.press("alt+up")
+        assert app.view.draft == "afterwards" and not app.attachments
+        await user.press("alt+up")
+        assert app.view.draft == "draft" and not app.attachments
+        assert len(app.chat.turns) == 1
 
 
 def test_only_full_paths_of_files_count_as_dropped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

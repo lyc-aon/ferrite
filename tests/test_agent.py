@@ -8,7 +8,7 @@ import httpx
 import pytest
 from conftest import STOP, TOO_LONG, Serve, call, events, make_model, text, thinking, usage
 
-from ferrite.agent import Agent
+from ferrite.agent import Agent, Queued
 from ferrite.chat import Chat, Failed, Phase, Prompt
 from ferrite.models import Effort, Json, Output
 
@@ -58,6 +58,67 @@ async def test_automatic_effort_is_picked_once_per_task(serve: Serve):
     assert [turn.picked for turn in chat.turns] == [Effort.LOW, Effort.LOW]
 
 
+async def test_steering_continues_the_task_before_follow_ups(serve: Serve):
+    requests: list[Json] = []
+    ratings = 0
+
+    def answer(body: Json) -> str:
+        nonlocal ratings
+        if body["max_tokens"] == 8:
+            ratings += 1
+            return events(text("low"), STOP)
+        requests.append(body)
+        if len(requests) == 1:
+            for message, later in [("later", True), ("one", False), ("two", False), ("last", True)]:
+                agent.queued.append(Queued(Prompt(prompt=message), follow_up=later))
+            return events(thinking("why"), *call("a", "bash", {"command": "echo a"}), STOP)
+        if len(requests) in (2, 3):
+            return events(*call(str(len(requests)), "bash", {"command": "echo b"}), STOP)
+        return events(text("done"), STOP)
+
+    model = make_model(efforts=(Effort.OFF, Effort.LOW, Effort.HIGH))
+    chat = Chat(model=model, wanted=Effort.AUTO)
+    agent = Agent(serve(answer), chat)
+    await agent.run(Prompt(prompt="go"))
+    assert [turn.prompt for turn in chat.turns] == ["go", "one", "two", None, "later", "last"]
+    assert ratings == 3  # Not for steering or results.
+    assert requests[1]["messages"][-2]["content"][0]["thinking"] == "why"
+    for body, steer in zip(requests[1:3], ["one", "two"], strict=True):
+        result, instruction = body["messages"][-1]["content"]
+        assert result["type"] == "tool_result"
+        assert instruction == {"type": "text", "text": steer}
+    assert last(requests[3])["type"] == "tool_result"
+    assert not agent.queued
+
+
+async def test_failure_returns_the_queue_instead_of_running_it(serve: Serve):
+    def fail(_: Json) -> httpx.Response:
+        agent.queued.append(Queued(Prompt(prompt="first")))
+        agent.queued.append(Queued(Prompt(prompt="second"), follow_up=True))
+        return httpx.Response(400, json={"error": {"message": "bad request"}})
+
+    agent = Agent(serve(fail), Chat(model=make_model()))
+    await agent.run(Prompt(prompt="go"))
+    assert [p.prompt for p in agent.stop()] == ["first", "second"]
+    assert not agent.queued
+
+
+async def test_a_truncated_reply_does_not_start_a_follow_up(serve: Serve):
+    later = Prompt(prompt="once that works, commit")
+
+    def answer(_: Json) -> str:
+        assert len(agent.chat.turns) == 1
+        agent.queued.append(Queued(later, follow_up=True))
+        start, limit = usage(10, 5)
+        limit["delta"]["stop_reason"] = "max_tokens"
+        return events(start, text("incomplete"), limit, STOP)
+
+    agent = Agent(serve(answer), Chat(model=make_model()))
+    await agent.run(Prompt(prompt="go"))
+    assert agent.chat.turns[-1].phase == Phase.CUT_OFF
+    assert agent.stop() == [later]
+
+
 async def test_a_chat_that_no_longer_fits_is_compacted_and_sent_again(serve: Serve):
     refused = False
 
@@ -99,7 +160,7 @@ async def test_a_message_that_can_never_fit_comes_back(serve: Serve):
     assert problems
     assert "Could not compact" in problems[0]
     assert chat.live is None
-    assert agent.stop() == "does not fit"
+    assert agent.stop() == [Prompt(prompt="does not fit")]
 
 
 async def test_a_prompt_left_during_a_compaction_is_sent_afterwards(serve: Serve):
@@ -109,7 +170,8 @@ async def test_a_prompt_left_during_a_compaction_is_sent_afterwards(serve: Serve
     def answer(body: Json) -> str:
         asked = last(body)["text"]
         if "note" in asked:
-            agent.waiting = Prompt(prompt="meanwhile")
+            agent.queued.append(Queued(Prompt(prompt="after"), follow_up=True))
+            agent.queued.append(Queued(Prompt(prompt="meanwhile")))
             noted.set()
             return events(text("the note"), STOP)
         return events(*usage(5_000), text("x" * 6_000), STOP)
@@ -119,7 +181,7 @@ async def test_a_prompt_left_during_a_compaction_is_sent_afterwards(serve: Serve
         await agent.run(Prompt(prompt="hello"))
     await agent.compact(chat.plan_compaction())
     assert noted.is_set()
-    assert chat.turns[-1].prompt == "meanwhile"
+    assert [turn.prompt for turn in chat.turns[-2:]] == ["meanwhile", "after"]
     assert chat.turns[-1].phase == Phase.DONE
     assert not agent.compacting
 
@@ -136,7 +198,7 @@ async def test_cancelling_stops_the_command_too(serve: Serve, tmp_path: Path):
         await asyncio.sleep(0.01)
         assert time.monotonic() - began < 5
     task.cancel()
-    assert agent.stop() is None
+    assert not agent.stop()
     assert chat.turns[-1].phase == Phase.STOPPED
     result = chat.turns[-1].calls[0].output
     assert result == Output(

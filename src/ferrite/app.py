@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ferrite import clipboard, naming, sessions, store, suggest
-from ferrite.agent import Agent
+from ferrite.agent import Agent, Queued
 from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
 from ferrite.backends.responses import USAGE_URL
@@ -35,6 +35,9 @@ Drop or paste files to attach them · **^V** attach a copied file or picture · 
 **/compact** shorten a long one · **/jobs** what runs in the background
 
 **/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit
+
+While working: **Enter** steer · **Ctrl+Enter** or **Ctrl+Q** follow up afterwards · \
+**Alt+↑** or **Shift+↑** edit the last queued message
 
 **⇧⇥** next effort level · **⇧⏎** new line · **↑** earlier messages · **esc** stop a reply"""
 
@@ -88,6 +91,8 @@ class App:
         """Shown above the composer until the next message, as Markdown."""
         self.session = sessions.Session()
         self.attachments: tuple[Attachment, ...] = ()
+        self._drafts: list[Prompt] = []
+        """Unsent messages recovered on stop. Never delivered automatically."""
         self._before_attach: str | None = None
         self._incoming: list[tuple[list[str] | None, Callable[[], bool]]] = []
         """Files to add, or `None` for what is on the clipboard, with what to
@@ -344,23 +349,49 @@ class App:
         return True
 
     def can_send(self, text: str) -> bool:
-        """During a reply a message has to wait. One can be left during a
-        compaction, which goes out afterwards."""
+        """Never accidentally queue a slash command as a message to the model."""
         if self._login:
             return text.strip() in ("/quit", "/exit")
         if self.preparing or not (text.strip() or self.attachments):
             return False
-        if self.agent.compacting:
-            return self.agent.waiting is None and not text.lstrip().startswith("/")
-        return not self.is_busy
+        command = text.lstrip().partition(" ")[0]
+        return not self.is_busy or not command.startswith("/") or "/" in command[1:]
 
-    def send(self, text: str) -> bool:
+    def send(self, text: str, *, follow_up: bool = False) -> bool:
         """Submits what the user wrote, if `can_send`. Returns `False` to quit."""
-        if self.agent.compacting:
-            self.agent.waiting = self._prompt(text.strip())
+        if self.is_busy:
+            self.agent.queued.append(Queued(self._prompt(text.strip()), follow_up))
             self.view.changed()
             return True
         return self.submit(text)
+
+    @property
+    def queue_rows(self) -> list[Queued]:
+        """Keep the newest few visible without pushing the chat off screen."""
+        return self.agent.queued[-3:]
+
+    @property
+    def drafts_label(self) -> str:
+        count = len(self._drafts)
+        if not count:
+            return ""
+        return f"{count} unsent" + ("" if self.agent.queued else " · Alt+↑ to edit")
+
+    def dequeue(self) -> None:
+        """Edit the last queued message, keeping any draft and its files separate."""
+        if self.preparing or self._before_attach is not None or self._login:
+            return
+        if self.agent.queued:
+            prompt = self.agent.queued.pop().prompt
+        elif self._drafts:
+            prompt = self._drafts.pop()
+        else:
+            return
+        if self.view.draft or self.attachments:
+            self._drafts.insert(0, self._prompt(self.view.draft))
+        self.attachments = prompt.attachments
+        self.view.put_draft(prompt.prompt)
+        self.view.changed()
 
     def interrupt(self) -> bool:
         """Stops what is going on. Returns whether anything was."""
@@ -386,14 +417,11 @@ class App:
         self._settle()
 
     def _settle(self) -> None:
-        """Once the agent has ended, by itself or not: gives back what it did
-        not send. The history has it too."""
-        waiting = self.agent.waiting
-        unsent = self.agent.stop()
-        if unsent is not None and not self.view.draft and not self.attachments:
-            if isinstance(waiting, Prompt):
-                self.attachments = waiting.attachments
-            self.view.put_draft(unsent)
+        """Keep unsent messages for editing, without overwriting a newer draft."""
+        if unsent := self.agent.stop():
+            self._drafts.extend(reversed(unsent))
+            if not self.view.draft and not self.attachments:
+                self.dequeue()
 
     def _on_event(self, event: Event | None) -> None:
         if event is None:
@@ -650,6 +678,7 @@ class App:
         self._stop_preparing()
         self.stop()
         self.agent.end()
+        self._drafts.clear()
         self.attachments = ()
         self.save()
         self._drop_suggestion()
@@ -734,8 +763,8 @@ class App:
                 # A mistake in ferrite. The chat should survive it.
                 if task is self._work:
                     self._work = None
-                self.chat.fail(f"ferrite failed: {error!r}")
-                self.agent.stop()
+                    self.chat.fail(f"ferrite failed: {error!r}")
+                    self._settle()
                 self.notice = f"ferrite failed: {error!r}"
             self.view.changed()
 

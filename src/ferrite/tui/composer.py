@@ -38,9 +38,9 @@ class Composer(TextArea):
 
     def suggest(self, guess: str | None) -> None:
         """Offers a guess at the message while the field is empty."""
-        if guess != self._guess:
-            self._guess = guess
-            self.placeholder = f"{guess}  ⇥" if guess else "Message"
+        self._guess = guess
+        hint = "Enter to steer · Ctrl+Enter to follow up" if self._core.is_busy else "Message"
+        self.placeholder = f"{guess}  ⇥" if guess else hint
 
     def take(self) -> str:
         """Empties the field and returns the message, remembering it."""
@@ -55,6 +55,8 @@ class Composer(TextArea):
         match event.key:
             case "enter":
                 self.post_message(self.Sent())
+            case "alt+up" | "shift+up" if self._core.agent.queued or self._core.drafts_label:
+                self._core.dequeue()
             case "shift+enter" | "alt+enter" | "ctrl+j":
                 self.insert("\n")
             case "ctrl+d" if not self.text:

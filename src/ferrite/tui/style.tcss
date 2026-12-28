@@ -87,6 +87,14 @@ Markdown MarkdownHeader, Markdown MarkdownFence, Markdown MarkdownTable {
     height: auto;
 }
 
+#queue {
+    display: none;
+    height: auto;
+    padding: 0 2;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
 #status {
     height: 1;
     padding: 0 2;

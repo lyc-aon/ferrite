@@ -2,10 +2,11 @@
 
 from collections.abc import Callable
 from contextlib import aclosing
+from dataclasses import dataclass
 
 from ferrite import tools
 from ferrite.backends import Backends
-from ferrite.chat import RESULTS, Chat, Input, Prompt
+from ferrite.chat import RESULTS, Chat, Input, Phase, Prompt
 from ferrite.compact import Plan
 from ferrite.errors import FerriteError, TooLongError
 from ferrite.jobs import Jobs
@@ -15,6 +16,20 @@ from ferrite.python import Python
 
 def _ignore(_: object) -> None:
     pass
+
+
+@dataclass(frozen=True)
+class Queued:
+    prompt: Prompt
+    follow_up: bool = False
+
+    @property
+    def preview(self) -> str:
+        files = [f.name for f in self.prompt.attachments]
+        text = self.prompt.prompt
+        # A single line in the dock, even for a very large paste.
+        line = " ".join(text[:256].split()) + ("…" if len(text) > 256 else "")
+        return " · ".join(filter(None, [*files, line]))
 
 
 class Agent:
@@ -34,7 +49,9 @@ class Agent:
         self.jobs = Jobs(on_job_end)
         self.python = Python()
         self.waiting: Input | None = None
-        """What to send next. A prompt can be left here during a compaction."""
+        """Input already committed to the next request, including retries."""
+        self.queued: list[Queued] = []
+        """In submission order, so the last one is always the one to edit."""
         self.compacting = False
         self._backends = backends
         self._on_event = on_event
@@ -46,12 +63,36 @@ class Agent:
         """Replies to `input`, using tools as needed. The chat gets compacted
         when it is nearly full."""
         self.waiting = input
+        await self._drain()
+
+    def _next(self, *, take: bool = False) -> Input | None:
+        """Steers go with tool results, follow-ups only after a final answer.
+        A prompt already awaiting a reply or retry always goes first."""
+        if isinstance(self.waiting, Prompt):
+            return self.waiting
+        i = next((i for i, entry in enumerate(self.queued) if not entry.follow_up), None)
+        if i is None:
+            if self.waiting == RESULTS or not self.queued:
+                return self.waiting
+            i = 0
+        prompt = self.queued[i].prompt
+        if take:
+            self.queued.pop(i)
+        if self.waiting == RESULTS:
+            return prompt.model_copy(update={"steering": True})
+        return prompt
+
+    async def _drain(self) -> None:
         # The last message no longer fit, and is being sent again.
         resent = False
-        while self.waiting is not None:
+        while (input := self._next()) is not None:
             if not resent:
-                await self._make_room(self.waiting)
-            input, self.waiting = self.waiting, None
+                await self._make_room(input)
+            # The user can add or take back messages during compaction.
+            input = self._next(take=True)
+            if input is None:
+                return
+            self.waiting = None
             try:
                 await self._reply(input)
             except TooLongError as error:
@@ -69,26 +110,31 @@ class Agent:
                 self._fail(error)
                 return
             resent = False
+            if self.chat.turns[-1].phase == Phase.CUT_OFF:
+                # The task did not finish. Give back the queue as on failure.
+                return
             if self.chat.pending_calls:
                 await self._call_tools()
                 self.waiting = RESULTS
-            else:
+            elif not self.queued:
                 # Now rather than when the user is waiting for a reply.
                 await self._make_room(RESULTS)
 
     async def compact(self, plan: Plan) -> None:
-        """Compacts the chat, then replies to a prompt left in the meantime."""
+        """Compacts the chat, then replies to messages left in the meantime."""
         await self._compact(plan)
-        if self.waiting is not None:
-            await self.run(self.waiting)
+        await self._drain()
 
-    def stop(self) -> str | None:
-        """Tidies up after being cancelled. Returns a prompt that was not sent."""
+    def stop(self) -> list[Prompt]:
+        """Returns unsent user messages, oldest first, with their original files."""
         self.chat.stop()
         self.compacting = False
-        unsent, self.waiting = self.waiting, None
-        # What ferrite wrote itself is nothing to give back.
-        return unsent.prompt if isinstance(unsent, Prompt) and not unsent.label else None
+        waiting, self.waiting = self.waiting, None
+        unsent = [entry.prompt for entry in self.queued]
+        self.queued.clear()
+        if isinstance(waiting, Prompt) and not waiting.label:
+            unsent.insert(0, waiting)
+        return unsent
 
     def end(self) -> None:
         """Ends what the tools have left running, for good."""

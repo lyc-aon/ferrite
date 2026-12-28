@@ -213,15 +213,58 @@ async def test_stopping_and_quitting(serve: Serve):
     async with running(backends) as (user, app, tui):
         await write(user, tui, "go")
         await until(user, lambda: bool(app.chat.pending_calls))
-        # It stays put while the reply is on its way.
+        # A pending steer comes back on stop.
         await write(user, tui, "next")
-        assert app.view.draft == "next"
+        assert not app.view.draft
+        assert app.agent.queued[0].prompt.prompt == "next"
         await user.press("escape")
+        assert app.view.draft == "next"
         assert app.chat.turns[-1].phase == Phase.STOPPED
         await user.press("ctrl+c")
         assert app.view.draft == ""
         await user.press("ctrl+c")
         await until(user, lambda: not tui.is_running)
+
+
+async def test_queue_during_stream_and_resume(serve: Serve):
+    finish = asyncio.Event()
+
+    async def stream() -> AsyncGenerator[bytes]:
+        yield events(text("Working.")).encode()
+        await finish.wait()
+        yield events(*call("c", "bash", {"command": "echo ok"}), STOP).encode()
+
+    def reply(body: Json) -> httpx.Response | str:
+        if body["messages"][-1]["content"][-1].get("text") == "go":
+            return httpx.Response(200, content=stream())
+        return answer(body)
+
+    async with running(serve(reply)) as (user, app, tui):
+        app.submit("/suggest")
+        app.session.set_name("named", own=True)
+        await write(user, tui, "go")
+        await until(user, lambda: bool(app.chat.live and app.chat.live.answer))
+        app.view.put_draft("later")
+        await user.press("ctrl+q")
+        assert app.agent.queued[-1].follow_up
+        await user.press("alt+up")
+        assert app.view.draft == "later" and not app.agent.queued
+        await user.press("ctrl+enter")
+        await write(user, tui, "instead")
+        await until(user, lambda: tui.query_one("#queue").display)
+        assert [entry.follow_up for entry in app.agent.queued] == [True, False]
+        assert len(app.chat.turns) == 1
+        app.view.put_draft("still typing")
+        finish.set()
+        await until(user, lambda: not app.is_busy and not tui.query_one("#queue").display)
+        assert app.view.draft == "still typing"
+        assert [t.prompt for t in app.chat.turns] == ["go", "instead", "later"]
+        path = app.session.path
+        assert path is not None
+        app.submit("/new")
+        app.open_chat(path)
+        assert [t.prompt for t in app.chat.turns] == ["go", "instead", "later"]
+        assert app.chat.turns[1].input == Prompt(prompt="instead", steering=True)
 
 
 async def test_earlier_chats(serve: Serve):
@@ -270,8 +313,10 @@ async def test_commands(serve: Serve):
         # A path is a message.
         app.submit("/etc/hosts is what?")
         assert app.is_busy
-        # Nor may a second Enter send twice.
-        assert not app.can_send("again")
+        # A second Enter on an empty draft does nothing; commands stay local.
+        assert not app.can_send("")
+        assert not app.can_send("/new")
+        assert app.can_send("again")
         app.stop()
         assert app.view.draft == "/etc/hosts is what?"
 

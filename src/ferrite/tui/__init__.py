@@ -42,6 +42,8 @@ class Tui(textual.app.App[None]):
         # Also where a field would take it for copying.
         Binding("ctrl+c", "cancel", priority=True),
         Binding("ctrl+t", "attach", priority=True),
+        # Textual normally quits on Ctrl+Q.
+        Binding("ctrl+q,ctrl+enter", "follow_up", priority=True),
     ]
 
     more_help = (
@@ -67,6 +69,7 @@ class Tui(textual.app.App[None]):
             yield Transcript()
             yield Static(id="welcome")
             with Vertical(id="dock"):
+                yield Static(id="queue")
                 yield Static(id="status")
                 yield Markdown(id="notice", open_links=False)
                 yield ContextLine()
@@ -148,8 +151,16 @@ class Tui(textual.app.App[None]):
 
     @on(Composer.Sent)
     def _send(self) -> None:
-        """During a reply the message stays put, ready to send afterwards."""
-        if self._core.can_send(self._composer.text) and not self._core.send(self._composer.take()):
+        self._send_draft(follow_up=False)
+
+    def action_follow_up(self) -> None:
+        if self.screen is self.screen_stack[0]:
+            self._send_draft(follow_up=True)
+
+    def _send_draft(self, *, follow_up: bool) -> None:
+        if self._core.can_send(self._composer.text) and not self._core.send(
+            self._composer.take(), follow_up=follow_up
+        ):
             self.exit()
 
     @on(Composer.Quit)
@@ -238,6 +249,7 @@ class Tui(textual.app.App[None]):
         await transcript.show(app)
         page.query_one("#welcome").display = transcript.is_empty
         transcript.display = not transcript.is_empty
+        self._show_queue(page.query_one("#queue", Static))
         self._show_status(page.query_one("#status", Static))
         if app.notice != self._notice:
             self._notice = app.notice
@@ -277,6 +289,24 @@ class Tui(textual.app.App[None]):
         if isinstance(self.screen, ModelDialog) and self.screen.is_mounted:
             self.screen.show()
         self._set_title(without_icon(app.title))
+
+    def _show_queue(self, queue: Static) -> None:
+        app = self._core
+        messages = app.queue_rows
+        queue.display = bool(messages or app.drafts_label)
+        if not queue.display:
+            return
+        rows: list[Content] = []
+        if app.drafts_label:
+            rows.append(Content(app.drafts_label).stylize("dim"))
+        if earlier := len(app.agent.queued) - len(messages):
+            rows.append(Content(f"+{earlier} earlier").stylize("dim"))
+        for entry in messages:
+            label = "Follow-up" if entry.follow_up else "Steering"
+            rows.append(Content.assemble((f"{label}  ", "$secondary"), entry.preview))
+        if messages:
+            rows.append(Content("└ Alt+↑ to edit the last message").stylize("dim"))
+        queue.update(Content("\n").join(rows))
 
     def _show_status(self, line: Static) -> None:
         """What is going on, and for how long."""

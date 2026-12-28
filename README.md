@@ -74,7 +74,16 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
 
-Esc stops a reply or a command.
+### While ferrite works
+
+| Key | |
+|---|---|
+| Enter | **Steer** the current task. The model gets the message at its next step, after the current reply and any tools it called. This does not stop a command or prevent an edit already underway. |
+| Ctrl+Enter or Ctrl+Q | **Follow up** after the task finishes. |
+| Alt+↑ or Shift+↑ | Take the last queued message back into the composer, files included. Use Ctrl+Enter or Ctrl+Q to send it again as a follow-up. |
+| Esc | Stop the reply or command. Unsent messages become drafts, not new tasks. |
+
+Pending messages appear above **Working**. Steers go first, then follow-ups, one at a time in each group. In Tern the arrow means steer, the clock means follow up, and **Edit** takes back the last message. If you were still typing, your draft is kept too. Use Alt+↑ to cycle through unsent drafts once the queue is empty. Only delivered messages go into the saved chat.
 
 Outside Tern, the chat works with keys and the mouse:
 

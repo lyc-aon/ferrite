@@ -169,6 +169,10 @@ class Window:
                 composer.insert(app.suggestion)
             case "enter":
                 return self._send_draft()
+            case "ctrl+enter" | "ctrl+q":
+                return self._send_draft(follow_up=True)
+            case "alt+up" | "shift+up":
+                app.dequeue()
             case "paste" if app.paste(key.text or ""):
                 pass
             case "ctrl+v":
@@ -212,12 +216,11 @@ class Window:
                 return name in ("escape", "ctrl+c")
         return True
 
-    def _send_draft(self) -> bool:
-        """During a reply it stays put, ready to send afterwards. Returns
-        `False` to quit."""
+    def _send_draft(self, *, follow_up: bool = False) -> bool:
+        """Returns `False` to quit."""
         if not self._app.can_send(self._composer.text):
             return True
-        return self._app.send(self._composer.take())
+        return self._app.send(self._composer.take(), follow_up=follow_up)
 
     def _send(self, text: str) -> None:
         if not self._app.can_send(text):
@@ -355,6 +358,17 @@ class Window:
         """The working line, a notice if there is one, and the composer."""
         app = self._app
         above: list[Node] = []
+        if app.drafts_label:
+            above.append(
+                ui.text(
+                    app.drafts_label,
+                    key="drafts",
+                    tone="muted",
+                    on_click=None if app.agent.queued else lambda _: app.dequeue(),
+                )
+            )
+        if app.agent.queued:
+            above.append(_queue(app))
         if app.agent.compacting:
             key = f"compacting{len(app.chat.compactions)}"
             above.append(_working(key, "Compacting the chat"))
@@ -375,10 +389,10 @@ class Window:
             self._composer.text,
             key="editor",
             cursor=self._composer.cursor,
-            placeholder="Message",
+            placeholder="Enter to steer · Ctrl+Enter to follow up" if app.is_busy else "Message",
             ghost=f"{app.suggestion}  ⇥" if app.suggestion else "",
             max_lines=12,
-            sendable=not (app.is_busy or app.preparing),
+            sendable=not app.preparing,
             grow=1,
             on_edit=self._composer.edit,
             on_undo=lambda _: self._composer.undo(),
@@ -513,6 +527,43 @@ class Window:
             transparent=True,
             grow=1,
         )
+
+
+def _queue(app: App) -> Node:
+    """Pending messages, not part of the transcript until the model takes them."""
+    rows: list[Node] = []
+    messages = app.queue_rows
+    if earlier := len(app.agent.queued) - len(messages):
+        rows.append(ui.text(f"+{earlier} earlier", key="earlier", tone="muted"))
+    edit = ui.row(
+        ui.kbd("alt", "up"),
+        ui.text("Edit"),
+        key="edit",
+        role="omp.queue.edit",
+        gap="xs",
+        align="center",
+        title="Edit last queued message  ⌥↑",
+        on_click=lambda _: app.dequeue(),
+    )
+    for index, entry in enumerate(messages):
+        kind = "follow-up" if entry.follow_up else "steering"
+        rows.append(
+            ui.row(
+                ui.icon(
+                    "clock" if entry.follow_up else "send",
+                    key="icon",
+                    role=f"omp.queue.icon.{kind}",
+                ),
+                ui.text(entry.preview, key="text", wrap="none", truncate="end", grow=1),
+                edit if index == len(messages) - 1 else None,
+                key=f"item{index}",
+                role="omp.queue.item",
+                gap="sm",
+                align="center",
+                title="Follow up after this task" if entry.follow_up else "Steer at the next step",
+            )
+        )
+    return ui.col(*rows, key="queue", role="omp.queue", gap="xs")
 
 
 def _working(key: str, label: str) -> Node:
