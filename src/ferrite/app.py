@@ -32,7 +32,7 @@ Drop or paste files to attach them · **^V** attach a copied file or picture · 
 **/attach PATH** type a path · **/detach N** remove one · **/detach** clear files
 
 **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
-**/compact** shorten a long one
+**/compact** shorten a long one · **/jobs** what runs in the background
 
 **/effort** how hard to think · **/suggest** suggestions on or off · **/quit** exit
 
@@ -93,7 +93,13 @@ class App:
         """Files to add, or `None` for what is on the clipboard, with what to
         do if that has none. It returns whether it did anything."""
         self._preparing: asyncio.Task[None] | None = None
-        self.agent = Agent(backends, chat, on_event=self._on_event, on_problem=self._tell)
+        self.agent = Agent(
+            backends,
+            chat,
+            on_event=self._on_event,
+            on_problem=self._tell,
+            on_job_end=self._job_ended,
+        )
         self.view: View
         self._backends = backends
         self._settings = settings
@@ -130,6 +136,7 @@ class App:
         if self._login:
             self._login.cancel()
         self.stop()
+        self.agent.jobs.clear()
         self.save()
         self.session.close()
 
@@ -168,6 +175,12 @@ class App:
     @property
     def uses_plan(self) -> bool:
         return self.chat.model is not None and self.chat.model.provider == Provider.CHATGPT
+
+    @property
+    def jobs_label(self) -> str:
+        """How many commands run in the background."""
+        count = len(self.agent.jobs.running)
+        return f"{count} job{'s' if count > 1 else ''}" if count else ""
 
     @property
     def suggestion(self) -> str | None:
@@ -306,6 +319,8 @@ class App:
                 self.view.show_chats()
             case "/compact", "":
                 self._compact()
+            case "/jobs", what:
+                self.show_jobs(what)
             case "/suggest", "":
                 self._toggle_suggestions()
             case "/model", "":
@@ -413,11 +428,46 @@ class App:
             self._work = None
             self._settle()
             self.save()
+            if self._pass_on_news():
+                return
             # Uses the pause after a reply.
             self._suggest()
             self._name()
 
         self._work = self._spawn(then_follow_up())
+
+    # Jobs
+
+    def _job_ended(self) -> None:
+        self._pass_on_news()
+        self.view.changed()
+
+    def _pass_on_news(self) -> bool:
+        """Has the model go on once a job has ended. Not after the user stopped
+        it, or if it cannot be reached: it hears of it later then."""
+        turns = self.chat.turns
+        ready = not self._work and not self._login and turns and turns[-1].phase == Phase.DONE
+        if not ready or not (news := self.agent.jobs.news()):
+            return False
+        self._drop_suggestion()
+        waiting = self.agent.waiting = Prompt(prompt=news.text, label=news.label)
+        self._start_work(lambda: self.agent.run(waiting))
+        return True
+
+    def show_jobs(self, argument: str = "") -> None:
+        jobs = self.agent.jobs
+        match argument.split():
+            case []:
+                lines = [f"**{job.number}** `{job.command}` · {job.state}" for job in jobs.running]
+                lines.append("**/jobs stop N** stop one · **/jobs stop** stop all")
+                self.notice = "\n\n".join(lines) if jobs.running else "Nothing in the background."
+            case ["stop"]:
+                self.notice = None if jobs.stop() else "Nothing in the background."
+            case ["stop", number] if number.isdecimal() and jobs.stop(int(number)):
+                pass
+            case _:
+                self.notice = "Use **/jobs**, **/jobs stop** or **/jobs stop N**."
+        self.view.changed()
 
     # Models
 
@@ -599,6 +649,7 @@ class App:
         self._restore_draft()
         self._stop_preparing()
         self.stop()
+        self.agent.jobs.clear()
         self.attachments = ()
         self.save()
         self._drop_suggestion()

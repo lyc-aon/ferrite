@@ -27,9 +27,24 @@ async def run(
     command: str, *, seconds: float, room: int, on_output: Callable[[str], object]
 ) -> tuple[str, str | None]:
     """Runs a command to its end. Returns its output, at most about `room`
-    bytes, and how it failed if it did. Cancelling this stops the command and
-    everything it started."""
-    kept = _Kept(room)
+    bytes, and how it failed if it did."""
+    kept = Kept(room)
+    ending = await follow(command, kept, seconds=seconds, on_output=on_output)
+    text = kept.take()
+    if not text and ending is None:
+        text = "[no output]"
+    if ending is not None:
+        separator = "\n" if text and not text.endswith("\n") else ""
+        text += f"{separator}[{ending}]"
+    return text, ending
+
+
+async def follow(
+    command: str, kept: "Kept", *, seconds: float | None, on_output: Callable[[str], object]
+) -> str | None:
+    """Runs a command to its end, or for so many `seconds`. Its output goes into
+    `kept`. Returns how it failed if it did. Cancelling this stops the command
+    and everything it started."""
     async with _started(command) as (process, output):
         reading = asyncio.create_task(_read(output, kept, on_output))
         try:
@@ -47,14 +62,7 @@ async def run(
             await asyncio.wait([reading], timeout=_GRACE)
         finally:
             reading.cancel()
-
-    text = kept.text()
-    if not text and ending is None:
-        text = "[no output]"
-    if ending is not None:
-        separator = "\n" if text and not text.endswith("\n") else ""
-        text += f"{separator}[{ending}]"
-    return text, ending
+    return ending
 
 
 @asynccontextmanager
@@ -96,7 +104,7 @@ async def _started(
 
 
 async def _read(
-    output: asyncio.StreamReader, kept: "_Kept", on_output: Callable[[str], object]
+    output: asyncio.StreamReader, kept: "Kept", on_output: Callable[[str], object]
 ) -> None:
     """Takes in the output, showing the latest at a steady pace."""
     loop = asyncio.get_running_loop()
@@ -135,13 +143,16 @@ def _ending(status: int) -> str | None:
     return f"exit code {status}" if status > 0 else f"killed by signal {-status}"
 
 
-class _Kept:
+class Kept:
     """Output of any length in bounded space: how it began and how it ended."""
 
     def __init__(self, room: int) -> None:
         # Errors tend to come last, so the end gets more room.
         self._head_room = room // 4
         self._tail_room = room // 4 * 3
+        self._empty()
+
+    def _empty(self) -> None:
         self._head = bytearray()
         self._tail = bytearray()
         self._left_out = 0
@@ -154,7 +165,13 @@ class _Kept:
         del self._tail[:excess]
         self._left_out += excess
 
-    def text(self) -> str:
+    def take(self) -> str:
+        """All of it. What comes after this starts afresh."""
+        text = self._text()
+        self._empty()
+        return text
+
+    def _text(self) -> str:
         if not self._left_out:
             return _clean(self._head + self._tail)
         # Whole lines, if there are any.

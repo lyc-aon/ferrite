@@ -434,6 +434,14 @@ class Window:
             model,
             effort,
             plan if app.uses_plan else None,
+            ui.text(
+                [span(app.jobs_label, "muted")],
+                key="jobs",
+                title="What runs in the background",
+                on_click=lambda _: app.show_jobs(),
+            )
+            if app.jobs_label
+            else None,
             self._facts(),
             submit,
             key="bar",

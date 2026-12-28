@@ -52,6 +52,8 @@ class Transcript:
         # Keep the native player and file lookups stable as the reply streams in.
         if self._last and self._last[0] == index and self._last[1] is prompt:
             return self._last[2]
+        if prompt.label:
+            return ui.text([span(prompt.label, "muted")], key=f"prompt{index}")
         parts = [self._file(file, i) for i, file in enumerate(prompt.attachments)]
         if prompt.prompt:
             parts.append(ui.md(prompt.prompt, key="text"))
@@ -219,6 +221,7 @@ def _call(key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopp
         "edit": ("path", "write"),
         "write": ("path", "write"),
         "bash": ("command", "execute"),
+        "job": ("text", "execute"),
     }
     kind, access = kinds.get(call.name, ("text", "read"))
     done = call.output

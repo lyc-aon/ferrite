@@ -11,17 +11,18 @@ from textual.widgets import Static
 from ferrite import tools
 from ferrite.edits import edit
 from ferrite.errors import FerriteError
+from ferrite.jobs import Jobs
 from ferrite.models import Call, Json, Output
 
 
-async def use(name: str, **arguments: object) -> Output:
+async def use(name: str, jobs: Jobs | None = None, **arguments: object) -> Output:
     """Runs one tool as the model would."""
     calls = [Call(id="1", name=name, arguments=json.dumps(arguments))]
 
     def ignore(index: int, text: str) -> None:
         pass
 
-    [output] = [each async for _, each in tools.run(calls, make_model(), ignore)]
+    [output] = [each async for _, each in tools.run(calls, make_model(), jobs or Jobs(), ignore)]
     return output
 
 

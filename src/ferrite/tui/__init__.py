@@ -78,6 +78,7 @@ class Tui(textual.app.App[None]):
                         yield Chip("choose_model", id="model")
                         yield Chip("cycle_effort", id="effort")
                         yield Chip("open_usage", id="plan")
+                        yield Chip("show_jobs", id="jobs")
                         yield Static(id="speed")
                         yield Chip("send_or_stop", id="submit")
 
@@ -198,6 +199,9 @@ class Tui(textual.app.App[None]):
         self._core.chat.cycle_effort()
         self.changed()
 
+    def action_show_jobs(self) -> None:
+        self._core.show_jobs()
+
     def action_open_usage(self) -> None:
         open_browser(USAGE_URL)
 
@@ -259,6 +263,9 @@ class Tui(textual.app.App[None]):
         plan = page.query_one("#plan", Chip)
         plan.update("Using ChatGPT plan")
         plan.display = app.uses_plan
+        jobs = page.query_one("#jobs", Chip)
+        jobs.update(app.jobs_label)
+        jobs.display = bool(app.jobs_label)
         speed = app.chat.turns[-1].speed if app.chat.turns else None
         shown = f"{speed:.0f} tok/s" if speed is not None and not app.is_busy else ""
         page.query_one("#speed", Static).update(shown)

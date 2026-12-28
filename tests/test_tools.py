@@ -9,6 +9,7 @@ from conftest import make_model
 
 from ferrite import shell, tools
 from ferrite.errors import FerriteError
+from ferrite.jobs import Jobs
 from ferrite.models import Call
 from ferrite.tools import Read, read
 
@@ -65,7 +66,7 @@ async def test_what_goes_wrong_is_told_to_the_model():
     def ignore(index: int, text: str) -> None:
         pass
 
-    outputs = [output async for _, output in tools.run(calls, make_model(), ignore)]
+    outputs = [output async for _, output in tools.run(calls, make_model(), Jobs(), ignore)]
     assert all(output.failed for output in outputs)
     assert "/no/such: No such file" in outputs[0].text
     assert "path: Field required" in outputs[1].text

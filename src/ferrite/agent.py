@@ -8,6 +8,7 @@ from ferrite.backends import Backends
 from ferrite.chat import RESULTS, Chat, Input, Prompt
 from ferrite.compact import Plan
 from ferrite.errors import FerriteError, TooLongError
+from ferrite.jobs import Jobs
 from ferrite.models import Event
 
 
@@ -26,8 +27,10 @@ class Agent:
         *,
         on_event: Callable[[Event | None], object] = _ignore,
         on_problem: Callable[[str], object] = _ignore,
+        on_job_end: Callable[[], object] = lambda: None,
     ) -> None:
         self.chat = chat
+        self.jobs = Jobs(on_job_end)
         self.waiting: Input | None = None
         """What to send next. A prompt can be left here during a compaction."""
         self.compacting = False
@@ -82,7 +85,8 @@ class Agent:
         self.chat.stop()
         self.compacting = False
         unsent, self.waiting = self.waiting, None
-        return unsent.prompt if isinstance(unsent, Prompt) else None
+        # What ferrite wrote itself is nothing to give back.
+        return unsent.prompt if isinstance(unsent, Prompt) and not unsent.label else None
 
     async def _reply(self, input: Input) -> None:
         ask = self.chat.ask(input)
@@ -100,7 +104,11 @@ class Agent:
             calls[index].live = text
             self._on_event(None)
 
-        async for index, output in tools.run(calls, self.chat.model, on_output):
+        async for index, output in tools.run(calls, self.chat.model, self.jobs, on_output):
+            # Files go out in place of the text. The next result will do.
+            last = index == len(calls) - 1 and not output.files
+            if last and (news := self.jobs.news()):
+                output.text += f"\n\nMeanwhile:\n{news.text}"
             self.chat.called(index, output)
             self._on_event(None)
 

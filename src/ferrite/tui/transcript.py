@@ -375,6 +375,8 @@ class TurnView(Vertical):
 
 
 def _prompt(prompt: Prompt) -> Static:
+    if prompt.label:
+        return Static(Content.styled(prompt.label, "dim"), classes="prompt")
     # As typed: what the user pasted is not always Markdown.
     if not prompt.attachments:
         return Static(Content(prompt.prompt), classes="prompt")

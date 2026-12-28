@@ -71,6 +71,8 @@ class Prompt(BaseModel, frozen=True):
 
     prompt: str
     attachments: tuple[Attachment, ...] = ()
+    label: str = ""
+    """Set if ferrite wrote the prompt: what the user sees in place of it."""
 
     @property
     def summary(self) -> str:

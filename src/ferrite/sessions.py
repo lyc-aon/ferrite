@@ -258,7 +258,9 @@ def _summarize(path: Path) -> Summary | None:
                 pass
             case {"title": str(title)} | {"renamed": str(title)}:
                 pass
-            case {"turn": {"turn": {"input": {"prompt": str(prompt)} as message}}}:
+            case {"turn": {"turn": {"input": {"prompt": str(prompt)} as message}}} if not (
+                message.get("label")
+            ):
                 asked.append(prompt)
                 if isinstance(files := message.get("attachments"), list):
                     for file in cast(list[Any], files):

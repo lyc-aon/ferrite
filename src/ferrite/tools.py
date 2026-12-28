@@ -12,6 +12,7 @@ from pydantic import BaseModel, ValidationError
 from ferrite import attachments, edits, shell
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
+from ferrite.jobs import Jobs
 from ferrite.models import Call, Json, Model, Output
 
 _MAX_OUTPUT = 50_000
@@ -97,8 +98,8 @@ ALL = (
             "Runs a bash command in the working directory and returns its output, stdout and "
             "stderr together. Every call starts a new shell, so `cd` and variables do not carry "
             "over. There is no input and no terminal. Of long output only the beginning and the "
-            "end come back; narrow it down, or write it to a file and read that. To leave "
-            "something running, send its output to a file and end the command with &."
+            "end come back; narrow it down, or write it to a file and read that. Run servers, and "
+            "what takes minutes, in the background; they stop when ferrite closes."
         ),
         parameters={
             "type": "object",
@@ -108,8 +109,33 @@ ALL = (
                     "type": "integer",
                     "description": "Seconds before it is stopped; 120 if left out",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": (
+                        "Make it a job: go on at once, without a time limit, and be told when it "
+                        "ends"
+                    ),
+                },
             },
             "required": ["command"],
+        },
+    ),
+    Tool(
+        name="job",
+        description=(
+            "Looks at a background job: its state, and the output since you last looked. There is "
+            "no need to keep checking whether it has ended, as you will be told."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Which job; lists all if left out"},
+                "wait": {
+                    "type": "integer",
+                    "description": "Seconds to wait for its end first, at most 600; 0 if left out",
+                },
+                "stop": {"type": "boolean", "description": "Stop it first"},
+            },
         },
     ),
 )
@@ -136,6 +162,13 @@ class Write(BaseModel):
 class Bash(BaseModel):
     command: str
     timeout: int | None = None
+    background: bool = False
+
+
+class Look(BaseModel):
+    id: int | None = None
+    wait: int = 0
+    stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,7 +183,7 @@ class Result:
 
 
 async def run(
-    calls: Sequence[Call], model: Model, on_output: Callable[[int, str], object]
+    calls: Sequence[Call], model: Model, jobs: Jobs, on_output: Callable[[int, str], object]
 ) -> AsyncIterator[tuple[int, Output]]:
     """Runs a reply's calls in order, and gives the output of each with its
     index. Together they take at most a quarter of the model's context.
@@ -160,7 +193,7 @@ async def run(
     for index, call in enumerate(calls):
         began = time.monotonic()
         try:
-            result = await _run(call, room, lambda text, index=index: on_output(index, text))
+            result = await _run(call, room, jobs, lambda text, index=index: on_output(index, text))
         except (FerriteError, OSError) as error:
             result = Result(f"Error: {_explain(error)}", failed=True)
         took = time.monotonic() - began
@@ -177,7 +210,7 @@ async def run(
         )
 
 
-async def _run(call: Call, room: int, on_output: Callable[[str], object]) -> Result:
+async def _run(call: Call, room: int, jobs: Jobs, on_output: Callable[[str], object]) -> Result:
     match call.name:
         case "read":
             return await asyncio.to_thread(read, _arguments(call, Read), room)
@@ -193,11 +226,20 @@ async def _run(call: Call, room: int, on_output: Callable[[str], object]) -> Res
             return Result(change.text, change.summary, diff=change.diff)
         case "bash":
             args = _arguments(call, Bash)
+            if args.background:
+                text, failure = await jobs.start(args.command)
+                return Result(text, summary=failure or "in the background", failed=bool(failure))
             seconds = max(args.timeout or 120, 1)
             text, failure = await shell.run(
                 args.command, seconds=seconds, room=room, on_output=on_output
             )
             return Result(text, summary=failure or "", failed=failure is not None)
+        case "job":
+            args = _arguments(call, Look)
+            text, summary = await jobs.look(
+                args.id, wait=min(max(args.wait, 0), 600), stop=args.stop, on_output=on_output
+            )
+            return Result(text, summary)
         case name:
             raise FerriteError(f"there is no tool called {name}")
 
@@ -224,6 +266,7 @@ _TITLES = {
     "edit": ("Edit", "path"),
     "write": ("Write", "path"),
     "bash": ("Run", "command"),
+    "job": ("Job", "id"),
 }
 """What the user sees of a call: a verb, and the argument it is about."""
 
@@ -235,6 +278,8 @@ def describe(call: Call) -> tuple[str, str]:
         target = json.loads(call.arguments)[argument]
     except (ValueError, LookupError, TypeError):
         target = None
+    if call.name == "job" and isinstance(target, int):
+        target = str(target)
     # Shown as written if it is not what it should be.
     return title, target if isinstance(target, str) else call.arguments
 
