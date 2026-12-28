@@ -33,6 +33,7 @@ _SCALES = {
 _MISSING = {"", "-", "–", "—", "n/a", "N/A", "?"}
 _RANKS = {"#", "rank", "no", "nr", "id", "pos", "place", "position"}
 _TOTALS = {"total", "totals", "sum", "average", "avg", "mean", "median", "overall", "all"}
+_CHANGES = {"difference", "diff", "change", "variance", "delta", "growth"}
 _MONTHS = "january february march april may june july august september october november december"
 _DAYS = "monday tuesday wednesday thursday friday saturday sunday"
 
@@ -188,7 +189,8 @@ def _measure(name: str, cells: Sequence[str]) -> _Measure | None:
         return None
     if not unit and (found := re.search(r"\(([^()\d,]+)[^()]*\)$", name)):
         unit = found[1]
-    derived = unit == "%" or any(cell.startswith("+") for cell in cells)
+    named = not _CHANGES.isdisjoint(re.findall(r"\w+", name.casefold()))
+    derived = named or unit == "%" or any(cell.startswith("+") for cell in cells)
     return _Measure(name, tuple(values), unit, derived)
 
 

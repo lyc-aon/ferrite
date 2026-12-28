@@ -63,6 +63,10 @@ def test_columns_that_belong_together_share_a_chart():
         ),
     )
     assert [name for name, _ in budget.series] == ["Planned ($)", "Actual ($)"]
+    unsigned = chart(
+        "For | Planned | Actual | Difference", "A | 9 | 8 | 1", "B | 7 | 9 | -2", "C | 5 | 5 | 0"
+    )
+    assert [name for name, _ in unsigned.series] == ["Planned", "Actual"]
     assert (
         chart("Shop | Share | Last year", "A | 5% | 9%", "B | 8% | 7%", "C | 9% | 1%").unit == "%"
     )
