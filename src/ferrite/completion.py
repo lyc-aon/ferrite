@@ -16,6 +16,25 @@ _SKIP = {"node_modules", "__pycache__", "target", "venv", "dist", "build"}
 _MAX_PATHS = 20_000
 _ROWS = 6
 
+_COMMANDS = {
+    "/help": "Show commands and shortcuts",
+    "/new": "Start a new chat",
+    "/resume": "Open a saved chat",
+    "/rename": "Name this chat",
+    "/model": "Choose a model",
+    "/effort": "Change reasoning effort",
+    "/attach": "Attach files by path",
+    "/detach": "Remove one or all attachments",
+    "/agents": "Review AGENTS.md instructions",
+    "/compact": "Shorten the conversation history",
+    "/jobs": "Show background jobs",
+    "/suggest": "Toggle suggested messages",
+    "/login": "Sign in or switch accounts",
+    "/logout": "Sign out",
+    "/quit": "Quit Ferrite",
+    "/exit": "Quit Ferrite",
+}
+
 
 @dataclass(frozen=True)
 class Choice:
@@ -114,9 +133,24 @@ class Completions:
             return
         self._draft = text, caret
         self.marked = 0
+        if caret < len(text) and not text[caret].isspace():
+            self.close()
+            return
         before = text[:caret]
+        if re.fullmatch(r"/[a-zA-Z]*", before):
+            self.close()
+            if before not in _COMMANDS:
+                self._start = 0
+                self.choices = [
+                    Choice(name, name, detail)
+                    for name, detail in _COMMANDS.items()
+                    if name.startswith(before.lower())
+                ]
+                if self.choices:
+                    self.title = "Commands"
+            return
         match = re.search(r"(?<!\S)@([^\s@]*)\Z", before)
-        if not match or (text[caret:] and not text[caret].isspace()):
+        if not match:
             self.close()
             return
         self._start, self._query = match.start(), match[1]
@@ -124,6 +158,7 @@ class Completions:
         if self._paths is not None:
             self.choices = _matches(self._paths, self._query)
         elif not self._task:
+            self.choices = []
             self._task = asyncio.create_task(self._scan())
 
     async def _scan(self) -> None:

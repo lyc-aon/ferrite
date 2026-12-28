@@ -336,7 +336,7 @@ class Window:
             ui.item(
                 choice.label,
                 key=str(index),
-                icon="folder" if choice.label.endswith("/") else "file",
+                icon=None if choice.detail else "folder" if choice.label.endswith("/") else "file",
                 detail=choice.detail or None,
                 on_click=lambda _, i=index: menu.choose(i),
             )
@@ -347,7 +347,9 @@ class Window:
                 *rows, key="list", selected=f"layer.complete.list.{menu.marked}", empty=menu.empty
             ),
             key="complete",
-            head=menu.title,
+            head=f"{menu.title}  ·  {menu.marked + 1}/{len(menu.choices)}"
+            if len(menu.choices) > len(rows)
+            else menu.title,
             anchor={"node": _EDITOR, "side": "above"},
             size="md",
             actions={"outside": "close"},

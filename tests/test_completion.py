@@ -85,3 +85,37 @@ async def test_pick_files_in_the_terminal(serve: Serve, project: Path):
         await user.press("escape")
         await until(user, lambda: not tui.query_one("#completions").display)
         assert field.text.endswith("@")
+
+
+def test_command_completion_is_only_for_the_first_word():
+    editor = Composer()
+    menu = Completions(lambda: None, editor.replace)
+    for text in ("look /re", "/etc/hosts", "/resume", "/rename /re", "/unknown"):
+        menu.update(text, len(text))
+        assert not menu.title and not menu.key("enter")
+    editor.insert("/re keep this")
+    menu.update(editor.text, 3)
+    assert [choice.label for choice in menu.choices] == ["/resume", "/rename"]
+    assert menu.key("down") and menu.key("tab")
+    assert editor.text == "/rename keep this"
+    assert not menu.key("enter")
+
+
+async def test_command_picker_in_the_terminal(serve: Serve):
+    async with running(serve(answer)) as (user, app, tui):
+        field = tui.query_one(Field)
+        menu = field.completions
+        await user.press("/")
+        assert menu.title == "Commands"
+        assert len(menu.choices) > len(menu.rows)
+        assert all(choice.detail for choice in menu.choices)
+        await user.press("up")
+        assert menu.rows[-1][0] == menu.marked == len(menu.choices) - 1
+        await user.press("r", "e", "down", "enter")
+        assert field.text == "/rename " and not app.chat.turns
+        await user.press(*"Oranges", "enter")
+        assert app.title.endswith("Oranges")
+        await user.press("/", "h", "escape")
+        assert field.text == "/h" and not menu.title
+        await user.press("e", "l", "p", "enter")
+        assert not field.text and app.notice and "find a command" in app.notice

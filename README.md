@@ -78,6 +78,8 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 
 ### Composer shortcuts
 
+Type `/` at the start of a message to see commands and their descriptions. Keep typing to narrow the list, then use ↑/↓ and Tab or Enter to fill in the command. Add any arguments before pressing Enter to run it. A fully typed command still runs on the first Enter.
+
 Type `@` at the start of a word to search for files and folders under the current directory. `@agt` can find `src/agent.py`. Use ↑/↓ to choose, Enter or Tab to insert the path, or Esc to dismiss. This inserts text, not file contents; use `/attach` for a preview. The search skips hidden entries, symlinks and common build and dependency folders, and stops at 20,000 paths or about two seconds.
 
 ### Instructions from AGENTS.md
