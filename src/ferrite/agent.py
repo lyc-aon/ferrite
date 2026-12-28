@@ -162,15 +162,17 @@ class Agent:
             calls[index].live = text
             self._on_event(None)
 
-        async for index, output in tools.run(
-            calls, self.chat.model, self.jobs, self.python, on_output
-        ):
-            # Files go out in place of the text. The next result will do.
-            last = index == len(calls) - 1 and not output.files
-            if last and (news := self.jobs.news()):
-                output.text += f"\n\nMeanwhile:\n{news.text}"
-            self.chat.called(index, output)
-            self._on_event(None)
+        remaining = len(calls)
+        running = tools.run(calls, self.chat.model, self.jobs, self.python, on_output)
+        async with aclosing(running):
+            async for index, output in running:
+                # Reads can finish out of order. Attach news only once the whole
+                # batch is done. Files go out in place of text, so wait if needed.
+                remaining -= 1
+                if not remaining and not output.files and (news := self.jobs.news()):
+                    output.text += f"\n\nMeanwhile:\n{news.text}"
+                self.chat.called(index, output)
+                self._on_event(None)
 
     async def _make_room(self, input: Input) -> None:
         """Compacts the chat if it is too full to go on with `input`."""

@@ -4,7 +4,7 @@ import asyncio
 import io
 import json
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +18,10 @@ from ferrite.jobs import Jobs
 from ferrite.models import Call, Json, Model, Output
 from ferrite.python import Python
 
+_READ_ONLY = {"read", "search"}
+"""Everything else, including job inspection (which consumes output), runs alone."""
+_MAX_READS = 4
+"""Bound concurrent requests, open files and media decoders per tool batch."""
 _MAX_OUTPUT = 50_000
 """The most one call returns, in bytes."""
 _MIN_OUTPUT = 2_000
@@ -252,42 +256,72 @@ async def run(
     jobs: Jobs,
     python: Python,
     on_output: Callable[[int, str], object],
-) -> AsyncIterator[tuple[int, Output]]:
-    """Runs a reply's calls in order, and gives the output of each with its
-    index. Together they take at most a quarter of the model's context.
-    `on_output` hears what a call has written so far."""
+) -> AsyncGenerator[tuple[int, Output]]:
+    """Yield results as they finish, indexed by the model's original call order.
+    Only consecutive reads and searches may overlap. `on_output` hears what a
+    call has written so far. The output budget is shared by the whole reply."""
     room = (model.context_len or _CONTEXT_LEN) // 4 * 3 // max(len(calls), 1)
     room = min(max(room, _MIN_OUTPUT), _MAX_OUTPUT)
-    for index, call in enumerate(calls):
+    page_locks: dict[str, asyncio.Lock] = {}
+
+    async def one(index: int) -> tuple[int, Output]:
         began = time.monotonic()
         try:
             result = await _run(
-                call, room, jobs, python, lambda text, index=index: on_output(index, text)
+                calls[index], room, jobs, python, page_locks, lambda text: on_output(index, text)
             )
         except (FerriteError, OSError) as error:
             result = Result(f"Error: {_explain(error)}", failed=True)
-        took = time.monotonic() - began
-        yield (
-            index,
-            Output(
-                text=result.text,
-                summary=result.summary,
-                failed=result.failed,
-                took=took,
-                diff=result.diff,
-                files=result.files,
-            ),
+        return index, Output(
+            text=result.text,
+            summary=result.summary,
+            failed=result.failed,
+            took=time.monotonic() - began,
+            diff=result.diff,
+            files=result.files,
         )
+
+    reads: set[asyncio.Task[tuple[int, Output]]] = set()
+    index = 0
+    try:
+        while index < len(calls) or reads:
+            # Fill free slots without looking past a write or other ordered call.
+            while (
+                index < len(calls) and calls[index].name in _READ_ONLY and len(reads) < _MAX_READS
+            ):
+                reads.add(asyncio.create_task(one(index)))
+                index += 1
+            if not reads:
+                yield await one(index)
+                index += 1
+                continue
+            done, _ = await asyncio.wait(reads, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                reads.remove(task)
+                yield task.result()
+    finally:
+        # Esc, an unexpected exception, or a caller closing the iterator early.
+        for task in reads:
+            task.cancel()
+        if reads:
+            await asyncio.gather(*reads, return_exceptions=True)
 
 
 async def _run(
-    call: Call, room: int, jobs: Jobs, python: Python, on_output: Callable[[str], object]
+    call: Call,
+    room: int,
+    jobs: Jobs,
+    python: Python,
+    page_locks: dict[str, asyncio.Lock],
+    on_output: Callable[[str], object],
 ) -> Result:
     match call.name:
         case "read":
             args = _arguments(call, Read)
             if args.path.startswith(("https://", "http://")):
-                page = await web.page(args.path, again=args.offset is not None)
+                # A continuation depends on the first read filling the page cache.
+                async with page_locks.setdefault(args.path, asyncio.Lock()):
+                    page = await web.page(args.path, again=args.offset is not None)
                 return _part(io.BytesIO(page.encode()), args.path, args, room)
             return await asyncio.to_thread(read, args, room)
         case "search":

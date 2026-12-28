@@ -71,8 +71,8 @@ async def test_what_goes_wrong_is_told_to_the_model():
         pass
 
     running = tools.run(calls, make_model(), Jobs(), Python(), ignore)
-    outputs = [output async for _, output in running]
-    assert all(output.failed for output in outputs)
+    outputs = {index: output async for index, output in running}
+    assert all(output.failed for output in outputs.values())
     assert "/no/such: No such file" in outputs[0].text
     assert "path: Field required" in outputs[1].text
     assert "no tool called nonsense" in outputs[2].text
