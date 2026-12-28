@@ -15,9 +15,9 @@ from typing import Literal
 
 from pydantic import BaseModel, PrivateAttr
 
-from ferrite import compact
+from ferrite import compact, tools
 from ferrite.attachments import Attachment
-from ferrite.backends import Backends, request_body, with_effort
+from ferrite.backends import Backends, Settings, request_body, with_effort
 from ferrite.errors import FerriteError
 from ferrite.guidance import Guidance
 from ferrite.models import (
@@ -313,6 +313,7 @@ class Chat:
     """The last one is in effect; it builds on those before."""
     used: int = 0
     """Tokens the conversation takes up."""
+    settings: Settings = field(default_factory=Settings)
     guidance: Guidance = field(default_factory=Guidance)
     """For this folder, not part of the saved conversation."""
 
@@ -325,7 +326,12 @@ class Chat:
         """The system prompt."""
         if self.system is not None:
             return self.system
-        return "\n\n".join(filter(None, (_system_prompt(), self.display, self.guidance.prompt)))
+        rules = [_system_prompt(), self.display, self.guidance.prompt]
+        if self.settings.access != "Full":
+            rules.append(f"Tool access is {self.settings.access}. Use only the tools offered.")
+        if not self.settings.web:
+            rules.append("Web search and page reading are off. Do not use other tools to browse.")
+        return "\n\n".join(filter(None, rules))
 
     # Effort
 
@@ -381,7 +387,8 @@ class Chat:
             model=model.id,
             system=system,
             items=items,
-            tools=True,
+            tools=self.settings.access != "Off",
+            definitions=tuple(t for t in tools.ALL if self.settings.allows(t.name)),
             effort=effort.on(model),
             max_tokens=max_tokens,
         )
@@ -394,6 +401,7 @@ class Chat:
                 model=model.id,
                 system=system,
                 items=[*items[:-1], UserText(_rating_prompt(input.summary))],
+                definitions=request.definitions,
                 effort=off,
                 # One word, unless the model cannot help thinking first.
                 max_tokens=8 if off == Effort.OFF else max_tokens,
@@ -526,6 +534,7 @@ class Chat:
             system=self.instructions,
             # Suggestions run automatically, including on /resume. Don't upload files for them.
             items=[*self.items(include_files=False), UserText(question)],
+            definitions=tuple(t for t in tools.ALL if self.settings.allows(t.name)),
             effort=Effort.OFF.on(self.model),
             max_tokens=64,
         )
@@ -555,7 +564,7 @@ class Chat:
         """The size at which the chat gets compacted on its own."""
         if self.model is None or self.model.context_len is None:
             return None
-        return self.model.context_len // 5 * 4
+        return self.model.context_len * self.settings.compact // 100
 
     def is_full(self, input: Input) -> bool:
         """Whether the chat should be compacted before it goes on with `input`."""

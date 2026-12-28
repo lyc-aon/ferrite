@@ -52,6 +52,8 @@ class Transcript(VerticalScroll, can_focus=False):
         """The last one that may not have been complete when it was drawn."""
         self._waiting: Static | None = None
         self._unfolded = False
+        self._expand = False
+        self._reasoning = True
         self._earlier = Static(id="earlier")
         # As high as the window at least: Textual would move anything shorter to
         # the bottom while it follows the end.
@@ -68,6 +70,8 @@ class Transcript(VerticalScroll, can_focus=False):
         """Brings the widgets up to date with the chat."""
         if self._chat != app.chats:
             await self._start_over(app.chats)
+        self._reasoning = app.chat.settings.reasoning
+        self._expand = app.chat.settings.expand
         self._steps += (step for _, step in app.chat.news(self._seen))
         live = app.chat.live
         if self._live:
@@ -142,7 +146,9 @@ class Transcript(VerticalScroll, can_focus=False):
 
     def _view(self, step: Step) -> Widget:
         if isinstance(step, Turn):
-            return TurnView(step, unfolded=self._unfolded)
+            return TurnView(
+                step, unfolded=self._unfolded, reasoning=self._reasoning, expand=self._expand
+            )
         return NoteView(step, unfolded=self._unfolded)
 
     async def _show_waiting(self, prompt: Prompt | None) -> None:
@@ -378,8 +384,10 @@ class NoteView(Fold):
 class TurnView(Vertical):
     """The prompt, the reasoning, the answer and the tool calls."""
 
-    def __init__(self, turn: Turn, *, unfolded: bool) -> None:
+    def __init__(self, turn: Turn, *, unfolded: bool, reasoning: bool, expand: bool) -> None:
         super().__init__()
+        self._reasoning = reasoning
+        self._expand = expand
         self.unfolded = unfolded
         self.turn = turn
         self._thoughts: ThoughtsView | None = None
@@ -397,10 +405,12 @@ class TurnView(Vertical):
     async def show(self) -> None:
         """Brings the widgets up to date. Parts are only ever added to."""
         turn = self.turn
-        await self._show_thoughts(turn)
+        if self._reasoning:
+            await self._show_thoughts(turn)
         await self._show_answer(turn)
         for call in turn.calls[len(self._calls) :]:
-            self._calls.append(CallView(call, stopped=False, unfolded=self.unfolded))
+            unfolded = self.unfolded or self._expand
+            self._calls.append(CallView(call, stopped=False, unfolded=unfolded))
             await self.mount(self._calls[-1])
         for view in self._calls:
             view.stopped = turn.phase in (Phase.STOPPED, Phase.STEERED)

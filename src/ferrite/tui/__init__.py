@@ -24,9 +24,10 @@ from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
+from ferrite.preferences import Panel, Row
 from ferrite.tui.attachments import Tile
 from ferrite.tui.composer import Composer
-from ferrite.tui.dialogs import SIGN_IN, ChatDialog, ModelDialog
+from ferrite.tui.dialogs import SIGN_IN, ChatDialog, ModelDialog, PreferencesDialog
 from ferrite.tui.transcript import Transcript, elapsed, spinner
 
 _FRAME = 1 / 30
@@ -130,6 +131,13 @@ class Tui(textual.app.App[None]):
 
         self.push_screen(ModelDialog(self._core, above=above, menu=menu), done)
 
+    def show_panel(self, panel: Panel) -> None:
+        def done(row: Row | None) -> None:
+            if row and row.open:
+                row.open()
+
+        self.push_screen(PreferencesDialog(panel), done)
+
     def show_chats(self) -> None:
         try:
             dialog = ChatDialog(self._core.session.path)
@@ -196,7 +204,7 @@ class Tui(textual.app.App[None]):
         if selected := self.screen.get_selected_text() or self._composer.selected_text:
             self.copy_to_clipboard(selected)
             self.screen.clear_selection()
-        elif isinstance(self.screen, ModelDialog | ChatDialog):
+        elif isinstance(self.screen, ModelDialog | ChatDialog | PreferencesDialog):
             self.screen.action_close()
         elif self._core.interrupt():
             pass
@@ -313,7 +321,7 @@ class Tui(textual.app.App[None]):
         submit.set_class(app.is_busy, "stop")
         submit.display = app.is_busy or app.can_send(self.draft)
 
-        if isinstance(self.screen, ModelDialog) and self.screen.is_mounted:
+        if isinstance(self.screen, ModelDialog | PreferencesDialog) and self.screen.is_mounted:
             self.screen.show()
         self._set_title(without_icon(app.title))
 

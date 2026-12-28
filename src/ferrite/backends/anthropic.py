@@ -252,7 +252,7 @@ def body(request: Request, *, subscription: bool = False) -> Json:
                 "description": tool.description,
                 "input_schema": tool.parameters,
             }
-            for tool in tools.ALL
+            for tool in (tools.ALL if request.definitions is None else request.definitions)
         ],
         "tool_choice": {"type": "auto" if request.tools else "none"},
         "stream": True,

@@ -11,6 +11,7 @@ from ferrite.app import App, tokens
 from ferrite.attachments import Attachment
 from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
+from ferrite.preferences import Settings
 from ferrite.tern import charts
 
 
@@ -118,7 +119,7 @@ class Transcript:
                 case Turn():
                     if isinstance(what.input, Prompt):
                         self._finished.append(self._prompt(index, what.input))
-                    self._finished += _turn(index, what, self._pictures)
+                    self._finished += _turn(index, what, self._pictures, app.chat.settings)
                 case Compaction():
                     self._finished.append(_compaction(index, what))
         nodes = list(self._finished)
@@ -126,7 +127,7 @@ class Transcript:
         if app.chat.live:
             if isinstance(app.chat.live.input, Prompt):
                 nodes.append(self._prompt(index, app.chat.live.input))
-            nodes += _turn(index, app.chat.live, self._pictures)
+            nodes += _turn(index, app.chat.live, self._pictures, app.chat.settings)
         elif app.waiting_prompt is not None:
             nodes.append(self._prompt(index, app.waiting_prompt))
         return nodes or [_welcome()]
@@ -141,12 +142,14 @@ def _welcome() -> Node:
     )
 
 
-def _turn(index: int, turn: Turn, pictures: Callable[[Attachment], Node]) -> list[Node]:
+def _turn(
+    index: int, turn: Turn, pictures: Callable[[Attachment], Node], settings: Settings
+) -> list[Node]:
     """The reasoning and the answer. The reasoning is a reply of its
     own because Tern folds replies that hold only thoughts, and lines them up
     with tool calls."""
     nodes: list[Node] = []
-    if turn.phase == Phase.THINKING or turn.thought_for is not None:
+    if settings.reasoning and (turn.phase == Phase.THINKING or turn.thought_for is not None):
         nodes.append(ui.col(_thoughts(turn), key=f"thoughts{index}", role="omp.assistant"))
 
     match turn.phase:
@@ -178,7 +181,7 @@ def _turn(index: int, turn: Turn, pictures: Callable[[Attachment], Node]) -> lis
     if answer or first:
         nodes.append(reply(f"reply{index}", *answer, first))
     nodes += [
-        _call(f"call{index}-{number}", call, pictures, stopped=stopped)
+        _call(f"call{index}-{number}", call, pictures, stopped=stopped, expand=settings.expand)
         for number, call in enumerate(turn.calls)
     ]
     if ending and turn.calls:
@@ -217,7 +220,9 @@ def _thoughts(turn: Turn) -> Node:
     )
 
 
-def _call(key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopped: bool) -> Node:
+def _call(
+    key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopped: bool, expand: bool
+) -> Node:
     """A tool call, unfolding to its output."""
     title, target = tools.describe(call)
     kinds: dict[str, tuple[ui.TargetKind, str]] = {
@@ -270,7 +275,7 @@ def _call(key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopp
         meta=[done.summary] if done else None,
         took=round(done.took * 1000) if done else None,
         collapsible=True,
-        collapsed=True,
+        collapsed=not expand,
         preview=preview,
         props={"access": access},
     )

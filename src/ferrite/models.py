@@ -166,6 +166,14 @@ type Item = UserText | AssistantText | Reasoning | ToolUse | ToolResult
 
 
 @dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    parameters: Json
+    """The JSON schema of its arguments."""
+
+
+@dataclass(frozen=True)
 class Request:
     """A request before it takes a service's format."""
 
@@ -179,6 +187,7 @@ class Request:
     tools: bool = False
     """Whether the model may use tools. It is told about them regardless, as
     services want to know the tools a conversation used."""
+    definitions: tuple[Tool, ...] | None = None
 
 
 # What a reply is made of, as it arrives.

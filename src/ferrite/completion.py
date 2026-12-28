@@ -29,6 +29,7 @@ _COMMANDS = {
     "/compact": "Shorten the conversation history",
     "/jobs": "Show background jobs",
     "/suggest": "Toggle suggested messages",
+    "/settings": "Change preferences",
     "/login": "Sign in or switch accounts",
     "/logout": "Sign out",
     "/quit": "Quit Ferrite",

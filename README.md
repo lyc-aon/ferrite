@@ -64,6 +64,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 |---|---|
 | `/attach PATH …` | add files to the next message by path; **Ctrl+T** or **+ Attach** keeps your draft |
 | `/detach N`, `/detach` | remove file number N (starting at 1), or clear all |
+| `/settings` | change saved preferences for both interfaces |
 | `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
 | `/compact` | shorten a long chat now |
@@ -75,6 +76,14 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/rename NAME` | name this chat yourself |
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
+
+### Settings
+
+Open `/settings` in Tern or the text interface. ↑/↓ selects a row, ←/→ or Enter changes it, and Esc closes the panel. Changes apply immediately and are saved in `settings.json` in Ferrite's config folder. Other windows pick up saved defaults when restarted. `--model` and `--effort` override startup defaults; `/effort` and Shift+Tab change the current run only.
+
+Choose the model, default effort, suggested messages, when to compact (60–90% of context), reasoning visibility, whether tool results start expanded, and parallel reads (1, 2, 4 or 8). Hiding reasoning only changes the display. The AGENTS.md row shows the current instructions and approval commands.
+
+**Tool access** defaults to Full. Read only permits only `read` and `search`; Off disables model tool calls. The web switch disables built-in searches and URL reads. These controls do not sandbox shell commands or Python, restrict which local files can be read, or stop existing background jobs.
 
 ### Composer shortcuts
 

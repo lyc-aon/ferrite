@@ -140,7 +140,7 @@ def body(request: Request) -> Json:
                 "parameters": tool.parameters,
                 "strict": False,
             }
-            for tool in tools.ALL
+            for tool in (tools.ALL if request.definitions is None else request.definitions)
         ],
         "tool_choice": "auto" if request.tools else "none",
         "reasoning": {

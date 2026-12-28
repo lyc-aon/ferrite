@@ -211,7 +211,16 @@ ModelDialog {
     background: transparent;
 }
 
-ChatDialog {
+#preferences {
+    width: 64;
+    max-width: 96%;
+}
+
+#preferences OptionList {
+    max-height: 70vh;
+}
+
+ChatDialog, PreferencesDialog {
     align: center middle;
     background: transparent;
 }

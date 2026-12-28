@@ -20,6 +20,7 @@ from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
+from ferrite.preferences import Panel, Row
 
 SIGN_IN = "sign-in"
 
@@ -122,6 +123,59 @@ class ModelDialog(Dialog[Model | Choice | Literal["sign-in"] | str]):
 
 def _key(model: Model) -> str:
     return f"{model.provider}:{model.id}"
+
+
+class PreferencesDialog(Dialog[Row]):
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("left", "change(-1)"),
+        Binding("right,space", "change(1)"),
+    ]
+
+    def __init__(self, panel: Panel) -> None:
+        super().__init__()
+        self.panel = panel
+        self._rows: list[Row] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="preferences", classes="dialog") as box:
+            box.border_title = self.panel.title
+            box.border_subtitle = "← → change · ⏎ select · esc done"
+            yield OptionList()
+
+    def on_resize(self) -> None:
+        self.show(force=True)
+
+    def on_mount(self) -> None:
+        self.call_after_refresh(self.show)
+
+    def show(self, *, force: bool = False) -> None:
+        rows = self.panel.rows()
+        if not force and [(r.label, r.value) for r in rows] == [
+            (r.label, r.value) for r in self._rows
+        ]:
+            return
+        self._rows = rows
+        options = self.query_one(OptionList)
+        index = options.highlighted or 0
+        width = options.scrollable_content_region.width
+        options.clear_options()
+        options.add_options([Option(_line(Content(r.label), r.value, width)) for r in rows])
+        options.highlighted = min(index, len(rows) - 1)
+
+    @on(OptionList.OptionSelected)
+    def _pick(self) -> None:
+        self.action_change(1)
+
+    def action_change(self, step: int) -> None:
+        index = self.query_one(OptionList).highlighted
+        if index is None:
+            return
+        row = self._rows[index]
+        if row.change:
+            row.change(step)
+            self.show()
+        elif row.open:
+            self.dismiss(row)
 
 
 class ChatDialog(Dialog[Path]):

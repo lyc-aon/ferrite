@@ -163,7 +163,9 @@ class Agent:
             self._on_event(None)
 
         remaining = len(calls)
-        running = tools.run(calls, self.chat.model, self.jobs, self.python, on_output)
+        running = tools.run(
+            calls, self.chat.model, self.jobs, self.python, on_output, settings=self.chat.settings
+        )
         async with aclosing(running):
             async for index, output in running:
                 # Reads can finish out of order. Attach news only once the whole

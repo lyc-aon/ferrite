@@ -15,26 +15,17 @@ from ferrite import attachments, edits, shell, web
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
-from ferrite.models import Call, Json, Model, Output
+from ferrite.models import Call, Model, Output, Tool
+from ferrite.preferences import Settings
 from ferrite.python import Python
 
 _READ_ONLY = {"read", "search"}
 """Everything else, including job inspection (which consumes output), runs alone."""
-_MAX_READS = 4
-"""Bound concurrent requests, open files and media decoders per tool batch."""
 _MAX_OUTPUT = 50_000
 """The most one call returns, in bytes."""
 _MIN_OUTPUT = 2_000
 _CONTEXT_LEN = 32_768
 """Assumed for models that do not say."""
-
-
-@dataclass(frozen=True)
-class Tool:
-    name: str
-    description: str
-    parameters: Json
-    """The JSON schema of its arguments."""
 
 
 ALL = (
@@ -256,6 +247,8 @@ async def run(
     jobs: Jobs,
     python: Python,
     on_output: Callable[[int, str], object],
+    *,
+    settings: Settings | None = None,
 ) -> AsyncGenerator[tuple[int, Output]]:
     """Yield results as they finish, indexed by the model's original call order.
     Only consecutive reads and searches may overlap. `on_output` hears what a
@@ -263,12 +256,22 @@ async def run(
     room = (model.context_len or _CONTEXT_LEN) // 4 * 3 // max(len(calls), 1)
     room = min(max(room, _MIN_OUTPUT), _MAX_OUTPUT)
     page_locks: dict[str, asyncio.Lock] = {}
+    policy = settings or Settings()
 
     async def one(index: int) -> tuple[int, Output]:
         began = time.monotonic()
+        call = calls[index]
         try:
+            if not policy.allows(call.name):
+                raise FerriteError(f"{call.name} is disabled by /settings")
             result = await _run(
-                calls[index], room, jobs, python, page_locks, lambda text: on_output(index, text)
+                call,
+                room,
+                jobs,
+                python,
+                page_locks,
+                policy.web,
+                lambda text: on_output(index, text),
             )
         except (FerriteError, OSError) as error:
             result = Result(f"Error: {_explain(error)}", failed=True)
@@ -287,7 +290,9 @@ async def run(
         while index < len(calls) or reads:
             # Fill free slots without looking past a write or other ordered call.
             while (
-                index < len(calls) and calls[index].name in _READ_ONLY and len(reads) < _MAX_READS
+                index < len(calls)
+                and calls[index].name in _READ_ONLY
+                and len(reads) < policy.parallel
             ):
                 reads.add(asyncio.create_task(one(index)))
                 index += 1
@@ -313,12 +318,15 @@ async def _run(
     jobs: Jobs,
     python: Python,
     page_locks: dict[str, asyncio.Lock],
+    allow_web: bool,
     on_output: Callable[[str], object],
 ) -> Result:
     match call.name:
         case "read":
             args = _arguments(call, Read)
             if args.path.startswith(("https://", "http://")):
+                if not allow_web:
+                    raise FerriteError("web pages are disabled by /settings")
                 # A continuation depends on the first read filling the page cache.
                 async with page_locks.setdefault(args.path, asyncio.Lock()):
                     page = await web.page(args.path, again=args.offset is not None)

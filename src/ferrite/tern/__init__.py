@@ -21,8 +21,10 @@ from ferrite.backends.responses import USAGE_URL
 from ferrite.completion import Completions
 from ferrite.errors import FerriteError
 from ferrite.login import Menu
+from ferrite.preferences import Panel
 from ferrite.tern.chats import Chats
 from ferrite.tern.composer import Composer, chord
+from ferrite.tern.panel import Controls
 from ferrite.tern.transcript import Transcript
 
 _EDITOR = "dock.stack.composer.line.editor"
@@ -80,6 +82,7 @@ class Window:
         """The marked row of the open list of models."""
         self._menu: Menu | None = None
         self._chats: Chats | None = None
+        self._controls: Controls | None = None
         self._start_folder = Path.cwd()
         self._title: str | None = None
         self._changed = asyncio.Event()
@@ -129,6 +132,12 @@ class Window:
         self._menu = menu
         self._picker = 0 if menu else self._row_in_use()
 
+    def show_panel(self, panel: Panel) -> None:
+        self._controls = Controls(panel, self._close_panel)
+
+    def _close_panel(self) -> None:
+        self._controls = None
+
     def show_chats(self) -> None:
         try:
             self._chats = Chats(
@@ -159,6 +168,9 @@ class Window:
 
     def _key(self, key: Key) -> bool:
         """Returns `False` to quit."""
+        if self._controls:
+            self._controls.key(key)
+            return True
         if self._chats:
             try:
                 self._chats.key(key)
@@ -315,7 +327,9 @@ class Window:
         app = self._app
         layer = None
         self._completions.update(self._composer.text, self._composer.caret)
-        if self._chats:
+        if self._controls:
+            layer = ui.col(self._controls.view())
+        elif self._chats:
             layer = ui.col(self._chats.view())
         elif self._picker is not None:
             layer = ui.col(self._picker_view(self._picker))

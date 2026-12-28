@@ -148,7 +148,7 @@ async def _run(options: argparse.Namespace) -> int:
     if options.url:
         # Naming a server means wanting its models, not the last one used.
         settings.model = None
-    chat = Chat(system=options.system)
+    chat = Chat(system=options.system, settings=settings, wanted=settings.effort)
     files = attachments.prepare(options.attach)
     async with _backends(options.url or DEFAULT_URL) as backends:
         if options.prompt:

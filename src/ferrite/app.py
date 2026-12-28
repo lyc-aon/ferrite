@@ -22,11 +22,13 @@ from ferrite.chat import Chat, Phase, Prompt
 from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu, Operation, choices
 from ferrite.models import Effort, Event, Json, Model, Provider
+from ferrite.preferences import Panel, Row
 
 SETTINGS = "settings.json"
 
 HELP = """\
-**/model** or **^L** choose a model · **/login** accounts · **/logout** sign out
+**/settings** preferences · **/model** or **^L** choose a model · **/login** accounts · \
+**/logout** sign out
 
 **/** find a command · **@** find a file · **Tab** complete a path · **↑/↓** select · \
 **Tab** or **Enter** insert · **Esc** dismiss
@@ -74,6 +76,8 @@ class View(Protocol):
         """Something is different. Called often, so drawing should wait a little."""
         ...
 
+    def show_panel(self, panel: Panel) -> None: ...
+
     def show_models(self, menu: Menu | None = None) -> None: ...
 
     def show_chats(self) -> None:
@@ -89,6 +93,7 @@ class App:
         self, backends: Backends, chat: Chat, settings: Settings, wanted: str | None = None
     ) -> None:
         self.chat = chat
+        self.chat.settings = settings
         self.chats = 0
         """Counts the chats there were, so that views notice when one is left."""
         self.catalog = Catalog()
@@ -322,6 +327,8 @@ class App:
                 return False
             case "/help", "":
                 self.notice = f"{HELP}\n\n{self.view.more_help}".strip()
+            case "/settings", "":
+                self.view.show_panel(Panel("Settings", self._preferences))
             case "/agents", action:
                 self._agents(action)
             case "/new", "":
@@ -790,14 +797,52 @@ class App:
         self._suggest()
         self.view.changed()
 
-    # Odds and ends
+    # Settings
+
+    def _preferences(self) -> list[Row]:
+        settings = self._settings
+
+        def option(label: str, key: str, values: tuple[object, ...], suffix: str = "") -> Row:
+            current = settings.suggests if key == "suggest" else getattr(settings, key)
+            display = ("On" if current else "Off") if isinstance(current, bool) else str(current)
+
+            def change(step: int) -> None:
+                value = values[(values.index(current) + step) % len(values)]
+                self._remember(**{key: value})
+                setattr(settings, key, value)
+                if key == "effort":
+                    self.chat.wanted = settings.effort
+                elif key == "suggest":
+                    self._drop_suggestion()
+                    if settings.suggests:
+                        self._suggest()
+                elif key in ("reasoning", "expand"):
+                    self.chats += 1  # Redraw turns with their new display defaults.
+                self.view.changed()
+
+            return Row(label, display + suffix, change)
+
+        toggle = (False, True)
+        return [
+            Row("Model", self.model_label, open=self.choose_model),
+            option("Default effort", "effort", tuple(Effort)),
+            option("Suggested messages", "suggest", toggle),
+            option("Auto-compact at", "compact", (60, 70, 80, 90), "%"),
+            option("Show reasoning", "reasoning", toggle),
+            option("Expand tool results", "expand", toggle),
+            option("Tool access", "access", ("Full", "Read only", "Off")),
+            option("Parallel reads", "parallel", (1, 2, 4, 8)),
+            option("Web search & pages", "web", toggle),
+            Row("AGENTS.md", "Review", open=lambda: self.submit("/agents")),
+        ]
 
     def _remember(self, **changes: object) -> None:
         """Saves changed settings for the next time. This run may have started
         with others than those saved, so only the changes go in."""
         path = store.path(SETTINGS)
         try:
-            store.write(path, store.read(path, Settings).model_copy(update=changes))
+            with store.locked(path):
+                store.write(path, store.read(path, Settings).model_copy(update=changes))
         except (FerriteError, OSError) as error:
             self.notice = f"Could not save the settings: {error}"
 

@@ -6,24 +6,13 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from ferrite.auth import Auth
 from ferrite.backends import anthropic, http, responses, sse
 from ferrite.errors import FerriteError
 from ferrite.models import Answer, Done, Effort, Event, Json, Model, Provider, Request
-
-
-class Settings(BaseModel):
-    """What ferrite remembers between runs."""
-
-    model: tuple[Provider, str] | None = None
-    suggest: bool | None = None
-    """Whether to suggest the next message; yes if never set."""
-
-    @property
-    def suggests(self) -> bool:
-        return self.suggest is not False
+from ferrite.preferences import Settings as Settings
 
 
 @dataclass
