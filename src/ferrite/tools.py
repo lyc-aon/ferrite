@@ -1,15 +1,16 @@
 """What the model can do besides talking."""
 
 import asyncio
+import io
 import json
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
 
-from ferrite import attachments, edits, shell
+from ferrite import attachments, edits, shell, web
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
@@ -34,18 +35,21 @@ ALL = (
     Tool(
         name="read",
         description=(
-            "Reads a text file, looks at a picture or PDF, or lists a folder. Lines of text come "
-            "numbered as `12: text`; the numbers are not part of the file. Long files come in "
-            "parts: the last line then says which offset to go on from. Read only the parts you "
-            "need. Of video and sound you get frames and a waveform. For one page of a PDF, make "
-            "a picture of it with pdftoppm."
+            "Reads a text file or web page, looks at a picture or PDF, or lists a folder. Lines "
+            "of text come numbered as `12: text`; the numbers are not part of the file. Long "
+            "files come in parts: the last line then says which offset to go on from. Read only "
+            "the parts you need. Of video and sound you get frames and a waveform. For one page "
+            "of a PDF, make a picture of it with pdftoppm."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "File or folder, absolute or relative to the working directory",
+                    "description": (
+                        "File or folder, absolute or relative to the working directory, or an "
+                        "https address"
+                    ),
                 },
                 "offset": {
                     "type": "integer",
@@ -213,7 +217,11 @@ async def run(
 async def _run(call: Call, room: int, jobs: Jobs, on_output: Callable[[str], object]) -> Result:
     match call.name:
         case "read":
-            return await asyncio.to_thread(read, _arguments(call, Read), room)
+            args = _arguments(call, Read)
+            if args.path.startswith(("https://", "http://")):
+                page = await web.page(args.path, again=args.offset is not None)
+                return _part(io.BytesIO(page.encode()), args.path, args, room)
+            return await asyncio.to_thread(read, args, room)
         case "edit":
             args = _arguments(call, Edit)
             change = await asyncio.to_thread(
@@ -305,32 +313,37 @@ def read(args: Read, room: int) -> Result:
     if b"\0" in head or head.startswith(b"%PDF-"):
         return _look(path, room)
 
+    with path.open("rb") as file:
+        return _part(file, path, args, room)
+
+
+def _part(content: Iterable[bytes], source: object, args: Read, room: int) -> Result:
+    """The lines asked for, as far as there is room."""
     first = max(args.offset or 1, 1)
     end = first + args.limit if args.limit is not None else None
     lines: list[str] = []
     used = number = 0
     # The first line that no longer fits.
     cut = None
-    with path.open("rb") as file:
-        for number, line in enumerate(file, 1):
-            if b"\0" in line:
-                raise FerriteError(f"{path} is not a text file")
-            if number < first or (end is not None and number >= end) or cut is not None:
-                continue
-            line = line.rstrip(b"\r\n")
-            if used + len(line) + 8 <= room:
-                lines.append(f"{number}: {line.decode(errors='replace')}\n")
-                used += len(lines[-1].encode())
-            elif not lines:
-                start = line[:room].decode(errors="ignore")
-                lines.append(f"{number}: {start}… [line cut]\n")
-                used = room
-            else:
-                cut = number
+    for number, line in enumerate(content, 1):
+        if b"\0" in line:
+            raise FerriteError(f"{source} is not a text file")
+        if number < first or (end is not None and number >= end) or cut is not None:
+            continue
+        line = line.rstrip(b"\r\n")
+        if used + len(line) + 8 <= room:
+            lines.append(f"{number}: {line.decode(errors='replace')}\n")
+            used += len(lines[-1].encode())
+        elif not lines:
+            start = line[:room].decode(errors="ignore")
+            lines.append(f"{number}: {start}… [line cut]\n")
+            used = room
+        else:
+            cut = number
     if not number:
         return Result("[the file is empty]", "empty")
     if first > number:
-        raise FerriteError(f"{path} has only {number} lines")
+        raise FerriteError(f"{source} has only {number} lines")
     last = first + len(lines) - 1
     whole = first == 1 and last == number
     summary = f"{number} lines" if whole else f"lines {first}–{last} of {number}"

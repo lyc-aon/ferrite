@@ -5,7 +5,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 ![ferrite reading its own source to explain how compaction works](docs/chat.png)
 
 > [!WARNING]
-> The model changes files and runs shell commands without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that.
+> The model changes files and runs shell commands without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that. Web pages and files it reads can also try to talk it into something.
 
 ## What it does
 
@@ -15,6 +15,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Background jobs** for servers and long builds. When one ends, the model is told and goes on with its work, unless you had stopped it. `/jobs` lists and stops them; they end when ferrite closes or the chat is left.
 - **Reading files and folders**, in parts sized to the model's context. Models that can see also look at pictures and PDFs this way, such as a screenshot they just made. ferrite also knows where its own source is, so you can ask it about itself.
+- **Reading web pages** as plain text. Pages that only work with JavaScript come out empty.
 - **Editing and writing files**, with a diff of every change in the chat. Edits replace exact text, and are refused if it is missing or not unique.
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
@@ -115,7 +116,7 @@ Everything runs on one asyncio event loop.
 | [`agent.py`](src/ferrite/agent.py) | the agent loop: ask the model, run the tools it calls, make room when the chat is full, and go on until it is done |
 | [`chat.py`](src/ferrite/chat.py) | the conversation, and what of it the model gets to see |
 | [`compact.py`](src/ferrite/compact.py) | writing the note that replaces older turns |
-| [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`jobs.py`](src/ferrite/jobs.py) | what the model can do |
+| [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`jobs.py`](src/ferrite/jobs.py), [`web.py`](src/ferrite/web.py) | what the model can do |
 | [`backends/`](src/ferrite/backends) | the Anthropic Messages and OpenAI Responses APIs, as one stream of events |
 | [`auth.py`](src/ferrite/auth.py), [`login.py`](src/ferrite/login.py) | browser sign-in and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |
