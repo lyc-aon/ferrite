@@ -1,8 +1,11 @@
-"""Web pages as text."""
+"""Web pages as text, and finding them."""
 
 import codecs
+import json
+import os
 import re
 from html.parser import HTMLParser
+from typing import Any
 from urllib.parse import urljoin
 
 import httpx
@@ -10,6 +13,9 @@ import httpx
 from ferrite import __version__
 from ferrite.errors import FerriteError
 
+_SEARCH = "https://mcp.exa.ai/mcp"
+"""Meant for programs, and free without a key up to a limit."""
+_RESULTS = 5
 _MAX_PAGE = 5 * 1024 * 1024
 _TIMEOUT = 30.0
 _KEPT = 8
@@ -32,7 +38,7 @@ async def page(url: str, *, again: bool = False) -> str:
     same as before."""
     if again and url in _pages:
         return _pages[url]
-    data, response = await _fetch(url)
+    data, response = await _fetch("GET", url)
     kind = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     if kind in ("text/html", "application/xhtml+xml", ""):
         text = to_markdown(_decode(data, response, html=True), str(response.url))
@@ -47,18 +53,56 @@ async def page(url: str, *, again: bool = False) -> str:
     return text
 
 
-async def _fetch(url: str) -> tuple[bytes, httpx.Response]:
+async def search(query: str) -> str:
+    """What Exa finds, with excerpts. Empty if that is nothing."""
+    if not query.strip():
+        raise FerriteError("the query is empty")
+    key = os.environ.get("EXA_API_KEY")
+    call = {"name": "web_search_exa", "arguments": {"query": query, "numResults": _RESULTS}}
+    data, _ = await _fetch(
+        "POST",
+        _SEARCH,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call},
+        headers={"accept": "application/json, text/event-stream"}
+        | ({"x-api-key": key} if key else {}),
+    )
+    # The answer comes as it is, or as an event.
+    lines = data.decode(errors="replace").splitlines()
+    events = [line.removeprefix("data:") for line in lines if line.startswith("data:")]
     try:
-        async with client() as http, http.stream("GET", url) as response:
+        answer = json.loads(events[-1] if events else "\n".join(lines))
+    except ValueError as error:
+        raise FerriteError("unexpected answer from Exa") from error
+    match answer:
+        case {"result": {"_meta": {"ai.exa/rateLimited": True}}}:
+            raise FerriteError(
+                "Exa's free searches are used up. Try again in a moment. If that keeps failing, "
+                "tell the user that ferrite takes a key of their own from EXA_API_KEY."
+            )
+        case {"result": {"content": [{"text": str(text)}, *_], **rest}}:
+            if rest.get("isError"):
+                raise FerriteError(f"Exa: {text}")
+            return text.strip()
+        case {"result": {"content": []}}:
+            return ""
+        case {"error": {"message": str(message)}}:
+            raise FerriteError(f"Exa: {message}")
+        case _:
+            raise FerriteError("unexpected answer from Exa")
+
+
+async def _fetch(method: str, url: str, **options: Any) -> tuple[bytes, httpx.Response]:
+    try:
+        async with client() as http, http.stream(method, url, **options) as response:
             if not response.is_success:
                 status = f"{response.status_code} {response.reason_phrase}"
                 raise FerriteError(f"{url}: {status}")
-            data = bytearray()
+            content = bytearray()
             async for chunk in response.aiter_bytes():
-                data += chunk
-                if len(data) > _MAX_PAGE:
+                content += chunk
+                if len(content) > _MAX_PAGE:
                     raise FerriteError(f"{url} is larger than {_MAX_PAGE // 1024 // 1024} MiB")
-            return bytes(data), response
+            return bytes(content), response
     except httpx.InvalidURL as error:
         raise FerriteError(f"bad address {url}: {error}") from error
     except httpx.HTTPError as error:

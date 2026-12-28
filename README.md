@@ -15,7 +15,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Background jobs** for servers and long builds. When one ends, the model is told and goes on with its work, unless you had stopped it. `/jobs` lists and stops them; they end when ferrite closes or the chat is left.
 - **Reading files and folders**, in parts sized to the model's context. Models that can see also look at pictures and PDFs this way, such as a screenshot they just made. ferrite also knows where its own source is, so you can ask it about itself.
-- **Reading web pages** as plain text. Pages that only work with JavaScript come out empty.
+- **Searching the web and reading pages** as plain text. Searches go to [Exa](https://exa.ai), which allows some without a key; set `EXA_API_KEY` to use your own. Pages that only work with JavaScript come out empty.
 - **Editing and writing files**, with a diff of every change in the chat. Edits replace exact text, and are refused if it is missing or not unique.
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
@@ -104,7 +104,7 @@ Install FFmpeg 7+ and Poppler for local video, audio and PDF previews (`brew ins
 
 ## Good to know
 
-- What the model reads, and what its commands print, goes to whichever model you picked.
+- What the model reads, and what its commands print, goes to whichever model you picked. What it searches for goes to Exa.
 - Your sign-ins and your chats, including what the model read, are kept in `~/.config/ferrite` (or `$XDG_CONFIG_HOME/ferrite`), readable only by you. Pasted pictures are kept there too, in `pastes`.
 
 ## How it works

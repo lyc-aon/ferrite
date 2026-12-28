@@ -218,6 +218,7 @@ def _call(key: str, call: Call, pictures: Callable[[Attachment], Node], *, stopp
     title, target = tools.describe(call)
     kinds: dict[str, tuple[ui.TargetKind, str]] = {
         "read": ("path", "read"),
+        "search": ("query", "read"),
         "edit": ("path", "write"),
         "write": ("path", "write"),
         "bash": ("command", "execute"),

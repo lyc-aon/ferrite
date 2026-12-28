@@ -61,6 +61,23 @@ ALL = (
         },
     ),
     Tool(
+        name="search",
+        description=(
+            "Searches the web, and gives addresses with excerpts. Read a page itself where the "
+            "excerpt leaves something open."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "What the page you want would be about, in a few words or more",
+                }
+            },
+            "required": ["query"],
+        },
+    ),
+    Tool(
         name="edit",
         description=(
             "Changes part of a text file by replacing `old` with `new`. `old` has to match the "
@@ -151,6 +168,10 @@ class Read(BaseModel):
     limit: int | None = None
 
 
+class Search(BaseModel):
+    query: str
+
+
 class Edit(BaseModel):
     path: str
     old: str
@@ -222,6 +243,13 @@ async def _run(call: Call, room: int, jobs: Jobs, on_output: Callable[[str], obj
                 page = await web.page(args.path, again=args.offset is not None)
                 return _part(io.BytesIO(page.encode()), args.path, args, room)
             return await asyncio.to_thread(read, args, room)
+        case "search":
+            found = await web.search(_arguments(call, Search).query)
+            if not found:
+                return Result("[nothing found]", "nothing found")
+            count = found.count("\nURL: ")
+            text = found.encode()[:room].decode(errors="ignore")
+            return Result(text, "1 result" if count == 1 else f"{count} results")
         case "edit":
             args = _arguments(call, Edit)
             change = await asyncio.to_thread(
@@ -271,6 +299,7 @@ def _explain(error: Exception) -> str:
 
 _TITLES = {
     "read": ("Read", "path"),
+    "search": ("Search", "query"),
     "edit": ("Edit", "path"),
     "write": ("Write", "path"),
     "bash": ("Run", "command"),

@@ -1,5 +1,6 @@
 """Pages from the web, served by the test itself."""
 
+import json
 from collections.abc import Callable
 
 import httpx
@@ -7,6 +8,7 @@ import pytest
 from test_edits import use
 
 from ferrite import web
+from ferrite.models import Json
 
 PAGE = """<!doctype html><html><head><title>Tea &amp;
  cake</title><style>p { color: red }</style></head><body>
@@ -127,3 +129,54 @@ async def test_what_is_not_a_page(site: Callable[[Answer], None], monkeypatch: p
 
 
 HTML = {"content-type": "text/html"}
+
+
+FOUND = """Title: Tea & time
+URL: https://tea.example/
+Highlights:
+All about tea.
+
+---
+
+Title: Cups
+URL: https://cup.example/"""
+
+
+async def test_search_gives_what_it_found(
+    site: Callable[[Answer], None], monkeypatch: pytest.MonkeyPatch
+):
+    reply: Json = {}
+    key = ""
+    asked: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, **reply})
+        # As an event, then as it is.
+        return httpx.Response(200, text=f"event: message\ndata: {body}\n\n" if key else body)
+
+    site(answer)
+    for key in ("secret", ""):
+        monkeypatch.setenv("EXA_API_KEY", key)
+        reply = {"result": {"content": [{"type": "text", "text": FOUND}]}}
+        found = await use("search", query="tea & cake")
+        assert (found.failed, found.summary, found.text) == (False, "2 results", FOUND)
+        assert asked[-1].headers.get("x-api-key", "") == key
+        assert json.loads(asked[-1].content)["params"]["arguments"]["query"] == "tea & cake"
+
+    reply = {"result": {"content": []}}
+    assert (await use("search", query="xyzzy")).text == "[nothing found]"
+    limited = {"_meta": {"ai.exa/rateLimited": True}, "isError": True}
+    failures: list[tuple[Json, str]] = [
+        ({"result": {**limited, "content": [{"type": "text", "text": "Sign up!"}]}}, "EXA_API_KEY"),
+        ({"result": {"isError": True, "content": [{"type": "text", "text": "Bad"}]}}, "Exa: Bad"),
+        ({"error": {"message": "No such tool"}}, "No such tool"),
+        ({"result": None}, "unexpected"),
+    ]
+    for failure, says in failures:
+        reply = failure
+        failed = await use("search", query="tea")
+        assert failed.failed
+        assert says in failed.text
+        assert "Sign up" not in failed.text
+    assert (await use("search", query=" ")).failed
