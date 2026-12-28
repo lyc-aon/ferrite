@@ -78,6 +78,7 @@ class Window:
         """The marked row of the open list of models."""
         self._menu: Menu | None = None
         self._chats: Chats | None = None
+        self._start_folder = Path.cwd()
         self._title: str | None = None
         self._changed = asyncio.Event()
         self._ended = asyncio.Event()
@@ -89,6 +90,7 @@ class Window:
         loop = asyncio.get_running_loop()
         with self._session:
             self._app.start(self, start)
+            self._show_folder(self._start_folder)
             self._draw()
             self._surface.focus(_EDITOR)
             loop.add_reader(sys.stdin, self._read)
@@ -104,6 +106,7 @@ class Window:
                 drawing.cancel()
                 self._app.close()
                 # Gives the tab back to the shell.
+                self._show_folder(self._start_folder)
                 self._session.write(b"\x1b]0;\x07")
 
     # What the app asks of its view
@@ -242,6 +245,11 @@ class Window:
     def _open_chat(self, path: Path) -> None:
         self._chats = None
         self._app.open_chat(path)
+        self._show_folder(Path.cwd())
+
+    def _show_folder(self, folder: Path) -> None:
+        # Tern's composer gets its folder from the terminal's OSC 7, not os.chdir.
+        self._session.write(f"\x1b]7;{folder.as_uri()}\x07".encode())
 
     def _close_chats(self) -> None:
         self._chats = None

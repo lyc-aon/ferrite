@@ -26,8 +26,8 @@ SIGN_IN = "sign-in"
 
 def _line(left: Content, right: str, width: int) -> Content:
     """Text at both ends of a line."""
-    room = max(width - len(right) - 2, 1)
-    left = left.truncate(room, ellipsis=True).pad_right(max(room - left.cell_length, 0))
+    room = max(width - Content(right).cell_length - 2, 1)
+    left = left.truncate(room, ellipsis=True, pad=True)
     return Content.assemble(left, "  ", (right, "dim"))
 
 
@@ -139,10 +139,9 @@ class ChatDialog(Dialog[Path]):
 
     def __init__(self, current: Path | None) -> None:
         super().__init__()
-        self._chats = sessions.summaries()
+        self._chats = sessions.summaries(current=current)
         self._here = Path.cwd()
-        # Rather than an empty list.
-        self._everywhere = all(chat.folder != self._here for chat in self._chats)
+        self._everywhere = True
         self._shown: list[sessions.Summary] = []
         self._deleting = False
         """Asking whether to delete the marked chat."""
@@ -186,11 +185,15 @@ class ChatDialog(Dialog[Path]):
         self._show_keys()
 
     def _row(self, chat: sessions.Summary, width: int) -> Option:
-        facts = f"{short_size(chat.size):>8}  {short_age(time.time() - chat.changed):>4}"
-        if self._everywhere and width > 60:
-            facts = f"{short_path(chat.folder)[-(width // 3) :]}{facts}"
-        is_open = chat.path == self._current
-        title = Content.styled(without_icon(chat.title), "bold" if is_open else "")
+        # Keep the end of the path visible even in narrow terminals.
+        path = short_path(chat.folder)
+        facts = Content(path[::-1]).truncate(width // 3, ellipsis=True).plain[::-1]
+        if width > 60:
+            facts += f"  {short_size(chat.size):>7}"
+        if width > 32:
+            facts += f"  {short_age(time.time() - chat.changed):>4}"
+        name = ("🔒 " if chat.locked else "") + without_icon(chat.title)
+        title = Content.styled(name, "bold" if chat.path == self._current else "")
         return Option(_line(title, facts, width))
 
     def _show_keys(self) -> None:

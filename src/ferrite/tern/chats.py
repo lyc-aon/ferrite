@@ -19,10 +19,9 @@ class Chats:
         on_open: Callable[[Path], object],
         on_close: Callable[[], object],
     ) -> None:
-        self._chats = sessions.summaries()
+        self._chats = sessions.summaries(current=current)
         self._here = Path.cwd()
-        # Rather than an empty list.
-        self._everywhere = all(chat.folder != self._here for chat in self._chats)
+        self._everywhere = True
         self._query = Composer()
         self._marked = 0
         """The row of those that show."""
@@ -104,11 +103,10 @@ class Chats:
     def view(self) -> Node:
         shown = self._shown
         columns: list[ui.PickerColumn] = [
-            {"id": "age", "format": "time", "priority": 3},
+            {"id": "folder", "format": "text", "priority": 3},
+            {"id": "age", "format": "time", "priority": 2},
             {"id": "size", "format": "dim", "priority": 1},
         ]
-        if self._everywhere:
-            columns.insert(0, {"id": "folder", "format": "text", "priority": 2})
         where = "all chats" if self._everywhere else f"chats in {short_path(self._here)}"
         other = "This folder" if self._everywhere else "All folders"
         current = [str(row) for row, chat in enumerate(shown) if chat.path == self._current]
@@ -146,7 +144,13 @@ class Chats:
         )
 
     def _item(self, row: int, chat: sessions.Summary) -> ui.PickerItem:
-        facts = {"age": short_age(time.time() - chat.changed), "size": short_size(chat.size)}
-        if self._everywhere:
-            facts["folder"] = short_path(chat.folder)
-        return {"id": str(row), "label": chat.title, "facts": facts}
+        facts = {
+            "folder": short_path(chat.folder),
+            "age": short_age(time.time() - chat.changed),
+            "size": short_size(chat.size),
+        }
+        item: ui.PickerItem = {"id": str(row), "label": chat.title, "facts": facts}
+        if chat.locked:
+            item["icon"] = "lock"
+            item["title"] = "Open in another Ferrite"
+        return item

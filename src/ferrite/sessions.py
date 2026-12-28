@@ -132,7 +132,9 @@ def _open_locked(path: Path) -> BinaryIO:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         file.close()
-        raise FerriteError("this chat is open in another ferrite") from None
+        raise FerriteError(
+            "this chat is open in another ferrite. Use /new or quit there, then try again."
+        ) from None
     return file
 
 
@@ -220,12 +222,17 @@ class Summary:
     changed: float
     """Unix seconds."""
     size: int
+    locked: bool
+    """Open elsewhere when the picker was opened. Loading still checks the lock."""
 
 
-def summaries() -> list[Summary]:
-    """All saved chats, latest first."""
-    found = [summary for path in _folder().glob("*.jsonl") if (summary := _summarize(path))]
-    return sorted(found, key=lambda summary: summary.changed, reverse=True)
+def summaries(*, current: Path | None = None) -> list[Summary]:
+    """This folder's chats first, then all others, newest first within each group."""
+    here = Path.cwd()
+    found = [
+        summary for path in _folder().glob("*.jsonl") if (summary := _summarize(path, current))
+    ]
+    return sorted(found, key=lambda chat: (chat.folder != here, -chat.changed))
 
 
 def search(chats: Sequence[Summary], query: str, folder: Path | None) -> list[Summary]:
@@ -238,11 +245,23 @@ def search(chats: Sequence[Summary], query: str, folder: Path | None) -> list[Su
     ]
 
 
-def _summarize(path: Path) -> Summary | None:
+def _summarize(path: Path, current: Path | None) -> Summary | None:
     """`None` for a file that cannot be read, which should not hide the others."""
+    locked = False
     try:
-        data = path.read_bytes()
-        changed = path.stat().st_mtime
+        with path.open("rb") as file:
+            data = file.read()
+            changed = os.fstat(file.fileno()).st_mtime
+            if path != current:
+                # Probe after reading so we never hold a lock while scanning a chat.
+                # Closing the file immediately releases any shared lock we got.
+                try:
+                    fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    locked = True
+                except OSError:
+                    # A failed probe shouldn't hide an otherwise readable chat.
+                    pass
     except OSError:
         return None
     folder = title = None
@@ -282,4 +301,5 @@ def _summarize(path: Path) -> Summary | None:
         folder=Path(folder),
         changed=changed,
         size=len(data),
+        locked=locked,
     )
