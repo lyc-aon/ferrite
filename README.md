@@ -82,6 +82,8 @@ Type `/` at the start of a message to see commands and their descriptions. Keep 
 
 Type `@` at the start of a word to search for files and folders under the current directory. `@agt` can find `src/agent.py`. Use ↑/↓ to choose, Enter or Tab to insert the path, or Esc to dismiss. This inserts text, not file contents; use `/attach` for a preview. The search skips hidden entries, symlinks and common build and dependency folders, and stops at 20,000 paths or about two seconds.
 
+Press Tab after a partial path such as `src/ag`, `../do` or `~/dev/fer`. One match fills it in; several open a list you can narrow by typing. Directories end in `/` so you can keep going. Names with spaces are quoted for `/attach`. Type a leading dot to include hidden names. With an empty message, Tab still accepts the suggested reply.
+
 ### Instructions from AGENTS.md
 
 Ferrite loads personal instructions from `~/.config/ferrite/AGENTS.md` (or `$XDG_CONFIG_HOME/ferrite/AGENTS.md`). It then looks for `AGENTS.md` in each parent directory from the filesystem root down to the working directory. More specific instructions take precedence. It doesn't scan subfolders.

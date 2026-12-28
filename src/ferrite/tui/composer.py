@@ -60,8 +60,9 @@ class Composer(TextArea):
     def update_completions(self) -> None:
         assert isinstance(self.document, Document)
         caret = self.document.get_index_from_location(self.cursor_location)
-        self.completions.update(self.text, caret)
-        if not self.selection.is_empty:
+        if self.selection.is_empty:
+            self.completions.update(self.text, caret)
+        else:
             self.completions.close()
 
     def _complete(self, start: int, end: int, text: str) -> None:
@@ -71,7 +72,7 @@ class Composer(TextArea):
 
     async def _on_key(self, event: events.Key) -> None:
         self.update_completions()
-        if self.completions.key(event.key):
+        if self.selection.is_empty and self.completions.key(event.key):
             event.stop()
             event.prevent_default()
             return

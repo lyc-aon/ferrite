@@ -99,6 +99,62 @@ def _matches(paths: list[str], query: str) -> list[Choice]:
     return [Choice(path, shlex.quote(path)) for _, path in heapq.nsmallest(50, ranked)]
 
 
+def _path_word(before: str) -> tuple[int, str] | None:
+    """Find the last path, including quoted or escaped spaces as in /attach."""
+    start = before.rfind("\n") + 1
+    quote = ""
+    escaped = False
+    for i in range(start, len(before)):
+        char = before[i]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char.isspace():
+            start = i + 1
+        elif char in "\"'" and (i == start or before[i - 1] in "\"'"):
+            quote = char
+    if start == len(before):
+        return (start, "") if before.startswith("/attach ") else None
+    try:
+        [word] = shlex.split(before[start:] + quote)
+    except ValueError:
+        return None
+    if "://" in word or (not start and word in _COMMANDS):
+        return None
+    return start, word
+
+
+def _prefixes(root: Path, word: str) -> list[Choice]:
+    """Look only in the directory specified, keeping the spelling of its path."""
+    if word in ("~", ".", ".."):
+        return [Choice(word + "/", word + "/")]
+    parent, slash, prefix = word.rpartition("/")
+    base = parent + slash
+    matches: list[str] = []
+    try:
+        with os.scandir(root / Path(base).expanduser()) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.casefold().startswith(prefix.casefold()) or not name.isprintable():
+                    continue
+                if name.startswith(".") and not prefix.startswith("."):
+                    continue
+                matches.append(name + "/" if entry.is_dir() else name)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    matches.sort(key=lambda name: (not name.startswith(prefix), name.casefold(), name))
+    choices: list[Choice] = []
+    for name in matches[:50]:
+        path = base + name
+        value = path if re.fullmatch(r"[\w./~+-]+", path) else shlex.quote(path)
+        choices.append(Choice(name, value))
+    return choices
+
+
 class Completions:
     def __init__(
         self, changed: Callable[[], None], replace: Callable[[int, int, str], None]
@@ -110,6 +166,7 @@ class Completions:
         self._query = ""
         self._paths: list[str] | None = None
         self._task: asyncio.Task[None] | None = None
+        self._auto = False
         self.title = ""
         self.choices: list[Choice] = []
         self.marked = 0
@@ -124,19 +181,34 @@ class Completions:
             self._task.cancel()
             self._task = None
         self._paths = None
+        self._auto = False
         self.title = ""
         self.choices = []
         self.marked = 0
 
     def update(self, text: str, caret: int) -> None:
         if self._draft == (text, caret):
+            # Never insert a result into text that changed during directory I/O.
+            if self._auto and len(self.choices) == 1:
+                self.choose(0)
             return
+        old, end = self._draft
+        refining = (
+            self.title == "Paths"
+            and caret >= self._start
+            and text[: self._start] == old[: self._start]
+            and text[caret:] == old[end:]
+        )
         self._draft = text, caret
         self.marked = 0
         if caret < len(text) and not text[caret].isspace():
             self.close()
             return
         before = text[:caret]
+        if self.title == "Paths":
+            self.close()
+            if refining and self._complete_path(auto=False):
+                return
         if re.fullmatch(r"/[a-zA-Z]*", before):
             self.close()
             if before not in _COMMANDS:
@@ -160,6 +232,28 @@ class Completions:
         elif not self._task:
             self.choices = []
             self._task = asyncio.create_task(self._scan())
+
+    def _complete_path(self, *, auto: bool) -> bool:
+        text, caret = self._draft
+        if caret < len(text) and not text[caret].isspace():
+            return False
+        found = _path_word(text[:caret])
+        if not found or (not auto and found[0] != self._start):
+            return False
+        self._start, word = found
+        self._auto = auto
+        self.title = "Paths"
+        self._task = asyncio.create_task(self._lookup(word))
+        self._changed()
+        return True
+
+    async def _lookup(self, word: str) -> None:
+        try:
+            self.choices = await asyncio.to_thread(_prefixes, Path.cwd(), word)
+        except OSError:
+            self.choices = []
+        self._task = None
+        self._changed()
 
     async def _scan(self) -> None:
         await asyncio.sleep(0.04)
@@ -189,7 +283,7 @@ class Completions:
     def key(self, key: str) -> bool:
         """Whether the menu took this key instead of the composer."""
         if not self.title:
-            return False
+            return key == "tab" and self._complete_path(auto=True)
         if key == "escape":
             self.close()
         elif key in ("up", "down") and self.choices:
