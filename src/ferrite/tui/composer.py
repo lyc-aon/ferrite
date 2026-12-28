@@ -7,6 +7,8 @@ from textual.binding import Binding, BindingType
 from textual.message import Message
 from textual.widgets import TextArea
 
+from ferrite.app import App
+
 
 class Composer(TextArea):
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -25,8 +27,9 @@ class Composer(TextArea):
     class Quit(Message):
         """The user wants to leave."""
 
-    def __init__(self) -> None:
+    def __init__(self, core: App) -> None:
         super().__init__(placeholder="Message", highlight_cursor_line=False)
+        self._core = core
         self._guess: str | None = None
         self._history: list[str] = []
         """Sent messages, oldest first."""
@@ -61,6 +64,23 @@ class Composer(TextArea):
                 return
         event.stop()
         event.prevent_default()
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        """Dropped files arrive as a paste of their paths. Textual itself
+        inserts what is left alone here."""
+        if self._core.paste(event.text):
+            event.stop()
+            event.prevent_default()
+
+    def action_paste(self) -> None:
+        """For the key, which terminals pass on without what is on the clipboard."""
+        self._core.paste_clipboard(self._paste_copied)
+
+    def _paste_copied(self) -> bool:
+        """Pastes text that was copied in here."""
+        before = self.text
+        super().action_paste()
+        return self.text != before
 
     def action_take_suggestion(self) -> None:
         """Puts the guess in the field, to be sent or changed."""

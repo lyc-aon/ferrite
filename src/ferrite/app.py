@@ -13,9 +13,9 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Protocol
 
-from ferrite import naming, sessions, store, suggest
+from ferrite import clipboard, naming, sessions, store, suggest
 from ferrite.agent import Agent
-from ferrite.attachments import Attachment, paths, prepare
+from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
 from ferrite.backends.responses import USAGE_URL
 from ferrite.chat import Chat, Phase, Prompt
@@ -28,7 +28,8 @@ SETTINGS = "settings.json"
 HELP = """\
 **/model** or **^L** choose a model · **/login** accounts · **/logout** sign out
 
-**/attach PATH** or **^T** add files · **/detach N** remove one · **/detach** clear files
+Drop or paste files to attach them · **^V** attach a copied file or picture · **^T** or \
+**/attach PATH** type a path · **/detach N** remove one · **/detach** clear files
 
 **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
 **/compact** shorten a long one
@@ -88,6 +89,9 @@ class App:
         self.session = sessions.Session()
         self.attachments: tuple[Attachment, ...] = ()
         self._before_attach: str | None = None
+        self._incoming: list[tuple[list[str] | None, Callable[[], bool]]] = []
+        """Files to add, or `None` for what is on the clipboard, with what to
+        do if that has none. It returns whether it did anything."""
         self._preparing: asyncio.Task[None] | None = None
         self.agent = Agent(backends, chat, on_event=self._on_event, on_problem=self._tell)
         self.view: View
@@ -122,8 +126,7 @@ class App:
 
     def close(self) -> None:
         """Leaves everything in good order."""
-        if self._preparing:
-            self._preparing.cancel()
+        self._stop_preparing()
         if self._login:
             self._login.cancel()
         self.stop()
@@ -190,7 +193,7 @@ class App:
         if self._before_attach is None and not (self._login or self.preparing or self.is_busy):
             self._before_attach = self.view.draft
             self.view.put_draft("/attach ")
-            self.notice = "Type or drop file paths · **Enter** add · **Esc** cancel"
+            self.notice = "Type a path, or drop or paste files · **Enter** add · **Esc** cancel"
             self.view.changed()
 
     def _restore_draft(self) -> None:
@@ -199,14 +202,60 @@ class App:
             self._before_attach = None
             self.notice = None
 
-    async def _attach(self, argument: str) -> None:
+    def paste(self, text: str) -> bool:
+        """Attaches pasted or dropped files. Returns `False` for text, which
+        belongs in the message."""
+        names = dropped(text)
+        if text and not names:
+            return False
+        if self.view.draft.startswith("/attach"):
+            if self._before_attach is None or self.view.draft.strip() != "/attach":
+                # Among names typed by hand.
+                return False
+            self._restore_draft()
+        # Terminals that cannot pass on a picture paste nothing.
+        self._attach(names or None)
+        return True
+
+    def paste_clipboard(self, otherwise: Callable[[], bool] = lambda: False) -> None:
+        """Attaches the files or picture on the clipboard."""
+        self._attach(None, otherwise)
+
+    def _attach(
+        self, names: list[str] | None, otherwise: Callable[[], bool] = lambda: False
+    ) -> None:
+        self._incoming.append((names, otherwise))
+        if self._preparing is None:
+            self.notice = None
+            self._preparing = self._spawn(self._prepare())
+        self.view.changed()
+
+    async def _prepare(self) -> None:
         try:
-            self.attachments = await asyncio.to_thread(prepare, paths(argument), self.attachments)
-        except FerriteError as error:
-            self.notice = str(error)
+            while self._incoming:
+                names, otherwise = self._incoming.pop(0)
+                try:
+                    if names is None:
+                        names = await asyncio.to_thread(clipboard.files)
+                    if names:
+                        found = await asyncio.to_thread(prepare, names, self.attachments)
+                        # A message that could not be sent may have come back meanwhile.
+                        files = {file.path: file for file in (*self.attachments, *found)}
+                        self.attachments = tuple(files.values())
+                    elif not otherwise():
+                        self.notice = "There is no file or picture on the clipboard."
+                except FerriteError as error:
+                    self.notice = str(error)
+                self.view.changed()
         finally:
             if self._preparing is asyncio.current_task():
                 self._preparing = None
+
+    def _stop_preparing(self) -> None:
+        self._incoming.clear()
+        if self._preparing:
+            self._preparing.cancel()
+            self._preparing = None
 
     def detach(self, file: Attachment) -> None:
         if not self.preparing:
@@ -234,7 +283,10 @@ class App:
         command, _, argument = text.partition(" ")
         match command, argument.strip():
             case "/attach", names:
-                self._preparing = self._spawn(self._attach(names))
+                try:
+                    self._attach(paths(names))
+                except FerriteError as error:
+                    self.notice = str(error)
             case "/detach", "":
                 self.attachments = ()
             case "/detach", number:
@@ -300,8 +352,7 @@ class App:
         if self._before_attach is not None:
             self._restore_draft()
         elif self._preparing:
-            self._preparing.cancel()
-            self._preparing = None
+            self._stop_preparing()
         elif self.is_busy:
             self.stop()
         elif self._login:
@@ -546,9 +597,7 @@ class App:
     def _leave_chat(self) -> None:
         """Leaves the chat, which stays on disk, for an empty one."""
         self._restore_draft()
-        if self._preparing:
-            self._preparing.cancel()
-            self._preparing = None
+        self._stop_preparing()
         self.stop()
         self.attachments = ()
         self.save()

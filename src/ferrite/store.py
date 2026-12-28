@@ -38,11 +38,16 @@ def read[T: BaseModel](path: Path, kind: type[T]) -> T:
 
 
 def write(path: Path, value: BaseModel) -> None:
-    """Replaces a JSON file in one step, so a crash leaves the old or the new one."""
+    """Replaces a JSON file."""
+    save(path, value.model_dump_json(indent=2).encode())
+
+
+def save(path: Path, data: bytes) -> None:
+    """Replaces a file in one step, so a crash leaves the old or the new one."""
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
     try:
-        with open(_create(temporary), "w") as file:
-            file.write(value.model_dump_json(indent=2))
+        with open(_create(temporary), "wb") as file:
+            file.write(data)
             file.flush()
             os.fsync(file.fileno())
         temporary.replace(path)

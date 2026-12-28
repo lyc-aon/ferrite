@@ -55,7 +55,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 
 | Command | |
 |---|---|
-| `/attach PATH …` | add files to the next message; **Ctrl+T** or **+ Attach** keeps your draft |
+| `/attach PATH …` | add files to the next message by path; **Ctrl+T** or **+ Attach** keeps your draft |
 | `/detach N`, `/detach` | remove file number N (starting at 1), or clear all |
 | `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
@@ -81,7 +81,9 @@ Outside Tern, the chat works with keys and the mouse:
 
 ### Sending files
 
-Press **Ctrl+T**, type or drop one or more paths and press **Enter**. Quote names with spaces, as in `/attach "field notes.pdf" clip.mp4`. Review the previews, then send your message. Click a draft tile in a text terminal or its × in Tern to remove it. You can send files without text. Ordinary pasted paths stay text.
+Drop files on the window, or copy them and paste. They are attached at once and your draft stays as it is; you can do this during a reply, for the next message. **Ctrl+V** attaches a copied file or picture, such as a screenshot, in terminals that do not paste those themselves. On Linux it needs `wl-paste` or `xclip`. Over SSH, the clipboard and the files are those of the machine ferrite runs on.
+
+Pasted text is taken for files only if it is nothing but full paths of files that exist. Anything else, folders included, stays text. To type a path, press **Ctrl+T** or use `/attach "field notes.pdf" clip.mp4`. Click a draft tile in a text terminal or its × in Tern to remove it. You can send files without text.
 
 The model gets the local path for its tools and, where possible, a snapshot:
 
@@ -99,7 +101,7 @@ Install FFmpeg 7+ and Poppler for local video, audio and PDF previews (`brew ins
 ## Good to know
 
 - What the model reads, and what its commands print, goes to whichever model you picked.
-- Your sign-ins and your chats, including what the model read, are kept in `~/.config/ferrite` (or `$XDG_CONFIG_HOME/ferrite`), readable only by you.
+- Your sign-ins and your chats, including what the model read, are kept in `~/.config/ferrite` (or `$XDG_CONFIG_HOME/ferrite`), readable only by you. Pasted pictures are kept there too, in `pastes`.
 
 ## How it works
 

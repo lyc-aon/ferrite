@@ -5,10 +5,12 @@ import codecs
 import io
 import math
 import mimetypes
+import os
 import shlex
 import stat
 import subprocess
 from collections.abc import Iterator, Sequence
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -20,6 +22,8 @@ from ferrite.errors import FerriteError
 _TEXT = 32 * 1024
 _PDF = 5 * 1024 * 1024
 _LIMIT = 8
+_DROP = 16 * 1024
+"""Longer pasted text is not looked at for file names."""
 
 
 class Attachment(BaseModel, frozen=True):
@@ -73,7 +77,50 @@ def paths(argument: str) -> list[str]:
         raise FerriteError(f"Check the file names: {error}") from error
     if not names:
         raise FerriteError('Use /attach "path to a file" or drop files after /attach.')
-    return [unquote(name[7:]) if name.startswith("file:///") else name for name in names]
+    return [_plain(name) for name in names]
+
+
+def dropped(text: str) -> list[str]:
+    """The files in pasted text that is nothing but full paths of files, which is
+    how terminals pass on dropped ones. Any other text gives none."""
+    # When ferrite draws text, Tern leaves out the folder it was started in, as
+    # for a shell. The space tells a dropped name from a pasted one.
+    in_tern = os.environ.get("TERM_PROGRAM") == "tern" and text.endswith(" ")
+    folder = os.environ.get("PWD") if in_tern else None
+    text = text.strip()
+    if len(text) > _DROP:
+        return []
+    # Terminals differ: as it is, one on each line, or escaped as for a shell.
+    readings = [[text], [line.strip() for line in text.splitlines() if line.strip()]]
+    with suppress(ValueError):
+        readings.append(shlex.split(text))
+    for reading in readings:
+        names: list[str] = []
+        for name in reading:
+            path = _full_path(_plain(name), folder)
+            if path is None:
+                break
+            names.append(path)
+        else:
+            if names:
+                return names
+    return []
+
+
+def _plain(name: str) -> str:
+    return unquote(name[7:]) if name.startswith("file:///") else name
+
+
+def _full_path(name: str, folder: str | None) -> str | None:
+    """`None` if this is not a file, or its folder is unknown."""
+    if folder is None and not name.startswith(("/", "~/")):
+        return None
+    try:
+        path = Path(folder or "", Path(name).expanduser())
+        return str(path) if path.is_file() else None
+    except (OSError, ValueError, RuntimeError):
+        # Too long for a name, for one.
+        return None
 
 
 def prepare(names: Sequence[str], previous: tuple[Attachment, ...] = ()) -> tuple[Attachment, ...]:

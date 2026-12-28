@@ -150,6 +150,10 @@ class Window:
                 composer.insert(app.suggestion)
             case "enter":
                 return self._send_draft()
+            case "paste" if app.paste(key.text or ""):
+                pass
+            case "ctrl+v":
+                app.paste_clipboard()
             case "ctrl+t":
                 app.begin_attach()
             case "ctrl+l":

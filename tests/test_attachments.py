@@ -2,16 +2,19 @@ import base64
 import io
 import shutil
 import subprocess
+import sys
 import wave
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from conftest import STOP, Serve, events, make_model, text, usage
 from PIL import Image
 from test_tui import running, until, write
+from textual import events as tui_events
 
-from ferrite import sessions
-from ferrite.attachments import paths, prepare
+from ferrite import clipboard, sessions
+from ferrite.attachments import dropped, paths, prepare
 from ferrite.backends import anthropic, responses
 from ferrite.chat import Chat, Prompt
 from ferrite.errors import FerriteError
@@ -151,3 +154,115 @@ async def test_attach_remove_and_send_without_a_caption(serve: Serve, tmp_path: 
         await until(user, lambda: bool(app.attachments))
         await write(user, tui, "/new")
         assert not app.attachments
+
+
+def test_only_full_paths_of_files_count_as_dropped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PWD", str(tmp_path))
+    monkeypatch.setenv("TERM_PROGRAM", "ghostty")
+    one, two = tmp_path / "it's (1) é\u202f.png", tmp_path / "b.txt"
+    for file in (one, two):
+        file.write_text("x")
+    both = [str(one), str(two)]
+    escaped = str(one).replace("'", "\\'").replace(" ", "\\ ").replace("(", "\\(")
+    for pasted in (
+        f"{escaped} {two} ",
+        f'"{one}" {two}',
+        f"{one}\n{two}\n",
+        f"file://{quote(str(one))}\r\nfile://{quote(str(two))}\r\n",
+    ):
+        assert dropped(pasted) == both, pasted
+    assert dropped(str(one)) == [str(one)]
+    assert dropped("~/b.txt") == [str(two)]
+    for pasted in (
+        "b.txt",
+        "b.txt ",
+        "",
+        "/help",
+        str(tmp_path),
+        f"look at {two}",
+        f"{two} please",
+        f"{two} {tmp_path}",
+        f"{two}.missing",
+        "/" + "x" * 5000,
+        "/a\0b",
+        "'unfinished",
+    ):
+        assert dropped(pasted) == [], pasted
+
+    # Tern's names for a program that draws text.
+    monkeypatch.setenv("TERM_PROGRAM", "tern")
+    assert dropped("'it'\\''s (1) é\u202f.png' b.txt ") == both
+    assert dropped("b.txt") == dropped("b.txt please ") == dropped(" ") == []
+
+
+def test_a_copied_picture_becomes_a_private_file(
+    tmp_path: Path, config: Path, monkeypatch: pytest.MonkeyPatch
+):
+    picture = tmp_path / "copied.png"
+    Image.new("RGB", (8, 8), "red").save(picture)
+    tool = tmp_path / "wl-paste"
+    tool.write_text(f'#!/bin/sh\n[ "$3" = image/png ] && exec /bin/cat "{picture}"\nexit 1\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with monkeypatch.context() as linux:
+        linux.setattr(sys, "platform", "linux")
+        [saved] = clipboard.files()
+        assert clipboard.files() == [saved]
+        tool.unlink()
+        assert clipboard.files() == []
+    assert Path(saved).parent == config / "pastes"
+    assert Path(saved).read_bytes() == picture.read_bytes()
+    assert Path(saved).stat().st_mode & 0o777 == 0o600
+
+
+async def test_dropping_and_pasting_keep_the_draft(
+    serve: Serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    files = [tmp_path / f"{name} file.txt" for name in "abcd"]
+    for file in files:
+        file.write_text(file.name)
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "files", lambda: copied)
+
+    async with running(serve(lambda _: events(text("ok"), STOP))) as (user, app, tui):
+        composer = tui.query_one(Composer)
+
+        def names() -> str:
+            return "".join(file.name[0] for file in app.attachments)
+
+        def paste(text: str) -> None:
+            tui.post_message(tui_events.Paste(text))
+
+        composer.insert("my draft")
+        # The second arrives while the first is being read.
+        paste(f"'{files[0]}' ")
+        paste(f"'{files[1]}' ")
+        await until(user, lambda: names() == "ab")
+        assert composer.text == "my draft"
+        # What terminals send for a copied picture.
+        copied.append(str(files[2]))
+        paste("")
+        await until(user, lambda: names() == "abc")
+        await user.press("ctrl+v")
+        await until(user, lambda: not app.preparing)
+        assert names() == "abc" and composer.text == "my draft"
+
+        # Text is still text, once.
+        paste(f" and {files[3]}")
+        await until(user, lambda: composer.text == f"my draft and {files[3]}")
+        copied.clear()
+        await user.press("ctrl+v")
+        await until(user, lambda: not app.preparing)
+        assert app.notice and "no file or picture" in app.notice
+        tui.copy_to_clipboard("!")
+        await user.press("ctrl+v")
+        await until(user, lambda: composer.text.endswith("txt!"))
+
+        # Dropping where a path was asked for needs no Enter either.
+        await user.press("ctrl+t")
+        assert composer.text == "/attach "
+        paste(f"'{files[3]}'")
+        await until(user, lambda: names() == "abcd")
+        assert composer.text.startswith("my draft")

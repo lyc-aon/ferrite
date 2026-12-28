@@ -72,7 +72,7 @@ class Tui(textual.app.App[None]):
                 yield ContextLine()
                 with Vertical(id="field"):
                     yield HorizontalScroll(id="attachments", can_focus=False)
-                    yield Composer()
+                    yield Composer(self._core)
                     with Horizontal(id="bar"):
                         yield Chip("attach", id="attach")
                         yield Chip("choose_model", id="model")
