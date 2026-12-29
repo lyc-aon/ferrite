@@ -87,7 +87,17 @@ class Prompt(BaseModel, frozen=True, defer_build=True):
 RESULTS: Literal["results"] = "results"
 """A turn that replies to the output of the calls in the turn before."""
 
-type Input = Prompt | Literal["results"]
+CONTINUE: Literal["continue"] = "continue"
+"""An explicit request to resume, not a new user message."""
+
+_RESUME = (
+    "Continue the most recent unfinished user request from where you stopped, without a recap. "
+    "Use existing results. Do not repeat completed work. Check the state of interrupted actions "
+    "before trying again. Preserve all constraints and approval requirements. This grants no "
+    "new permission. If nothing remains, say so briefly."
+)
+
+type Input = Prompt | Literal["results", "continue"]
 
 
 def _continues(input: Input) -> bool:
@@ -411,14 +421,25 @@ class Chat:
         # A task goes on with the effort picked for its prompt.
         picked = self.turns[-1].picked if _continues(input) and self.turns else None
         rating = None
-        if self.wanted == Effort.AUTO and not picked and isinstance(input, Prompt):
+        if self.wanted == Effort.AUTO and not picked:
             choices = _choices(model)
-            if len(choices) == 1:
+            if not isinstance(input, Prompt):
+                # For example, Esc during Auto before it could pick a level.
+                picked = parse_rating("", choices)
+            elif len(choices) == 1:
                 picked = choices[0]
             else:
                 rating = input.summary
         self.turns.append(Turn(input=input, model=(model.provider, model.id), picked=picked))
         items = self.items()
+        if input == CONTINUE and items:
+            # Only this request needs a cue. An unanswered prompt or completed
+            # tool result can be sent as is. Interrupted actions need extra care.
+            last = items[-1]
+            if isinstance(last, AssistantText) or (
+                isinstance(last, ToolResult) and last.call.output and last.call.output.failed
+            ):
+                items.append(UserText(_RESUME))
         system = self.instructions
         if extra and self.system is None:
             system += (
@@ -519,6 +540,19 @@ class Chat:
 
     # What the model sees
 
+    def _context_turn(self, index: int) -> Turn:
+        """A continuation reclaims the preceding prompt and visible text, like an
+        immediate steer. Never revive provisional calls or modify the saved turn."""
+        turn = self.turns[index]
+        if (turn.usage is not None or turn.phase == Phase.DONE) and (turn.answer or turn.calls):
+            return turn
+        if index + 1 < len(self.turns) and self.turns[index + 1].input == CONTINUE:
+            return turn.model_copy(update={"phase": Phase.STEERED, "calls": []})
+        return turn
+
+    def _context(self, start: int = 0, end: int | None = None) -> list[Turn]:
+        return [self._context_turn(i) for i in range(len(self.turns))[start:end]]
+
     def items(self, end: int | None = None) -> list[Item]:
         """What the model sees of the turns before `end`: the note on the
         older ones, then the others. Turns that failed or produced nothing are
@@ -538,9 +572,9 @@ class Chat:
             items += [UserText(message), AssistantText(_NOTE_REPLY)]
             if last.request is not None:
                 items.append(UserText(last.request))
-        turns = self.turns[first:end]
+        turns = self._context(first, end)
         # Earlier reasoning only matters within the task at hand.
-        task = max((i for i, turn in enumerate(turns) if not _continues(turn.input)), default=0)
+        task = next((i for i in reversed(range(len(turns))) if not _continues(turns[i].input)), 0)
         shown = self._shown(turns)
         # Only refer to full reads in this request, never across a compaction boundary.
         reads: dict[str, str] = {}
@@ -588,7 +622,8 @@ class Chat:
         # recent exchanges, without tools, reasoning, file contents or project rules.
         recent: list[Item] = []
         prompts = 0
-        for turn in reversed(self.turns):
+        for index in reversed(range(len(self.turns))):
+            turn = self._context_turn(index)
             if not turn.is_usable:
                 continue
             if turn.answer and not turn.calls:
@@ -635,6 +670,22 @@ class Chat:
             return None
         return self.model.context_len * self.settings.compact // 100
 
+    def _pending_size(self, input: Input) -> int:
+        """Unanswered prompts, including their attachments, weren't counted yet."""
+        if input != CONTINUE:
+            return _input_size(input)
+        size = 0
+        for turn in reversed(self.turns):
+            if turn.usage is not None or turn.is_usable:
+                break
+            size += _size(turn.answer)
+            if turn.input != CONTINUE:
+                if not size:
+                    return _input_size(turn.input)
+                size += _input_size(turn.input)
+                break
+        return size + _size(_RESUME)
+
     def is_full(self, input: Input) -> bool:
         """Whether the chat should be compacted before it goes on with `input`."""
         limit = self.compact_at
@@ -642,29 +693,35 @@ class Chat:
             return False
         # A note and the turns kept beside it take less than a third, so below
         # that a long prompt is what fills it.
-        return self.used + _estimate(_input_size(input)) > limit and self.used > limit * 5 // 12
+        if self.used <= limit * 5 // 12:
+            return False
+        return self.used + _estimate(self._pending_size(input)) > limit
 
     def plan_compaction(self, *, too_long: bool = False, pending: Input = RESULTS) -> compact.Plan:
         """Prepares to replace the older turns by a note. `too_long` says that
         the chat no longer fits the model."""
         model = self._need_model()
         start = self.compactions[-1].until if self.compactions else 0
-        end = len(self.turns) - bool(self.live)
+        turns = self._context()
+        end = len(turns) - bool(self.live)
         keep = min(_KEEP_TOKENS, self.used // 4)
         if model.context_len is not None:
             keep = min(keep, model.context_len // 5)
         kept, cut = 0, end
+        # An unanswered attempt can sit between the last tool results and a resume.
+        unanswered = True
         while cut > start:
-            turn = self.turns[cut - 1]
-            # The model has yet to see what its last calls returned.
-            unseen = cut == end and turn.calls
+            turn = turns[cut - 1]
+            unseen = unanswered and turn.calls
             if _estimate(kept + turn.size) > keep and not unseen:
                 break
+            if turn.answer or turn.calls or isinstance(turn.input, Prompt):
+                unanswered = False
             kept += turn.size
             cut -= 1
 
-        text = "".join(turn.written_out() for turn in self.turns[start:cut] if turn.is_usable)
-        size = sum(turn.size for turn in self.turns[start:cut])
+        text = "".join(turn.written_out() for turn in turns[start:cut] if turn.is_usable)
+        size = sum(turn.size for turn in turns[start:cut])
         if size < _MIN_COMPACT:
             raise FerriteError("the chat is too short to compact yet")
 
@@ -672,10 +729,10 @@ class Chat:
         # Rebuild the record from actual history, not from a model's previous paraphrase.
         prompts = [
             turn.input.prompt
-            for turn in self.turns[:cut]
+            for turn in turns[:cut]
             if turn.is_usable and isinstance(turn.input, Prompt) and not turn.input.label
         ]
-        recent = self.turns[max(0, cut - 100) : cut]
+        recent = turns[max(0, cut - 100) : cut]
         calls = (call for turn in recent if turn.is_usable for call in turn.calls)
         record = handoff.record(prompts, calls, min(2400, size // 5, room // 2))
         needed = max(self.used - _estimate(kept), 0) + room + 1024
@@ -691,7 +748,7 @@ class Chat:
             # only to rank excerpts, never as part of the history being replaced.
             prompts.extend(
                 turn.input.prompt
-                for turn in self.turns[cut:end]
+                for turn in turns[cut:end]
                 if turn.is_usable and isinstance(turn.input, Prompt) and not turn.input.label
             )
             if isinstance(pending, Prompt) and not pending.label:
@@ -743,7 +800,7 @@ class Chat:
         also rely on the preceding user's correction, even across two notes."""
         prompts = [
             turn.input
-            for turn in self.turns[:until]
+            for turn in self._context(end=until)
             if turn.is_usable and isinstance(turn.input, Prompt)
         ]
         if not prompts:
@@ -793,7 +850,7 @@ class Chat:
         new prompt is estimated. Some servers hang when it fills up exactly."""
         if model.context_len is None:
             return _MAX_REPLY_TOKENS
-        left = model.context_len - self.used - _estimate(_input_size(input)) - 256
+        left = model.context_len - self.used - _estimate(self._pending_size(input)) - 256
         return min(max(left, _MIN_REPLY_TOKENS), _MAX_REPLY_TOKENS)
 
 

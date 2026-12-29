@@ -81,7 +81,7 @@ class Agent:
     def _next(self, *, take: bool = False) -> Input | None:
         """Steers go with tool results, follow-ups only after a final answer.
         A prompt already awaiting a reply or retry always goes first."""
-        if isinstance(self.waiting, Prompt):
+        if self.waiting is not None and self.waiting != RESULTS:
             return self.waiting
         i = self.next_steer
         if i is None:

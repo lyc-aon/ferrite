@@ -50,7 +50,7 @@ class Composer(TextArea):
         text = self.text
         self.clear()
         self._browsing = None
-        if self._history[-1:] != [text]:
+        if text.strip() != "." and self._history[-1:] != [text]:
             self._history.append(text)
         return text
 

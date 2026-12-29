@@ -130,6 +130,12 @@ Run `/agents` to see the paths. **Review all pending files before running `/agen
 
 Instructions are snapshots. `/new`, resuming a chat and `/agents reload` discover them again. One-shot prompts use the same approvals and report skipped files on stderr. `--system` replaces the entire prompt, bypassing discovery. Use regular UTF-8 files, not symlinks. There’s no combined size limit. Ferrite skips individual files over 4 MiB rather than truncating them. Loaded instructions must still fit in the model’s context alongside the conversation. `/agents` shows file sizes and an estimated token count for loaded instructions.
 
+### Continue a task
+
+Type **`.`** alone and press **Enter** to pick up where Ferrite stopped, including after `/resume`. Ferrite resends an unanswered request with its original attachments or asks the model to continue from the existing answer and tool results. The dot isn't a chat message and doesn't grant new permissions. With files attached, `.` is ordinary text, as is `c`.
+
+During a streaming reply, `.` interrupts the stream and resumes from there. A pending steer takes priority. The shortcut does nothing during tool execution, compaction or an automatic retry wait.
+
 ### While ferrite works
 
 | Key | |

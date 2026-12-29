@@ -18,7 +18,7 @@ from ferrite.agent import Agent, Queued
 from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
 from ferrite.backends.responses import USAGE_URL
-from ferrite.chat import Chat, Phase, Prompt
+from ferrite.chat import CONTINUE, Chat, Phase, Prompt
 from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu, Operation, choices
 from ferrite.models import Answer, Effort, Event, Json, Model, Provider, Thinking
@@ -37,7 +37,7 @@ Drop or paste files to attach them · **^V** attach a copied file or picture · 
 **/attach PATH** type a path · **/detach N** remove one · **/detach** clear files
 
 **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
-**/compact** shorten a long one · **/jobs** what runs in the background
+**/compact** shorten a long one · **/jobs** what runs in the background · **.** continue this task
 
 **/agents** AGENTS.md instructions · **/effort** how hard to think · **/suggest** suggestions \
 on or off · **/quit** exit
@@ -326,6 +326,8 @@ class App:
         self._drop_suggestion()
         command, _, argument = text.partition(" ")
         match command, argument.strip():
+            case ".", "" if not self.attachments:
+                self._continue_task()
             case "/attach", names:
                 try:
                     self._attach(paths(names))
@@ -392,11 +394,34 @@ class App:
 
     def send(self, text: str, *, follow_up: bool = False) -> bool:
         """Submits what the user wrote, if `can_send`. Returns `False` to quit."""
-        if self.is_busy:
+        if not self.is_busy:
+            return self.submit(text)
+        if text.strip() == "." and not self.attachments:
+            self._continue_task()
+        else:
             self.agent.queued.append(Queued(self._prompt(text.strip()), follow_up))
-            self.view.changed()
-            return True
-        return self.submit(text)
+        self.view.changed()
+        return True
+
+    def _continue_task(self) -> None:
+        """Resume without queuing a prompt or interrupting tools, retries or compaction."""
+        if self._work:
+            live = self.chat.live
+            if not live or live.phase == Phase.CALLING or self.agent.retrying:
+                return
+            if self.agent.next_steer is not None:
+                self.steer_now()
+                return
+            self._work.cancel()
+            self.chat.stop()
+        elif not self.chat.turns and not self.chat.compactions:
+            self.notice = "Nothing to continue yet."
+            return
+        elif self.chat.model is None:
+            self.notice = "No model chosen. **/model** choose one · **/login** accounts"
+            return
+        self.agent.waiting = CONTINUE
+        self._start_work(lambda: self.agent.run(CONTINUE))
 
     def steer_now(self) -> None:
         """Empty Enter delivers a pending steer without waiting for the reply.
