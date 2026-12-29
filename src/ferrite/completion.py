@@ -21,6 +21,7 @@ _COMMANDS = {
     "/new": "Start a new chat",
     "/resume": "Open a saved chat",
     "/rename": "Name this chat",
+    "/rewind": "Edit an earlier message in a new chat",
     "/model": "Choose a model",
     "/effort": "Change reasoning effort",
     "/attach": "Attach files by path",

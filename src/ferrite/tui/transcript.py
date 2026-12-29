@@ -70,7 +70,8 @@ class Transcript(VerticalScroll, can_focus=False):
 
     async def show(self, app: App) -> None:
         """Brings the widgets up to date with the chat."""
-        if self._chat != app.chats:
+        switched = self._chat != app.chats
+        if switched:
             await self._start_over(app.chats)
         self._reasoning = app.chat.settings.reasoning
         self._expand = app.chat.settings.expand
@@ -95,8 +96,8 @@ class Transcript(VerticalScroll, can_focus=False):
 
         last = self._shown[-1][1] if self._shown else None
         self._live = last if live and isinstance(last, TurnView) else None
-        if live and live.prompt is not None and same < len(wanted):
-            # The user wants to see the reply.
+        if switched or (live and live.prompt is not None and same < len(wanted)):
+            # Start at the point being resumed, or follow a new reply.
             self.anchor()
         await self._show_waiting(app.waiting_prompt)
 

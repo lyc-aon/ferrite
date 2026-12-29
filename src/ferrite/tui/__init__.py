@@ -26,9 +26,10 @@ from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
 from ferrite.preferences import Panel, Row
+from ferrite.rewind import Message
 from ferrite.tui.attachments import Tile
 from ferrite.tui.composer import Composer
-from ferrite.tui.dialogs import SIGN_IN, ChatDialog, ModelDialog, PreferencesDialog
+from ferrite.tui.dialogs import SIGN_IN, ChatDialog, ModelDialog, PreferencesDialog, RewindDialog
 from ferrite.tui.transcript import Transcript, elapsed, spinner
 
 _FRAME = 1 / 30
@@ -154,6 +155,13 @@ class Tui(textual.app.App[None]):
 
         self.push_screen(dialog, done)
 
+    def show_rewind(self, messages: list[Message]) -> None:
+        def done(message: Message | None) -> None:
+            if message:
+                self._core.rewind_to(message)
+
+        self.push_screen(RewindDialog(messages), done)
+
     # Input
 
     @property
@@ -207,7 +215,7 @@ class Tui(textual.app.App[None]):
         if selected := self.screen.get_selected_text() or self._composer.selected_text:
             self.copy_to_clipboard(selected)
             self.screen.clear_selection()
-        elif isinstance(self.screen, ModelDialog | ChatDialog | PreferencesDialog):
+        elif isinstance(self.screen, ModelDialog | ChatDialog | RewindDialog | PreferencesDialog):
             self.screen.action_close()
         elif self._core.interrupt():
             pass
@@ -219,7 +227,7 @@ class Tui(textual.app.App[None]):
             self.exit()
 
     def action_interrupt(self) -> None:
-        self._core.interrupt()
+        self._core.escape()
 
     def action_attach(self) -> None:
         if self.screen is self.screen_stack[0]:

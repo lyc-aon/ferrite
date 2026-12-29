@@ -7,13 +7,14 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Protocol
 
-from ferrite import clipboard, guidance, naming, sessions, store, suggest
+from ferrite import clipboard, guidance, naming, rewind, sessions, store, suggest
 from ferrite.agent import Agent, Queued
 from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
@@ -38,6 +39,8 @@ Drop or paste files to attach them · **^V** attach a copied file or picture · 
 
 **/new** new conversation · **/resume** go on with an earlier one · **/rename** name this one · \
 **/compact** shorten a long one · **/jobs** what runs in the background · **.** continue this task
+
+**/rewind** or **Esc Esc** on empty · edit an earlier message in a separate chat, not files
 
 **/agents** AGENTS.md instructions · **/effort** how hard to think · **/suggest** suggestions \
 on or off · **/quit** exit
@@ -84,6 +87,8 @@ class View(Protocol):
         """Lets the user choose an earlier chat."""
         ...
 
+    def show_rewind(self, messages: list[rewind.Message]) -> None: ...
+
 
 class App:
     """Everything here runs on one event loop, so nothing needs locks: work in
@@ -109,6 +114,8 @@ class App:
         self.attachments: tuple[Attachment, ...] = ()
         self._drafts: list[Prompt] = []
         """Unsent messages recovered on stop. Never delivered automatically."""
+        self._escape_at: float | None = None
+        self._rewound_steer = False
         self._before_attach: str | None = None
         self._incoming: list[tuple[list[str] | None, Callable[[], bool]]] = []
         """Files to add, or `None` for what is on the clipboard, with what to
@@ -357,6 +364,10 @@ class App:
                 self._rename(name)
             case "/resume", "":
                 self.view.show_chats()
+            case "/rewind", "":
+                self._pick_message()
+            case "/rewind", _:
+                self.notice = "Use **/rewind** on its own, then type to search."
             case "/compact", "":
                 self._compact()
             case "/jobs", what:
@@ -469,6 +480,22 @@ class App:
         self.view.put_draft(prompt.prompt)
         self.view.changed()
 
+    def reset_escape(self) -> None:
+        self._escape_at = None
+
+    def escape(self, *, double: bool = False) -> None:
+        """Only two idle presses count. Stopping a reply never arms rewind."""
+        previous = self._escape_at
+        self.reset_escape()
+        if self.interrupt() or self.view.draft or self.attachments:
+            return
+        now = time.monotonic()
+        if double or (previous is not None and now - previous <= 0.5):
+            self._pick_message()
+            self.view.changed()
+        else:
+            self._escape_at = now
+
     def interrupt(self) -> bool:
         """Stops what is going on. Returns whether anything was."""
         if self._before_attach is not None:
@@ -515,7 +542,10 @@ class App:
             self.view.put_draft(prompt)
             return
         # Already here, so that it comes back if this is stopped before it starts.
-        waiting = self.agent.waiting = self._prompt(prompt)
+        waiting = self._prompt(prompt)
+        if self._rewound_steer:
+            waiting = waiting.model_copy(update={"steering": True})
+        self.agent.waiting = waiting
         self._start_work(lambda: self.agent.run(waiting))
 
     def _compact(self) -> None:
@@ -541,6 +571,8 @@ class App:
             self._suggest()
             self._name()
 
+        self.reset_escape()
+        self._rewound_steer = False
         self._work = self._spawn(then_follow_up())
 
     # Jobs
@@ -808,13 +840,67 @@ class App:
         self._unsaved = True
         self.notice = f"This chat is not being saved: {error}"
 
-    def _leave_chat(self) -> None:
+    def _can_rewind(self) -> bool:
+        if self.is_busy or self.preparing or self._login or self.agent.jobs.running:
+            self.notice = "Wait until Ferrite and any background jobs have finished."
+        elif self.view.draft or self.attachments:
+            self.notice = "Clear the draft and attachments before rewinding."
+        elif self._unsaved:
+            self.notice = "Can't rewind because the original chat isn't being saved."
+        else:
+            return True
+        return False
+
+    def _pick_message(self) -> None:
+        if self._can_rewind():
+            if messages := rewind.messages(self.chat.turns):
+                self.view.show_rewind(messages)
+            else:
+                self.notice = "No messages to rewind to yet."
+
+    def rewind_to(self, message: rewind.Message) -> None:
+        """Keep the original, and put just the selected message back in the editor."""
+        index = message.index
+        if not self._can_rewind():
+            self.view.changed()
+            return
+        if index >= len(self.chat.turns) or self.chat.turns[index].input is not message.prompt:
+            return
+        self.save()  # Esc may have just ended a turn.
+        if self._unsaved:
+            self.view.changed()
+            return
+        title = f"Rewind #{message.number}"
+        if index and (first := self.chat.turns[0].prompt):
+            title = naming.clean(f"{title} · {first}") or title
+        try:
+            prefix = self.session.before(self.chat, index, title)
+        except (FerriteError, OSError) as error:
+            self.notice = f"Could not rewind: {error}"
+        else:
+            rules = self.chat.guidance
+            self._leave_chat(keep_drafts=True)
+            self.chat.guidance = rules
+            self.session = prefix.session
+            self.chat.turns = prefix.turns
+            self.chat.compactions = prefix.compactions
+            self.chat.used = prefix.used
+            self._rewound_steer = message.prompt.steering
+            self.attachments = message.prompt.attachments
+            self.view.put_draft(message.prompt.prompt)
+            self.notice = "New chat · original in **/resume** · files unchanged"
+        self.view.changed()
+
+    def _leave_chat(self, *, keep_drafts: bool = False) -> None:
         """Leaves the chat, which stays on disk, for an empty one."""
         self._restore_draft()
         self._stop_preparing()
         self.stop()
         self.agent.end()
-        self._drafts.clear()
+        if not keep_drafts:
+            self._drafts.clear()
+        self.reset_escape()
+        self._rewound_steer = False
         self.attachments = ()
         self.save()
         self._drop_suggestion()

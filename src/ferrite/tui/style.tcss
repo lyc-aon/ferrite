@@ -220,7 +220,7 @@ ModelDialog {
     max-height: 70vh;
 }
 
-ChatDialog, PreferencesDialog {
+ChatDialog, RewindDialog, PreferencesDialog {
     align: center middle;
     background: transparent;
 }
@@ -258,6 +258,28 @@ ChatDialog, PreferencesDialog {
 
 #problems {
     text-style: dim;
+}
+
+#rewind {
+    width: 100;
+    max-width: 96%;
+    height: 80%;
+}
+
+#rewind OptionList {
+    height: 1fr;
+}
+
+#rewind OptionList > .option-list--option-highlighted {
+    text-style: bold;
+    color: ansi_bright_white;
+    background: ansi_blue;
+}
+
+#preview {
+    height: 32%;
+    border-top: solid $foreground 35%;
+    overflow-y: auto;
 }
 
 #chats {

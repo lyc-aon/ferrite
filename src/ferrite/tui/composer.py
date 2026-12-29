@@ -71,6 +71,8 @@ class Composer(TextArea):
         self.replace(text, location(start), location(end), maintain_selection_offset=False)
 
     async def _on_key(self, event: events.Key) -> None:
+        if event.key != "escape":
+            self._core.reset_escape()
         self.update_completions()
         if self.selection.is_empty and self.completions.key(event.key):
             event.stop()

@@ -22,9 +22,11 @@ from ferrite.errors import FerriteError
 from ferrite.frames import Frames
 from ferrite.login import Menu
 from ferrite.preferences import Panel
+from ferrite.rewind import Message
 from ferrite.tern.chats import Chats
 from ferrite.tern.composer import Composer, chord
 from ferrite.tern.panel import Controls
+from ferrite.tern.rewind import Rewind
 from ferrite.tern.transcript import Transcript
 
 _EDITOR = "dock.stack.composer.line.editor"
@@ -81,7 +83,7 @@ class Window:
         self._picker: int | None = None
         """The marked row of the open list of models."""
         self._menu: Menu | None = None
-        self._chats: Chats | None = None
+        self._chats: Chats | Rewind | None = None
         self._controls: Controls | None = None
         self._start_folder = Path.cwd()
         self._title: str | None = None
@@ -147,6 +149,9 @@ class Window:
         except (FerriteError, OSError) as error:
             self._app.notice = f"Could not list the chats: {error}"
 
+    def show_rewind(self, messages: list[Message]) -> None:
+        self._chats = Rewind(messages, self._app.rewind_to, self._close_chats)
+
     # Input
 
     def _read(self) -> None:
@@ -188,6 +193,12 @@ class Window:
 
     def _key(self, key: Key) -> bool:
         """Returns `False` to quit."""
+        # Two ESC bytes before the SDK flushes the first arrive as Alt+Esc.
+        double = chord(key) == "alt+escape"
+        if double:
+            key = Key("escape")
+        if key.name != "escape":
+            self._app.reset_escape()
         if self._controls:
             self._controls.key(key)
             return True
@@ -226,8 +237,8 @@ class Window:
                 app.choose_model()
             case "shift+tab":
                 app.chat.cycle_effort()
-            case "escape" if app.interrupt():
-                pass
+            case "escape":
+                app.escape(double=double)
             case "ctrl+c" if app.interrupt():
                 pass
             case "ctrl+c" if composer.text or app.attachments:

@@ -43,26 +43,52 @@ class Session:
         self._named_at = 0
         """How many prompts there were when a model last thought about the name."""
         self._saved = Seen()
+        self._usage: list[int] = []
+        """Context size recorded with each turn, for copying an earlier prefix."""
 
     def save(self, chat: Chat) -> None:
         """Writes what has happened since the last time."""
-        lines: list[Json] = []
-        for _, what in chat.news(self._saved):
+        for index, what in chat.news(self._saved):
+            lines: list[Json] = []
+            if self._file is None:
+                lines.append({"folder": str(Path.cwd())})
+                if self.name is not None:
+                    lines.append(self._name_line(self.name))
+                self.path, self._file = _create()
             data = what.model_dump(mode="json")
             match what:
                 case Turn():
-                    lines.append({"turn": {"turn": data, "used": chat.used}})
+                    if index == len(self._usage):
+                        self._usage.append(chat.used)
+                    lines.append({"turn": {"turn": data, "used": self._usage[index]}})
                 case Compaction():
                     lines.append({"compaction": data})
-        if not lines:
-            return
-        if self._file is None:
-            first: list[Json] = [{"folder": str(Path.cwd())}]
-            if self.name is not None:
-                first.append(self._name_line(self.name))
-            lines[:0] = first
-            self.path, self._file = _create()
-        self._write(lines)
+            self._write(lines)
+
+    def before(self, chat: Chat, index: int, name: str) -> "Loaded":
+        """Save a separate chat as it was just before turn `index`. A note may
+        cover only old turns but have been written much later: check `at`."""
+        if not 0 <= index < len(self._usage):
+            raise FerriteError("that message hasn't been saved")
+        copy = Session()
+        prefix = Loaded(copy, Path.cwd())
+        if not index:
+            return prefix
+        prefix.turns = chat.turns[:index]
+        prefix.compactions = [note for note in chat.compactions if note.at <= index]
+        copy._usage = self._usage[:index]
+        prefix.used = copy._usage[-1]
+        if prefix.compactions and prefix.compactions[-1].at == index:
+            prefix.used = prefix.compactions[-1].after
+        copy.set_name(name, own=False)
+        try:
+            copy.save(Chat(turns=prefix.turns, compactions=prefix.compactions, used=prefix.used))
+        except (FerriteError, OSError):
+            copy.close()
+            if copy.path:
+                copy.path.unlink(missing_ok=True)
+            raise
+        return prefix
 
     def wants_name(self, prompts: int) -> bool:
         """Whether it is time for a model to think about the name, with this
@@ -96,8 +122,10 @@ class Session:
         text = "".join(
             json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n" for line in lines
         )
+        data = text.encode()
         try:
-            self._file.write(text.encode())
+            if self._file.write(data) != len(data):
+                raise FerriteError(f"incomplete write to {self.path}")
         except OSError as error:
             raise FerriteError(f"cannot write {self.path}: {error.strerror}") from error
 
@@ -178,6 +206,7 @@ def _parse(path: Path, file: BinaryIO, data: bytes) -> Loaded:
                     loaded.folder = Path(folder)
                 case {"turn": {"turn": turn, "used": int(used)}}:
                     loaded.turns.append(Turn.model_validate(turn))
+                    session._usage.append(used)  # pyright: ignore[reportPrivateUsage]
                     loaded.used = used
                 case {"compaction": compaction}:
                     loaded.compactions.append(Compaction.model_validate(compaction))

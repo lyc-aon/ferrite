@@ -98,7 +98,7 @@ def test_command_completion_is_only_for_the_first_word():
         assert not menu.title and not menu.key("enter")
     editor.insert("/re keep this")
     menu.update(editor.text, 3)
-    assert [choice.label for choice in menu.choices] == ["/resume", "/rename"]
+    assert [choice.label for choice in menu.choices] == ["/resume", "/rename", "/rewind"]
     assert menu.key("down") and menu.key("tab")
     assert editor.text == "/rename keep this"
     assert not menu.key("enter")

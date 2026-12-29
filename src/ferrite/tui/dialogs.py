@@ -14,7 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from ferrite import sessions
+from ferrite import rewind, sessions
 from ferrite.app import App, short_age, short_path, short_size, tokens
 from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu
@@ -176,6 +176,84 @@ class PreferencesDialog(Dialog[Row]):
             self.show()
         elif row.open:
             self.dismiss(row)
+
+
+class RewindDialog(Dialog[rewind.Message]):
+    """Search earlier messages, with the context of the highlighted one."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("up", "move('cursor_up')"),
+        Binding("down", "move('cursor_down')"),
+        Binding("pageup", "move('page_up')"),
+        Binding("pagedown", "move('page_down')"),
+    ]
+
+    def __init__(self, messages: list[rewind.Message]) -> None:
+        super().__init__()
+        self._messages = messages
+        self._shown = messages
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="rewind", classes="dialog") as box:
+            box.border_title = "Rewind"
+            box.border_subtitle = "↑↓ select · ⏎ edit in new chat · esc cancel"
+            yield Input(placeholder=rewind.SEARCH, id="query", compact=True)
+            yield OptionList()
+            yield Static(id="preview")
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).can_focus = False
+        self.call_after_refresh(self._show)
+
+    @on(Input.Changed)
+    def _show(self) -> None:
+        query = self.query_one(Input).value
+        self._shown = rewind.search(self._messages, query)
+        rows = self.query_one(OptionList)
+        width = max(1, rows.scrollable_content_region.width - 1)
+        rows.clear_options()
+        rows.add_options(
+            [
+                Option(
+                    Content(f"#{m.number:<3} {m.label(query)}{m.hint}").truncate(
+                        width, ellipsis=True
+                    )
+                )
+                for m in self._shown
+            ]
+            or [Option(Content.styled("No matching messages", "dim"), disabled=True)]
+        )
+        if self._shown:
+            rows.highlighted = 0
+        self._preview()
+
+    @property
+    def _marked(self) -> rewind.Message | None:
+        row = self.query_one(OptionList).highlighted
+        return self._shown[row] if row is not None and row < len(self._shown) else None
+
+    @on(OptionList.OptionHighlighted)
+    def _preview(self) -> None:
+        preview = self.query_one("#preview", Static)
+        if message := self._marked:
+            text = message.preview(self.query_one(Input).value)
+            preview.update(
+                Content.assemble(
+                    (message.heading + "\n", "bold"), text, ("\nBefore · " + message.before, "dim")
+                )
+            )
+            preview.scroll_home(animate=False)
+        else:
+            preview.update("")
+
+    async def action_move(self, how: str) -> None:
+        await self.query_one(OptionList).run_action(how)
+
+    @on(Input.Submitted)
+    @on(OptionList.OptionSelected)
+    def _pick(self) -> None:
+        if message := self._marked:
+            self.dismiss(message)
 
 
 class ChatDialog(Dialog[Path]):

@@ -74,6 +74,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/suggest` | suggested messages on or off |
 | `/new` | start over |
 | `/resume` | go on with an earlier chat |
+| `/rewind` | edit an earlier message in a separate chat |
 | `/rename NAME` | name this chat yourself |
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
@@ -129,6 +130,12 @@ Ferrite loads personal instructions from `~/.config/ferrite/AGENTS.md` (or `$XDG
 Run `/agents` to see the paths. **Review all pending files before running `/agents trust`**: their instructions go to the model, which can run commands. Approval is remembered for each exact path and file content. New or changed project files are skipped until approved. `/agents forget` removes approvals for the listed project files. This governs automatic loading, not what the model can read with its tools.
 
 Instructions are snapshots. `/new`, resuming a chat and `/agents reload` discover them again. One-shot prompts use the same approvals and report skipped files on stderr. `--system` replaces the entire prompt, bypassing discovery. Use regular UTF-8 files, not symlinks. There’s no combined size limit. Ferrite skips individual files over 4 MiB rather than truncating them. Loaded instructions must still fit in the model’s context alongside the conversation. `/agents` shows file sizes and an estimated token count for loaded instructions.
+
+### Rewind a conversation
+
+Use **`/rewind`** or tap **Esc twice** with an empty composer while idle. Your messages appear newest first. Search by words, attachment name or message number (like `#12`). Use ↑/↓ or PgUp/PgDn to preview a message and what came just before it. Press Esc to cancel.
+
+**Enter** opens a separate chat ending just before that message. The message and its original attachments are back in the composer. Edit or replace them; nothing is sent until you submit. The original chat stays in `/resume`. Rewind doesn't change files or undo commands.
 
 ### Continue a task
 
