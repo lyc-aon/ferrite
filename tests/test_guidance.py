@@ -1,4 +1,4 @@
-"""Project instructions are local until approved and never part of a saved turn."""
+"""Project instructions load automatically and never become part of a saved turn."""
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -29,15 +29,12 @@ def project(tmp_path: Path, config: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
 
 
 @pytest.mark.parametrize("provider", [Provider.SERVER, Provider.CHATGPT, Provider.ANTHROPIC])
-def test_discovery_order_trust_and_override(project: Path, provider: Provider):
+def test_automatic_discovery_order_and_override(project: Path, provider: Provider):
     guides = guidance.discover()
     chat = Chat(model=make_model(provider=provider), guidance=guides, display="terminal rules")
     assert "personal rules" in chat.instructions and "terminal rules" in chat.instructions
-    assert "project rules" not in chat.instructions and "parent rules" not in chat.instructions
-    assert str(project / "AGENTS.md") in guides.report(brief=True)
-    guides.approve()
-    chat.guidance = guidance.discover()
-    assert not chat.guidance.report(brief=True)
+    assert str(project / "AGENTS.md") in guides.report()
+    assert not guides.report(brief=True)
     body = chat.ask(Prompt(prompt="hello")).body
     system = str(body.get("instructions", body.get("system")))
     assert (
@@ -51,16 +48,14 @@ def test_discovery_order_trust_and_override(project: Path, provider: Provider):
     assert chat.instructions == "just this"
 
 
-def test_changed_files_are_not_silently_approved(project: Path):
+def test_changes_load_on_next_discovery_even_with_old_trust_file(project: Path, config: Path):
+    (config / "trusted-agents.json").write_text("invalid old data")
     guides = guidance.discover()
     (project / "AGENTS.md").write_text("replacement")
-    guides.approve()
     assert "project rules" in guides.prompt
     updated = guidance.discover()
-    assert "parent rules" in updated.prompt and "replacement" not in updated.prompt
-    assert "Not loaded" in updated.report()
-    updated.approve(forget=True)
-    assert "parent rules" not in guidance.discover().prompt
+    assert "parent rules" in updated.prompt and "replacement" in updated.prompt
+    assert "project rules" not in updated.prompt and not updated.problems
 
 
 @pytest.mark.parametrize("provider", [Provider.SERVER, Provider.CHATGPT, Provider.ANTHROPIC])
@@ -75,9 +70,8 @@ def test_large_instructions_reach_model_in_full(project: Path, config: Path, pro
 
     guides = guidance.discover()
     assert not guides.problems and len(guides.files) == 3
-    assert personal in guides.prompt and parent not in guides.prompt and local not in guides.prompt
+    assert personal in guides.prompt and parent in guides.prompt and local in guides.prompt
     assert "136.7 KiB" in guides.report()
-    guides.approve()
     model = make_model(provider=provider, context_len=272_000)
     chat = Chat(model=model, guidance=guidance.discover())
     assert "tokens" in chat.guidance.report()
@@ -88,19 +82,16 @@ def test_large_instructions_reach_model_in_full(project: Path, config: Path, pro
     assert isinstance(system, str)
     assert system.index(personal) < system.index(parent) < system.index(local)
 
-    # A change beyond the old limit still invalidates the snapshot.
     path.write_text(local + "!")
-    updated = guidance.discover()
-    assert parent in updated.prompt and local not in updated.prompt
+    assert local + "!" in guidance.discover().prompt
 
 
-def test_large_pending_parent_cannot_crowd_out_approved_project(project: Path):
-    guidance.discover().approve()
+def test_large_parent_does_not_crowd_out_project(project: Path):
     (project.parent / "AGENTS.md").write_bytes(b"x" * (4 * 1024 * 1024))
     guides = guidance.discover()
     assert not guides.problems and len(guides.files) == 3
-    assert "project rules" in guides.prompt and "xxxx" not in guides.prompt
-    assert "Not loaded" in guides.report(brief=True)
+    assert "project rules" in guides.prompt and "xxxx" in guides.prompt
+    assert not guides.report(brief=True)
 
 
 def test_unsafe_and_oversized_files_are_skipped(project: Path):
@@ -115,11 +106,10 @@ def test_unsafe_and_oversized_files_are_skipped(project: Path):
     path.symlink_to(project / "sub" / "AGENTS.md")
     guides = guidance.discover()
     assert "not a regular file" in guides.report()
-    guides.approve()
     assert "unrelated rules" not in guides.prompt
 
 
-def test_one_shot_uses_same_trust_and_keeps_stdout_clean(
+def test_one_shot_loads_automatically_and_keeps_stdout_clean(
     project: Path, serve: Serve, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     prompts: list[str] = []
@@ -135,13 +125,10 @@ def test_one_shot_uses_same_trust_and_keeps_stdout_clean(
     monkeypatch.setattr(cli, "_backends", backends)
     assert cli.main(["hello"]) == 0
     output = capsys.readouterr()
-    assert output.out == "ok\n" and "Not loaded" in output.err
-    assert "personal rules" in prompts[0] and "project rules" not in prompts[0]
-    guidance.discover().approve()
-    assert cli.main(["hello"]) == 0
-    assert "project rules" in prompts[1]
+    assert output.out == "ok\n" and not output.err
+    assert "personal rules" in prompts[0] and "project rules" in prompts[0]
     assert cli.main(["--system", "custom", "hello"]) == 0
-    assert prompts[2] == "custom"
+    assert prompts[1] == "custom"
 
 
 async def test_commands_new_chat_and_resume(serve: Serve, project: Path):
@@ -152,10 +139,10 @@ async def test_commands_new_chat_and_resume(serve: Serve, project: Path):
         return events(text("hello"), STOP)
 
     async with running(serve(reply)) as (user, app, tui):
-        assert app.notice and "/agents trust" in app.notice
+        assert not app.notice and "project rules" in app.chat.instructions
         app.submit("/suggest")
         app.session.set_name("named", own=True)
-        await write(user, tui, "/agents trust")
+        await write(user, tui, "/agents")
         assert app.notice and "Loaded" in app.notice
         await write(user, tui, "question")
         await until(user, lambda: not app.is_busy and bool(requests))
@@ -163,15 +150,12 @@ async def test_commands_new_chat_and_resume(serve: Serve, project: Path):
         path = app.session.path
         assert path and "project rules" not in path.read_text()
         (project / "AGENTS.md").write_text("new rules")
-        app.submit("/agents reload")
         assert "new rules" not in app.chat.instructions
-        app.submit("/agents trust")
+        app.submit("/agents reload")
         assert "new rules" in app.chat.instructions
         app.submit("/new")
         assert "new rules" in app.chat.instructions
         (project / "AGENTS.md").unlink()
         app.open_chat(path)
         assert "parent rules" in app.chat.instructions and "new rules" not in app.chat.instructions
-        app.submit("/agents forget")
-        assert "parent rules" not in app.chat.instructions
         assert len(requests) == 1

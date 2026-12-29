@@ -69,7 +69,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
 | `/compact` | shorten a long chat now |
-| `/agents` | list loaded and pending AGENTS.md files · `/agents trust` approve · `/agents reload` reread · `/agents forget` revoke |
+| `/agents` | list loaded AGENTS.md files · `/agents reload` reread |
 | `/jobs`, `/jobs stop N` | what runs in the background; stop one, or all without a number |
 | `/suggest` | suggested messages on or off |
 | `/new` | start over |
@@ -93,7 +93,7 @@ Ferrite remembers model names, context limits and capabilities for up to 24 hour
 
 Open `/settings` in Tern or the text interface. ↑/↓ selects a row, ←/→ or Enter changes it, and Esc closes the panel. Changes apply immediately and are saved in `settings.json` in Ferrite's config folder. Other windows pick up saved defaults when restarted. `--model` and `--effort` override startup defaults; `/effort` and Shift+Tab change the current run only.
 
-Choose the model, default effort, suggested messages, when to compact (60–90% of context), reasoning visibility, whether tool results start expanded, and parallel reads (1, 2, 4 or 8). Hiding reasoning only changes the display. The AGENTS.md row shows the current instructions and approval commands.
+Choose the model, default effort, suggested messages, when to compact (60–90% of context), reasoning visibility, whether tool results start expanded, and parallel reads (1, 2, 4 or 8). Hiding reasoning only changes the display. The AGENTS.md row lists the loaded instruction files.
 
 **Tool access** defaults to Full. Read only permits only `read` and `search`; Off disables model tool calls. The web switch disables built-in searches and URL reads. These controls do not sandbox shell commands or Python, restrict which local files can be read, or stop existing background jobs.
 
@@ -127,9 +127,9 @@ Press Tab after a partial path such as `src/ag`, `../do` or `~/dev/fer`. One mat
 
 Ferrite loads personal instructions from `~/.config/ferrite/AGENTS.md` (or `$XDG_CONFIG_HOME/ferrite/AGENTS.md`). It then looks for `AGENTS.md` in each parent directory from the filesystem root down to the working directory. More specific instructions take precedence. It doesn't scan subfolders.
 
-Run `/agents` to see the paths. **Review all pending files before running `/agents trust`**: their instructions go to the model, which can run commands. Approval is remembered for each exact path and file content. New or changed project files are skipped until approved. `/agents forget` removes approvals for the listed project files. This governs automatic loading, not what the model can read with its tools.
+Project instructions load automatically, including in one-shot prompts. Run `/agents` to see the paths. In an unfamiliar checkout, use `--system TEXT` to skip these files and supply your own instructions.
 
-Instructions are snapshots. `/new`, resuming a chat and `/agents reload` discover them again. One-shot prompts use the same approvals and report skipped files on stderr. `--system` replaces the entire prompt, bypassing discovery. Use regular UTF-8 files, not symlinks. There’s no combined size limit. Ferrite skips individual files over 4 MiB rather than truncating them. Loaded instructions must still fit in the model’s context alongside the conversation. `/agents` shows file sizes and an estimated token count for loaded instructions.
+Instructions are snapshots. `/new`, resuming a chat and `/agents reload` discover them again. One-shot prompts report skipped files on stderr. Use regular UTF-8 files, not symlinks. There’s no combined size limit. Ferrite skips individual files over 4 MiB rather than truncating them. Loaded instructions must still fit in the model’s context alongside the conversation. `/agents` shows file sizes and an estimated token count for loaded instructions.
 
 ### Rewind a conversation
 

@@ -808,22 +808,11 @@ class App:
         if self.chat.system is not None:
             self.notice = "**--system** replaces the default instructions, including AGENTS.md."
             return
-        match action:
-            case "reload":
-                self._load_guidance()
-            case "trust" | "forget":
-                try:
-                    self.chat.guidance.approve(forget=action == "forget")
-                except (FerriteError, OSError) as error:
-                    self.notice = f"Could not save AGENTS.md approvals: {error}"
-                    return
-            case "":
-                pass
-            case _:
-                self.notice = (
-                    "Use **/agents**, **/agents reload**, **/agents trust** or **/agents forget**."
-                )
-                return
+        if action == "reload":
+            self._load_guidance()
+        elif action:
+            self.notice = "Use **/agents** or **/agents reload**."
+            return
         self.notice = self.chat.guidance.report()
 
     # Saved chats
