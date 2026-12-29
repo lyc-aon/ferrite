@@ -122,7 +122,7 @@ Ferrite loads personal instructions from `~/.config/ferrite/AGENTS.md` (or `$XDG
 
 Run `/agents` to see the paths. **Review all pending files before running `/agents trust`**: their instructions go to the model, which can run commands. Approval is remembered for each exact path and file content. New or changed project files are skipped until approved. `/agents forget` removes approvals for the listed project files. This governs automatic loading, not what the model can read with its tools.
 
-Instructions are snapshots. `/new`, resuming a chat and `/agents reload` discover them again. One-shot prompts use the same approvals and report skipped files on stderr. `--system` replaces the entire prompt, bypassing discovery. Use regular UTF-8 files, not symlinks; the combined limit is 32 KiB.
+Instructions are snapshots. `/new`, resuming a chat and `/agents reload` discover them again. One-shot prompts use the same approvals and report skipped files on stderr. `--system` replaces the entire prompt, bypassing discovery. Use regular UTF-8 files, not symlinks. There’s no combined size limit. Ferrite skips individual files over 4 MiB rather than truncating them. Loaded instructions must still fit in the model’s context alongside the conversation. `/agents` shows file sizes and an estimated token count for loaded instructions.
 
 ### While ferrite works
 

@@ -63,12 +63,54 @@ def test_changed_files_are_not_silently_approved(project: Path):
     assert "parent rules" not in guidance.discover().prompt
 
 
+@pytest.mark.parametrize("provider", [Provider.SERVER, Provider.CHATGPT, Provider.ANTHROPIC])
+def test_large_instructions_reach_model_in_full(project: Path, config: Path, provider: Provider):
+    personal = "Personal rule.\n" * 1500
+    parent = "Parent rule.\n" * 1600
+    local = "Project rule.\n" * 10000 + "Final rule: café."
+    (config / "AGENTS.md").write_text(personal)
+    (project.parent / "AGENTS.md").write_text(parent)
+    path = project / "AGENTS.md"
+    path.write_text(local)
+
+    guides = guidance.discover()
+    assert not guides.problems and len(guides.files) == 3
+    assert personal in guides.prompt and parent not in guides.prompt and local not in guides.prompt
+    assert "136.7 KiB" in guides.report()
+    guides.approve()
+    model = make_model(provider=provider, context_len=272_000)
+    chat = Chat(model=model, guidance=guidance.discover())
+    assert "tokens" in chat.guidance.report()
+    body = chat.ask(Prompt(prompt="hello")).body
+    system = body.get("instructions", body.get("system"))
+    if provider == Provider.ANTHROPIC:
+        system = "\n".join(block["text"] for block in body["system"])
+    assert isinstance(system, str)
+    assert system.index(personal) < system.index(parent) < system.index(local)
+
+    # A change beyond the old limit still invalidates the snapshot.
+    path.write_text(local + "!")
+    updated = guidance.discover()
+    assert parent in updated.prompt and local not in updated.prompt
+
+
+def test_large_pending_parent_cannot_crowd_out_approved_project(project: Path):
+    guidance.discover().approve()
+    (project.parent / "AGENTS.md").write_bytes(b"x" * (4 * 1024 * 1024))
+    guides = guidance.discover()
+    assert not guides.problems and len(guides.files) == 3
+    assert "project rules" in guides.prompt and "xxxx" not in guides.prompt
+    assert "Not loaded" in guides.report(brief=True)
+
+
 def test_unsafe_and_oversized_files_are_skipped(project: Path):
     path = project / "AGENTS.md"
     path.write_bytes(b"\xff")
     assert guidance.discover().problems
-    path.write_bytes(b"a" * (32 * 1024))
-    assert "32 KiB" in guidance.discover().report()
+    path.write_bytes(b"a" * (4 * 1024 * 1024 + 1))
+    guides = guidance.discover()
+    assert "4 MiB per-file" in guides.report()
+    assert all(guide.path != path for guide in guides.files)
     path.unlink()
     path.symlink_to(project / "sub" / "AGENTS.md")
     guides = guidance.discover()

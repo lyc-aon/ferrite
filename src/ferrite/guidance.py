@@ -12,8 +12,8 @@ from ferrite import store
 from ferrite.errors import FerriteError
 
 _NAME = "AGENTS.md"
-_LIMIT = 32 * 1024
-"""Bytes of instructions across the whole chain."""
+_MAX_FILE_BYTES = 4 * 1024 * 1024
+"""Bound each read, including untrusted files, without a shared instruction budget."""
 
 
 class Trust(BaseModel):
@@ -26,10 +26,8 @@ class Guide:
     path: Path
     text: str
     personal: bool
-
-    @property
-    def digest(self) -> str:
-        return hashlib.sha256(self.text.encode()).hexdigest()
+    size: int
+    digest: str
 
 
 @dataclass
@@ -56,13 +54,18 @@ class Guidance:
         """Show paths, never render project instructions as part of a notice."""
         lines = list(self.problems)
         pending = False
+        loaded = 0
         for guide in self.files:
+            size = f"{guide.size:,} B" if guide.size < 1024 else f"{guide.size / 1024:,.1f} KiB"
             if self.active(guide):
+                loaded += guide.size
                 if not brief:
-                    lines.append(f"Loaded: `{guide.path}`")
+                    lines.append(f"Loaded: `{guide.path}` · {size}")
             else:
                 pending = True
-                lines.append(f"Not loaded: `{guide.path}`")
+                lines.append(f"Not loaded: `{guide.path}` · {size}")
+        if loaded and not brief:
+            lines.append(f"Loaded instructions: roughly {(loaded + 2) // 3:,} tokens.")
         if pending:
             lines.append("Review these files first. **/agents trust** approves the listed files.")
         if not brief:
@@ -101,7 +104,6 @@ def discover() -> Guidance:
         result.problems.append("Cannot look for AGENTS.md: working directory unavailable.")
     else:
         paths.extend(folder / _NAME for folder in (*reversed(here.parents), here))
-    remaining = _LIMIT
     for path in dict.fromkeys(paths):
         try:
             mode = path.lstat().st_mode
@@ -114,13 +116,14 @@ def discover() -> Guidance:
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
                 if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                     raise ValueError("not a regular file")
-                data = f.read(remaining + 1)
-            if len(data) > remaining:
-                raise ValueError("over the combined 32 KiB limit")
+                data = f.read(_MAX_FILE_BYTES + 1)
+            if len(data) > _MAX_FILE_BYTES:
+                raise ValueError("over the 4 MiB per-file safety limit")
             text = data.decode("utf-8")
             if text.strip():
-                remaining -= len(data)
-                result.files.append(Guide(path, text, path == personal))
+                result.files.append(
+                    Guide(path, text, path == personal, len(data), hashlib.sha256(data).hexdigest())
+                )
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as error:
