@@ -80,7 +80,7 @@ async def test_claude_reuses_the_live_prefix_for_tools_prompts_and_compaction(
         assert (await plan.write_note(backends)).startswith("note")
 
     original, next_task, summary = sent
-    cache = {"type": "ephemeral"}
+    cache = {"type": "ephemeral", "ttl": "1h"}
     assert original["cache_control"] == next_task["cache_control"] == cache
     assert original["system"][-1]["cache_control"] == cache
     assert original["tools"][-1]["name"] == "mcp__ext_test"

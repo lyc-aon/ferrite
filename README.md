@@ -88,11 +88,11 @@ Ferrite keeps completed tool results. It can discard unfinished reasoning and un
 
 ### Prompt caching
 
-Services charge far less for the part of a request they have seen before. Ferrite only adds to the end of a conversation, so each request can reuse the one before it. On Claude plans it asks Anthropic to cache the system prompt and conversation for five minutes. On ChatGPT plans it sends a `session_id` made from the first message, which leads back to the same cache, also after `/resume` or a rewind.
+Services charge far less for the part of a request they have seen before. Ferrite only adds to the end of a conversation, so each request can reuse the one before it. On Claude plans it asks Anthropic to cache the system prompt and conversation for an hour after each use. On ChatGPT plans it sends a `session_id` made from the first message, which leads back to the same cache, also after `/resume` or a rewind.
 
 A handoff reuses the same tools, instructions and older messages, even passing test logs, and adds its directions at the end. GPT models and newer Claude models are kept from using tools for it. Ferrite never runs calls from a summary. After compaction, the new note starts a new message prefix.
 
-Cache hits depend on the provider, prompt size, timing and an exact prefix match. Changing models, tools, instructions or effort can cause a miss. Ferrite doesn't request cache writes for suggestions, effort ratings or the separate text pieces of an oversized chat.
+Cache hits depend on the provider, prompt size, timing and an exact prefix match. Changing models, tools, instructions or effort can cause a miss. When pictures and documents from tools exceed 16 MiB (64 MiB on Claude models with a 1M context), Ferrite leaves out the oldest, about a quarter of that at a time, so that not every new one costs a miss. Ferrite doesn't request cache writes for suggestions, effort ratings or the separate text pieces of an oversized chat.
 
 ### Startup
 

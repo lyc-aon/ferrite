@@ -56,6 +56,9 @@ class _Models(BaseModel):
 _CLAUDE_CODE_VERSION = "2.1.358"
 _CLAUDE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude."
 _MCP_TOOL_PREFIX = "mcp__"
+_CACHE = {"type": "ephemeral", "ttl": "1h"}
+"""People often take longer than the default five minutes to read and reply.
+Saving costs a little more, but one miss resends the whole chat."""
 _CLAUDE_BETAS = (
     "interleaved-thinking-2025-05-14",
     "fine-grained-tool-streaming-2025-05-14",
@@ -280,8 +283,8 @@ def body(request: Request, *, subscription: bool = False) -> Json:
         if request.cache:
             # Automatic caching follows the conversation. Keep the system and tools
             # independently reusable when a handoff replaces the message history.
-            system[-1]["cache_control"] = {"type": "ephemeral"}
-            body["cache_control"] = {"type": "ephemeral"}
+            system[-1]["cache_control"] = _CACHE
+            body["cache_control"] = _CACHE
         body["system"] = system
     elif request.system is not None:
         body["system"] = request.system

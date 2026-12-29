@@ -55,6 +55,8 @@ _KEEP_TOKENS = 20_000
 _MAX_SHOWN = 16 * 1024 * 1024
 """The most that pictures and documents the model looked up may add to a request,
 in bytes. Services refuse requests that are too large."""
+_MAX_SHOWN_CLAUDE = 64 * 1024 * 1024
+"""Of the 128 MB Claude takes, which has to hold attachments and text as well."""
 _MIN_COMPACT = 3_000
 """Less than this, in bytes, is not worth compacting."""
 
@@ -634,21 +636,42 @@ class Chat:
 
     def _shown(self, turns: list[Turn]) -> set[str]:
         """The calls whose pictures and documents the model still gets, by id:
-        the latest ones."""
+        the latest ones. Leaving one out changes the cached prefix, so once there
+        are too many, a quarter of the room is cleared at a time."""
+        limit, most = self._picture_room
+        found: list[tuple[int, str, int]] = []
+        for index, turn in enumerate(turns):
+            for call in turn.calls:
+                if call.output and (files := call.output.files):
+                    # A picture takes at least its share of how many may go out.
+                    count = sum(max(len(file.images), 1) for file in files)
+                    size = sum(file.encoded for file in files)
+                    found.append((index, call.id, max(size, count * limit // most)))
+        total = sum(size for _, _, size in found)
+        step = max(limit // 4, 1)
+        # This only grows, so nothing left out ever comes back.
+        excess = max(-(-(total - limit) // step) * step, 0)
         shown: set[str] = set()
-        room = _MAX_SHOWN
-        after = None
-        for turn in reversed(turns):
+        for index, id, size in found:
+            # The newest ones stay if they fit: the model may not have seen them.
+            if excess > 0 and (total > limit or index != found[-1][0]):
+                excess -= size
+                total -= size
+                continue
             # Some models refuse pictures, and would do so again every time.
-            refused = after is not None and isinstance(after.phase, Failed)
-            after = turn
-            for call in reversed(turn.calls):
-                if call.output and call.output.files and not refused:
-                    room -= sum(file.encoded for file in call.output.files)
-                    if room < 0:
-                        return shown
-                    shown.add(call.id)
+            if index + 1 == len(turns) or not isinstance(turns[index + 1].phase, Failed):
+                shown.add(id)
         return shown
+
+    @property
+    def _picture_room(self) -> tuple[int, int]:
+        """How much pictures may take, in bytes, and how many there may be."""
+        if self.model is None or self.model.provider != Provider.ANTHROPIC:
+            return _MAX_SHOWN, 1000
+        # Claude takes 600, but only 100 on models with a smaller context.
+        if (self.model.context_len or 0) >= 1_000_000:
+            return _MAX_SHOWN_CLAUDE, 500
+        return _MAX_SHOWN, 90
 
     def aside(self, question: str) -> tuple[Provider, Json] | None:
         """A request that asks something about the chat without becoming part

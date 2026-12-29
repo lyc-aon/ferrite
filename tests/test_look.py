@@ -13,9 +13,21 @@ from textual.widgets import Static
 
 from ferrite import chat as chats
 from ferrite import sessions
+from ferrite.attachments import Attachment
 from ferrite.backends import anthropic, responses
 from ferrite.chat import RESULTS, Chat, Failed, Phase, Prompt
-from ferrite.models import Answer, Call, CallMade, Done, Effort, Json, Request
+from ferrite.models import (
+    Answer,
+    Call,
+    CallMade,
+    Done,
+    Effort,
+    Json,
+    Output,
+    Provider,
+    Request,
+    ToolResult,
+)
 
 
 async def looked(path: Path, id: str = "1") -> Chat:
@@ -132,6 +144,43 @@ async def test_only_the_latest_pictures_go_out(tmp_path: Path, monkeypatch: pyte
     # What ferrite asks on its own does without them.
     aside = chat.aside("next?")
     assert aside and "base64" not in json.dumps(aside[1])
+
+
+def test_pictures_leave_in_steps_and_never_come_back(monkeypatch: pytest.MonkeyPatch):
+    def look(chat: Chat, *sizes: int) -> list[int]:
+        """Adds a turn with a picture of each size. Returns which still go out."""
+        chat.ask(RESULTS if chat.turns else Prompt(prompt="look"))
+        for i in range(len(sizes)):
+            chat.receive(CallMade(Call(id=f"{len(chat.turns)}-{i}", name="read", arguments="{}")))
+        chat.receive(Done(100, 1))
+        for i, size in enumerate(sizes):
+            file = Attachment(
+                path=Path("a.jpg"),
+                size=size,
+                modified=0,
+                mime="image/jpeg",
+                detail="",
+                images=("A" * size,),
+            )
+            chat.called(i, Output(text="", summary="", failed=False, took=0, files=(file,)))
+        items = (item for item in chat.items() if isinstance(item, ToolResult))
+        return [i for i, item in enumerate(items) if item.files]
+
+    monkeypatch.setattr(chats, "_MAX_SHOWN", 8_000)
+    chat = Chat(model=make_model())
+    firsts = [look(chat, 1_000)[0] for _ in range(16)]
+    # Two at a time, so every other new picture leaves the cached prefix alone.
+    assert firsts == [0] * 8 + [2, 2, 4, 4, 6, 6, 8, 8]
+    # What was just looked at stays while it fits, also with others beside it.
+    assert look(chat, 4_000, 3_500) == [16, 17]
+    assert look(chat, 9_000) == []
+
+    # Many small ones count too: Claude takes only so many in a request.
+    monkeypatch.setattr(chats, "_MAX_SHOWN_CLAUDE", 8_000)
+    for context, most in ((200_000, 90), (1_000_000, 500)):
+        chat = Chat(model=make_model(provider=Provider.ANTHROPIC, context_len=context))
+        counts = [len(look(chat, *[1] * 30)) for _ in range(most // 30 + 4)]
+        assert max(counts) <= most and counts[-1] > most // 2
 
 
 async def test_the_user_sees_it_too(serve: Serve, tmp_path: Path):
