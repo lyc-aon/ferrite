@@ -17,7 +17,8 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Background jobs** for servers and long builds. When one ends, the model is told and goes on with its work, unless you had stopped it. `/jobs` lists and stops them; they end when ferrite closes or the chat is left.
 - **Reading files and folders**, in parts sized to the model's context. Ferrite always reads the file again when asked. If the same complete text is still in context, it can send a short reminder instead of a second copy. The full result stays in the chat. Models that can see also look at pictures and PDFs this way, such as a screenshot they just made. ferrite also knows where its own source is, so you can ask it about itself.
 - **Parallel reads.** When the model requests independent file reads, folder listings, web pages or searches together, up to four run at once. Results appear as they finish and go back to the model in request order. Edits, writes, shell commands, Python and job controls still run one call at a time, in order.
-- **Searching the web and reading pages** as plain text. Searches go to [Exa](https://exa.ai), which allows some without a key; set `EXA_API_KEY` to use your own. Pages that only work with JavaScript come out empty.
+- **Searching the web and reading pages** as plain text. Searches go to [Exa](https://exa.ai), which allows some without a key; set `EXA_API_KEY` to use your own.
+- **Interactive pages** through [Python's `browser` helper](#interactive-pages). Watch the model use a native picture-in-picture browser in Tern, or run it headlessly.
 - **Editing and writing files**, with a diff of every change in the chat. Edits replace exact text, and are refused if it is missing or not unique.
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Diagrams, sketches and math** in replies, in Tern. The model writes them as Mermaid, SVG and TeX, and Tern draws them in your theme's colors.
@@ -95,7 +96,25 @@ Open `/settings` in Tern or the text interface. ↑/↓ selects a row, ←/→ o
 
 Choose the model, default effort, suggested messages, when to compact (60–90% of context), reasoning visibility, whether tool results start expanded, and parallel reads (1, 2, 4 or 8). Hiding reasoning only changes the display. The AGENTS.md row lists the loaded instruction files.
 
-**Tool access** defaults to Full. Read only permits only `read` and `search`; Off disables model tool calls. The web switch disables built-in searches and URL reads. These controls do not sandbox shell commands or Python, restrict which local files can be read, or stop existing background jobs.
+**Tool access** defaults to Full. Read only permits only `read` and `search`; Off disables model tool calls. The web switch disables built-in searches, URL reads and the Python browser helper. These controls do not sandbox shell commands or Python, restrict which local files can be read, or stop existing background jobs.
+
+### Interactive pages
+
+Ask ferrite to try a page, for example, “Open the local app, test the city picker and show me the result.” In Tern it opens a new picture-in-picture over the current pane. It doesn't attach to your existing tabs. No extension or extra package is needed there. Use `show=False` to keep the page off screen.
+
+The model can do this in the existing Python tool, across several calls:
+
+```python
+page = browser.open("http://localhost:3000")
+print(page.snapshot())
+page.fill("City", "Venice")
+page.click("Save")
+page.screenshot()
+```
+
+Use exact labels and button text, or in Tern a reference like `e3` from the current snapshot. `page.evaluate("() => document.title")` runs JavaScript. `page.goto(url)` navigates and `page.close()` closes just that page. Ending or resetting the Python session closes its tabs. Page content and screenshots can go to the model and into the saved chat; keep secrets and credential forms out of them.
+
+Outside Tern the helper uses optional headless Chromium. To enable it, install `playwright>=1.49` in the Python environment the project uses and run `python -m playwright install chromium --only-shell` there. Ferrite doesn't install browsers automatically.
 
 ### MCP tool servers
 
@@ -200,7 +219,7 @@ Everything runs on one asyncio event loop.
 | [`chat.py`](src/ferrite/chat.py) | the conversation, and what of it the model gets to see |
 | [`compact.py`](src/ferrite/compact.py), [`handoff.py`](src/ferrite/handoff.py) | writing the note that replaces older turns, selecting excerpts and recording facts |
 | [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`python.py`](src/ferrite/python.py), [`jobs.py`](src/ferrite/jobs.py), [`web.py`](src/ferrite/web.py) | what the model can do |
-| [`kernel.py`](src/ferrite/kernel.py) | the other side of `python.py`: a separate process that runs the model's Python code |
+| [`kernel.py`](src/ferrite/kernel.py), [`browser.py`](src/ferrite/browser.py) | the separate process that runs the model's Python code, and the browser pages it opens |
 | [`backends/`](src/ferrite/backends) | the Anthropic Messages and OpenAI Responses APIs, as one stream of events |
 | [`auth.py`](src/ferrite/auth.py), [`login.py`](src/ferrite/login.py) | browser sign-in and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |

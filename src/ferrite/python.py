@@ -50,6 +50,7 @@ class Python:
         room: int,
         fresh: bool,
         on_output: Callable[[str], object],
+        web: bool = True,
     ) -> Ran:
         """Runs code to its end, or for so many `seconds`. Cancelling this stops
         the code, but keeps the session if it can."""
@@ -68,7 +69,7 @@ class Python:
         with TemporaryDirectory(prefix="ferrite-", ignore_cleanup_errors=True) as folder:
             try:
                 async with asyncio.timeout(seconds):
-                    reply = await process.run(code, folder, on_output)
+                    reply = await process.run(code, folder, on_output, web)
             except TimeoutError:
                 await asyncio.shield(self._interrupt(process))
                 failure = f"timed out after {seconds:g} s"
@@ -196,9 +197,12 @@ class _Process:
         self.about = hello["about"] if hello else ""
         return hello is not None
 
-    async def run(self, code: str, folder: str, on_output: Callable[[str], object]) -> Json | None:
+    async def run(
+        self, code: str, folder: str, on_output: Callable[[str], object], web: bool
+    ) -> Json | None:
         assert self._writer
-        self._writer.write(json.dumps({"code": code, "folder": folder}).encode() + b"\n")
+        request = {"code": code, "folder": folder, "web": web}
+        self._writer.write(json.dumps(request).encode() + b"\n")
         return await self.reply(on_output)
 
     async def reply(self, on_output: Callable[[str], object] = lambda _: None) -> Json | None:

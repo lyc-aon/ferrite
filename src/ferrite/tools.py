@@ -405,6 +405,7 @@ async def _run(
                 room=room,
                 fresh=args.fresh,
                 on_output=on_output,
+                web=policy.web,
             )
             count = len(ran.pictures)
             shown = f"{count} picture{'s' if count > 1 else ''}" if count else ""
