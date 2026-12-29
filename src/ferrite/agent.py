@@ -185,6 +185,7 @@ class Agent:
                 remaining -= 1
                 if not remaining and not output.files and (news := self.jobs.news()):
                     output.text += f"\n\nMeanwhile:\n{news.text}"
+                    output.full_read = None
                 self.chat.called(index, output)
                 self._on_event(None)
 

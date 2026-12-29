@@ -33,11 +33,10 @@ ALL = (
     Tool(
         name="read",
         description=(
-            "Reads a text file or web page, looks at a picture or PDF, or lists a folder. Lines "
-            "of text come numbered as `12: text`; the numbers are not part of the file. Long "
-            "files come in parts: the last line then says which offset to go on from. Read only "
-            "the parts you need. Of video and sound you get frames and a waveform. For one page "
-            "of a PDF, make a picture of it with pdftoppm."
+            "Reads files and web pages or lists folders. Text has added line numbers (`12: text`) "
+            "and long results give the next offset. Use offset and limit to read just what you "
+            "need, especially to verify edits. Shows pictures, PDFs, video frames and audio "
+            "waveforms. For one PDF page, use pdftoppm."
         ),
         parameters={
             "type": "object",
@@ -114,11 +113,10 @@ ALL = (
     Tool(
         name="bash",
         description=(
-            "Runs a bash command in the working directory and returns its output, stdout and "
-            "stderr together. Every call starts a new shell, so `cd` and variables do not carry "
-            "over. There is no input and no terminal. Of long output only the beginning and the "
-            "end come back; narrow it down, or write it to a file and read that. Run servers, and "
-            "what takes minutes, in the background; they stop when ferrite closes."
+            "Runs a fresh bash shell in the working directory. No input or terminal; `cd` and "
+            "variables do not carry over. Returns stdout and stderr together, only the start and "
+            "end if long. Prefer concise output (e.g. quiet tests) without hiding warnings or "
+            "failures. Run servers and long commands in the background; they stop on exit."
         ),
         parameters={
             "type": "object",
@@ -240,6 +238,7 @@ class Result:
     failed: bool = False
     diff: str = ""
     files: tuple[Attachment, ...] = ()
+    full_read: str | None = None
 
 
 async def run(
@@ -287,6 +286,7 @@ async def run(
             took=time.monotonic() - began,
             diff=result.diff,
             files=result.files,
+            full_read=result.full_read,
         )
 
     reads: set[asyncio.Task[tuple[int, Output]]] = set()
@@ -528,7 +528,7 @@ def _part(content: Iterable[bytes], source: object, args: Read, room: int) -> Re
         elif not lines:
             start = line[:room].decode(errors="ignore")
             lines.append(f"{number}: {start}… [line cut]\n")
-            used = room
+            cut = number
         else:
             cut = number
     if not number:
@@ -540,7 +540,11 @@ def _part(content: Iterable[bytes], source: object, args: Read, room: int) -> Re
     summary = f"{number} lines" if whole else f"lines {first}–{last} of {number}"
     if last < number:
         lines.append(f"[{summary}; go on with offset {last + 1}]")
-    return Result("".join(lines), summary)
+    # Even a one-line file can have been cut. Keep explicit range checks verbatim.
+    unrestricted = args.offset is None and args.limit is None
+    complete = whole and cut is None and isinstance(source, Path) and unrestricted
+    full_read = args.path if complete else None
+    return Result("".join(lines), summary, full_read=full_read)
 
 
 def _look(path: Path, room: int) -> Result:

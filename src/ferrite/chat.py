@@ -134,6 +134,8 @@ class Turn(BaseModel, defer_build=True):
     """How long the model reasoned, once it has stopped."""
     speed: float | None = None
     """Output speed in tokens per second, once complete."""
+    usage: Done | None = None
+    """Service counts for this reply, before estimating any new tool results."""
     picked: Effort | None = None
     """The effort picked for this turn, if it was automatic."""
 
@@ -195,6 +197,7 @@ class Turn(BaseModel, defer_build=True):
         self._began = time.monotonic()
 
     def finish(self, done: Done) -> None:
+        self.usage = done
         self.speed = done.output_tokens / max(time.monotonic() - self._began, 1e-3)
         if done.cut_off:
             # The last call may be incomplete.
@@ -463,10 +466,26 @@ class Chat:
         """Takes the output of one of the live turn's calls. The turn is
         complete once all of them have theirs."""
         turn = self.turns[-1]
-        self.used += _estimate(_output_size(output))
         turn.calls[index].output = output
         if all(call.output for call in turn.calls):
             turn.enter(Phase.DONE)
+            self._count_results(turn)
+
+    def _count_results(self, turn: Turn) -> None:
+        # Parallel reads can finish out of order. Project the completed batch in
+        # call order, just like the next request, before deciding whether to compact.
+        reads: dict[str, str] = {}
+        if any(call.output and call.output.full_read for call in turn.calls):
+            start = self.compactions[-1].until if self.compactions else 0
+            for earlier in self.turns[start:-1]:
+                if earlier.is_usable:
+                    for call in earlier.calls:
+                        _reference(call, reads)
+        for call in turn.calls:
+            output = call.output
+            assert output is not None
+            self.used += _text_tokens(_reference(call, reads) or output.text)
+            self.used += _estimate(sum(file.picture_estimate for file in output.files))
 
     def fail(self, error: str) -> None:
         """Ends the live turn with an error."""
@@ -485,10 +504,10 @@ class Chat:
             if call.output is None:
                 text = f"{call.live.rstrip()}\n[the user stopped this]".lstrip()
                 call.output = Output(text=text, summary="stopped", failed=True, took=0)
-                if counted:
-                    self.used += _estimate(_size(text))
         turn.enter(Phase.STEERED if steered else Phase.STOPPED)
-        if not counted:
+        if counted:
+            self._count_results(turn)
+        else:
             self.used += _estimate(turn.size)
 
     def take_back(self) -> Input | None:
@@ -497,7 +516,7 @@ class Chat:
 
     # What the model sees
 
-    def items(self, end: int | None = None, *, include_files: bool = True) -> list[Item]:
+    def items(self, end: int | None = None) -> list[Item]:
         """What the model sees of the turns before `end`: the note on the
         older ones, then the others. Turns that failed or produced nothing are
         left out."""
@@ -512,13 +531,12 @@ class Chat:
         turns = self.turns[first:end]
         # Earlier reasoning only matters within the task at hand.
         task = max((i for i, turn in enumerate(turns) if not _continues(turn.input)), default=0)
-        shown = self._shown(turns) if include_files else set[str]()
+        shown = self._shown(turns)
+        # Only refer to full reads in this request, never across a compaction boundary.
+        reads: dict[str, str] = {}
         for index, turn in enumerate(turns):
             if isinstance(turn.input, Prompt) and (turn.is_usable or turn.is_live):
-                if include_files:
-                    items.append(UserText(turn.input.prompt, turn.input.attachments))
-                else:
-                    items.append(UserText(turn.input.summary))
+                items.append(UserText(turn.input.prompt, turn.input.attachments))
             if not turn.is_usable:
                 continue
             # Other models cannot read it, and finished turns do without.
@@ -527,10 +545,10 @@ class Chat:
             if turn.answer:
                 items.append(AssistantText(turn.answer))
             items += map(ToolUse, turn.calls)
-            items += (
-                ToolResult(call, call.output.files if call.output and call.id in shown else ())
-                for call in turn.calls
-            )
+            for call in turn.calls:
+                output = call.output
+                files = output.files if output and call.id in shown else ()
+                items.append(ToolResult(call, files, _reference(call, reads)))
         return items
 
     def _shown(self, turns: list[Turn]) -> set[str]:
@@ -556,12 +574,26 @@ class Chat:
         of it, once a reply is done."""
         if self.model is None or not self.turns or self.turns[-1].phase != Phase.DONE:
             return None
+        # Suggestions run automatically, including on /resume. Only send a few
+        # recent exchanges, without tools, reasoning, file contents or project rules.
+        recent: list[Item] = []
+        prompts = 0
+        for turn in reversed(self.turns):
+            if not turn.is_usable:
+                continue
+            if turn.answer and not turn.calls:
+                recent.append(AssistantText(_excerpt(turn.answer, 300 if recent else 1800)))
+            if isinstance(turn.input, Prompt):
+                # A background job's automatic prompt contains its raw output.
+                message = turn.input.label or turn.input.summary
+                recent.append(UserText(_excerpt(message, 400 if prompts else 1200)))
+                prompts += 1
+                if prompts == 4:
+                    break
         request = Request(
             model=self.model.id,
-            system=self.instructions,
-            # Suggestions run automatically, including on /resume. Don't upload files for them.
-            items=[*self.items(include_files=False), UserText(question)],
-            definitions=tuple(t for t in tools.ALL if self.settings.allows(t.name)),
+            items=[*reversed(recent), UserText(question)],
+            definitions=(),
             effort=Effort.OFF.on(self.model),
             max_tokens=64,
         )
@@ -705,6 +737,32 @@ class Chat:
         return min(max(left, _MIN_REPLY_TOKENS), _MAX_REPLY_TOKENS)
 
 
+def _reference(call: Call, reads: dict[str, str]) -> str | None:
+    """Leave the earlier prefix intact and shorten only a new, identical read."""
+    if call.name != "read" or not (output := call.output):
+        return None
+    path = output.full_read
+    if not path or output.failed or output.files:
+        # A range check, error or result with job news could show a different version.
+        if reads:
+            reads.pop(tools.describe(call)[1], None)
+        return None
+    previous = reads.get(path)
+    reads[path] = output.text
+    if previous != output.text:
+        return None
+    reminder = f"[Unchanged since the last full read of {path!r} above.]"
+    return reminder if len(reminder) < len(output.text) else None
+
+
+def _excerpt(text: str, limit: int) -> str:
+    """Keep the opening and the closing question or instruction."""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n[…]\n{text[-half:]}"
+
+
 def _forgotten(turn: Turn, done: Done) -> int:
     """How much of a reply is not sent back: its reasoning, unless the task
     goes on. Where the service does not count it, its share of the text has to
@@ -724,6 +782,15 @@ def _size(text: str) -> int:
 def _estimate(size: int) -> int:
     """Estimates tokens from bytes, on the high side."""
     return size // 3
+
+
+def _text_tokens(text: str) -> int:
+    """Estimate large tool results until the next reply gives the real count.
+    Numbers and punctuation take more tokens than words in code and test logs."""
+    if len(text) < 1024 or not text.isascii() or "\n" not in text:
+        return _estimate(_size(text))
+    pieces = re.findall(r"_?[a-zA-Z]+|[0-9]{1,3}|[^a-zA-Z0-9\s]+|\n", text)
+    return max(len(text) // 4, len(pieces))
 
 
 def _input_size(input: Input) -> int:

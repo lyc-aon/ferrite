@@ -267,10 +267,12 @@ class Decoder:
 
 def _done(response: Json, *, cut_off: bool) -> Done:
     usage: Json = response.get("usage") or {}
+    inputs: Json = usage.get("input_tokens_details") or {}
     details: Json = usage.get("output_tokens_details") or {}
     return Done(
         input_tokens=usage.get("input_tokens", 0),
         output_tokens=usage.get("output_tokens", 0),
         reasoning_tokens=details.get("reasoning_tokens"),
         cut_off=cut_off,
+        cached_tokens=inputs.get("cached_tokens") or 0,
     )

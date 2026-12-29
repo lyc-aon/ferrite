@@ -94,6 +94,8 @@ class Output(BaseModel, defer_build=True):
     """What changed in a file, for the user."""
     files: tuple[Attachment, ...] = ()
     """Pictures and documents for the model to look at. `text` describes them."""
+    full_read: str | None = None
+    """The path if this is just the complete text of a local file."""
 
 
 class Call(BaseModel, defer_build=True):
@@ -145,9 +147,13 @@ class ToolResult:
     call: Call
     files: tuple[Attachment, ...] = ()
     """Those of the output, unless they are left out by now."""
+    reference: str | None = None
+    """A reminder in place of a repeated read, only for this request."""
 
     @property
     def text(self) -> str:
+        if self.reference is not None:
+            return self.reference
         if self.call.output and self.call.output.files and not self.files:
             return f"{self.call.result}\n[no longer shown; open it again to see it]"
         return self.call.result
@@ -232,11 +238,16 @@ class Done:
     """The reply is complete."""
 
     input_tokens: int
+    """Total context on input, including cache reads and writes."""
     output_tokens: int
     reasoning_tokens: int | None = None
     """How much of the output was reasoning, if the service says."""
     cut_off: bool = False
     """It ended at a length limit."""
+    cached_tokens: int = 0
+    """Input served from cache."""
+    cache_write_tokens: int = 0
+    """Input used to create a cache entry, where reported separately."""
 
 
 type Event = Picked | Thinking | Sealed | Answer | CallMade | Done

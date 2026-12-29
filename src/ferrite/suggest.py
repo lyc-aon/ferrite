@@ -12,6 +12,7 @@ their empty message box.
 their own messages above.
 - It follows up on your last reply: agree, redirect, answer what you asked, ask for the next \
 step or a related question, or report how it went.
+- Respect the user's constraints. Keep names and details accurate; don't invent new ones.
 - A plausible guess is enough; they can ignore it. Only if the conversation is clearly over, \
 reply exactly: {_SKIP}
 - One line, usually under 20 words. No quotes, no explanation.

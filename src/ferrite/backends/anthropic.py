@@ -368,8 +368,7 @@ class Decoder:
         self._call: Call | None = None
         """The tool use being written."""
         self._subscription = subscription
-        self._input_tokens = 0
-        self._output_tokens = 0
+        self._usage: Json = {}
         self._cut_off = False
         self._thinking: list[str] | None = None
         self._signature: str = ""
@@ -377,8 +376,8 @@ class Decoder:
     def decode(self, event: Json) -> Event | None:
         """`None` for events that say nothing about the reply."""
         match event:
-            case {"type": "message_start", "message": {"usage": {"input_tokens": int(count)}}}:
-                self._input_tokens = count
+            case {"type": "message_start", "message": {"usage": {**usage}}}:
+                self._usage.update(usage)
             case {"type": "content_block_start", "content_block": {"type": "thinking"}}:
                 self._thinking = []
                 self._signature = ""
@@ -425,15 +424,21 @@ class Decoder:
             case {"type": "content_block_stop"} if self._call:
                 call, self._call = self._call, None
                 return CallMade(call)
-            case {
-                "type": "message_delta",
-                "delta": {**delta},
-                "usage": {"output_tokens": int(count)},
-            }:
-                self._output_tokens = count
+            case {"type": "message_delta", "delta": {**delta}, "usage": {**usage}}:
+                # Counts are cumulative. Some servers only update the output here.
+                self._usage.update(usage)
                 self._cut_off = delta.get("stop_reason") == "max_tokens"
             case {"type": "message_stop"}:
-                return Done(self._input_tokens, self._output_tokens, cut_off=self._cut_off)
+                # Unlike Responses, input_tokens excludes both kinds of cache usage.
+                read = self._usage.get("cache_read_input_tokens") or 0
+                written = self._usage.get("cache_creation_input_tokens") or 0
+                return Done(
+                    input_tokens=(self._usage.get("input_tokens") or 0) + read + written,
+                    output_tokens=self._usage.get("output_tokens") or 0,
+                    cut_off=self._cut_off,
+                    cached_tokens=read,
+                    cache_write_tokens=written,
+                )
             case {"type": "error", "error": {"message": _} as error}:
                 # Servers can fail after sending 200.
                 raise api_error(error)
