@@ -3,6 +3,7 @@
 Nothing here waits for anything. `agent` does the talking, and this keeps track.
 """
 
+import asyncio
 import os
 import re
 import time
@@ -10,6 +11,7 @@ from collections.abc import AsyncGenerator, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
@@ -236,14 +238,13 @@ class Ask:
 
     model: Model
     body: Json
-    rating: Json | None
-    """For automatic effort: the request that rates the message first."""
+    rating: str | None
+    """For automatic effort: the message to classify before answering."""
 
     async def reply(self, backends: Backends) -> AsyncGenerator[Event]:
         provider, body = self.model.provider, self.body
         if self.rating is not None:
-            word, _ = await backends.text(provider, self.rating)
-            effort = parse_rating(word).on(self.model)
+            effort = await _rate(backends, self.model, self.rating)
             body = with_effort(provider, body, effort)
             yield Picked(effort)
         async with aclosing(backends.stream(provider, body)) as events:
@@ -251,32 +252,63 @@ class Ask:
                 yield event
 
 
-def parse_rating(reply: str) -> Effort:
-    """Models may add punctuation or more words; an unclear rating means high."""
+_RATING_TIMEOUT = 4.0
+_LEVELS = {
+    Effort.LOW: "simple questions or routine changes with an obvious solution",
+    Effort.MEDIUM: "localized work with a few choices or edge cases",
+    Effort.HIGH: "multi-step analysis, design choices or several plausible causes",
+    Effort.XHIGH: "hard proofs, subtle invariants, races or elusive failures",
+}
+
+
+def _choices(model: Model) -> tuple[Effort, ...]:
+    # Reserve max for an explicit choice, unless it's the only reasoning level.
+    return tuple(level for level in model.efforts if level in _LEVELS) or (model.efforts[-1],)
+
+
+def parse_rating(reply: str, choices: tuple[Effort, ...] = (*_LEVELS, Effort.MAX)) -> Effort:
+    """Allow punctuation and extra words. Fall back to high or its nearest tier."""
     word = re.search(r"[^\W\d_]+", reply)
-    match word and word[0].lower():
-        case "low":
-            return Effort.LOW
-        case "max":
-            return Effort.MAX
-        case _:
-            return Effort.HIGH
+    if word and word[0].lower() in choices:
+        return Effort(word[0].lower())
+    return next((level for level in choices if level.rank >= Effort.HIGH.rank), choices[-1])
 
 
-def _rating_prompt(message: str) -> str:
-    return f"""\
-Rate how much step-by-step reasoning the message below needs before it can be answered well, \
-given the conversation so far. Do not answer the message.
-
-low: greetings, chat, simple facts, rewording, short or routine tasks
-high: explanations with several parts, ordinary coding, moderate math or planning
-max: hard proofs, tricky puzzles, subtle bugs, large designs with many constraints
-
-<message>
-{message}
-</message>
-
-Reply with one word: low, high or max."""
+async def _rate(backends: Backends, model: Model, message: str) -> Effort:
+    """Judge only the new request, without resending history, files or tools."""
+    key = model, sha256(message.encode()).digest()
+    if key in backends.ratings:
+        return backends.ratings[key]
+    choices = _choices(model)
+    levels = "\n".join(f"{level}: {_LEVELS[level]}" for level in choices)
+    off = Effort.OFF.on(model)
+    request = Request(
+        model=model.id,
+        system="You classify requests. Return only the level name.",
+        items=[
+            UserText(
+                "Rate how much reasoning this request needs, not the volume of work. "
+                f"Do not answer it.\n\n{levels}\n\n<request>\n{message}\n</request>\n\n"
+                f"Reply with one word: {', '.join(choices)}."
+            )
+        ],
+        definitions=(),
+        effort=off,
+        max_tokens=8 if off == Effort.OFF else 1024,
+    )
+    try:
+        async with asyncio.timeout(_RATING_TIMEOUT):
+            body = request_body(model.provider, request)
+            word, cut_off = await backends.text(model.provider, body)
+    except (FerriteError, TimeoutError):
+        # The real request can still succeed. Don't swallow cancellation.
+        return parse_rating("", choices)
+    effort = parse_rating(word, choices)
+    if not cut_off and word.strip().lower() == effort:
+        if len(backends.ratings) >= 128:
+            backends.ratings.pop(next(iter(backends.ratings)))
+        backends.ratings[key] = effort
+    return effort
 
 
 def _system_prompt() -> str:
@@ -379,6 +411,13 @@ class Chat:
         max_tokens = self._reply_budget(model, input)
         # A task goes on with the effort picked for its prompt.
         picked = self.turns[-1].picked if _continues(input) and self.turns else None
+        rating = None
+        if self.wanted == Effort.AUTO and not picked and isinstance(input, Prompt):
+            choices = _choices(model)
+            if len(choices) == 1:
+                picked = choices[0]
+            else:
+                rating = input.summary
         self.turns.append(Turn(input=input, model=(model.provider, model.id), picked=picked))
         items = self.items()
         system = self.instructions
@@ -398,25 +437,7 @@ class Chat:
             effort=effort.on(model),
             max_tokens=max_tokens,
         )
-        rating = None
-        if self.wanted == Effort.AUTO and not picked and isinstance(input, Prompt):
-            # The rest of the conversation stays as it is, so the server can
-            # reuse what it has cached of it.
-            off = Effort.OFF.on(model)
-            rating = Request(
-                model=model.id,
-                system=system,
-                items=[*items[:-1], UserText(_rating_prompt(input.summary))],
-                definitions=request.definitions,
-                effort=off,
-                # One word, unless the model cannot help thinking first.
-                max_tokens=8 if off == Effort.OFF else max_tokens,
-            )
-        return Ask(
-            model=model,
-            body=request_body(model.provider, request),
-            rating=rating and request_body(model.provider, rating),
-        )
+        return Ask(model=model, body=request_body(model.provider, request), rating=rating)
 
     def receive(self, event: Event) -> None:
         """Applies an event to the live turn."""

@@ -49,7 +49,7 @@ class Effort(StrEnum):
     """How much the model reasons before it answers, weakest first."""
 
     AUTO = "auto"
-    """The model rates each message and picks low, high or max."""
+    """Pick a supported reasoning level for each task."""
     OFF = "off"
     LOW = "low"
     MEDIUM = "medium"

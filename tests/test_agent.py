@@ -58,6 +58,79 @@ async def test_automatic_effort_is_picked_once_per_task(serve: Serve):
     assert [turn.picked for turn in chat.turns] == [Effort.LOW, Effort.LOW]
 
 
+@pytest.mark.parametrize("level", [Effort.OFF, Effort.HIGH, Effort.MAX])
+async def test_auto_skips_a_useless_judge(serve: Serve, level: Effort):
+    requests: list[Json] = []
+
+    def answer(body: Json) -> str:
+        requests.append(body)
+        return events(text("done"), STOP)
+
+    model = make_model(efforts=(Effort.OFF,) if level == Effort.OFF else (Effort.OFF, level))
+    chat = Chat(model=model, wanted=Effort.AUTO)
+    await Agent(serve(answer), chat).run(Prompt(prompt="go"))
+    assert len(requests) == 1 and chat.turns[0].picked == level
+    if level == Effort.OFF:
+        assert requests[0]["thinking"] == {"type": "disabled"}
+    else:
+        assert requests[0]["output_config"]["effort"] == level
+
+
+async def test_auto_uses_only_the_prompt_and_remembers_supported_ratings(serve: Serve):
+    ratings: list[Json] = []
+    efforts: list[str] = []
+
+    def answer(body: Json) -> str:
+        if body["max_tokens"] == 8:
+            ratings.append(body)
+            return events(text("medium"), STOP)
+        efforts.append(body["output_config"]["effort"])
+        return events(text("done"), STOP)
+
+    levels = (Effort.OFF, Effort.MEDIUM, Effort.XHIGH, Effort.MAX)
+    chat = Chat(model=make_model(efforts=levels), system="private history")
+    agent = Agent(serve(answer), chat)
+    await agent.run(Prompt(prompt="previous question"))
+    chat.wanted = Effort.AUTO
+    for _ in range(2):
+        await agent.run(Prompt(prompt="fix the small bug"))
+    assert efforts == ["xhigh", "medium", "medium"]
+    [judge] = ratings
+    assert judge["tools"] == [] and "previous question" not in str(judge)
+    assert "private history" not in str(judge)
+    prompt = last(judge)["text"]
+    assert "fix the small bug" in prompt and "medium, xhigh" in prompt and "max" not in prompt
+    chat.model = make_model("other", efforts=levels)
+    await agent.run(Prompt(prompt="fix the small bug"))
+    assert len(ratings) == 2
+
+
+async def test_auto_falls_back_but_does_not_cache_a_timeout(
+    serve: Serve, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("ferrite.chat._RATING_TIMEOUT", 0.02)
+    efforts: list[str] = []
+
+    async def stall():
+        await asyncio.sleep(5)
+        yield events(STOP).encode()
+
+    def answer(body: Json) -> str | httpx.Response:
+        if body["max_tokens"] == 8:
+            if not efforts:
+                return httpx.Response(200, content=stall())
+            return events(text("low"), STOP)
+        efforts.append(body["output_config"]["effort"])
+        return events(text("done"), STOP)
+
+    model = make_model(efforts=(Effort.OFF, Effort.LOW, Effort.HIGH))
+    agent = Agent(serve(answer), Chat(model=model, wanted=Effort.AUTO))
+    async with asyncio.timeout(1):
+        for _ in range(2):
+            await agent.run(Prompt(prompt="Hello"))
+    assert efforts == ["high", "low"]
+
+
 async def test_steering_continues_the_task_before_follow_ups(serve: Serve):
     requests: list[Json] = []
     ratings = 0

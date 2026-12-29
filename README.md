@@ -25,7 +25,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
 - **Saved chats.** Tern and the text interface share the same chats. `/resume` lists all folders, with this folder's chats first and the newest first in each group. Press Tab to switch between this folder and all folders. A lock marks a chat open in another Ferrite; use `/new` there or quit it before resuming here. Each chat gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
 - **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request; `/suggest` turns them off.
-- **Effort levels** that match what each model really has, plus `auto`, where the model first rates how hard the question is.
+- **Effort levels** that match what each model really has, plus `auto`. Auto asks the same model to rate just the new request (not the chat or file contents), from low through xhigh where supported. Choose max explicitly for maximum reasoning. A single available level or a repeated rating in the same run needs no extra request. If rating fails or takes over four seconds, Ferrite uses high or the closest available level.
 
 ## Install
 

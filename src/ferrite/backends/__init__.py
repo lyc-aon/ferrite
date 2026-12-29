@@ -67,6 +67,10 @@ class Backends:
     server: anthropic.Client
     chatgpt: responses.Client
     claude: anthropic.Subscription
+    ratings: dict[tuple[Model, bytes], Effort] = field(
+        default_factory=dict[tuple[Model, bytes], Effort]
+    )
+    """Recent auto decisions for this run. Keys contain digests, not prompts."""
 
     @property
     def accounts(self) -> tuple[Auth, ...]:
