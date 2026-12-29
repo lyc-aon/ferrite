@@ -1,5 +1,3 @@
 """A small, experimental agent harness for local and OpenAI models."""
 
-from importlib.metadata import version
-
-__version__ = version("ferrite")
+__version__ = "0.2.0"

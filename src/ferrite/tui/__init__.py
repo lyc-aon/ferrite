@@ -95,6 +95,7 @@ class Tui(textual.app.App[None]):
         self.query_one("#welcome", Static).update(welcome)
         self._composer.focus()
         self._core.start(self, self._start_with)
+        self.changed()  # Show a cached model without waiting for the network.
         self.run_worker(self._keep_up(), exit_on_error=True)
 
     def on_unmount(self) -> None:

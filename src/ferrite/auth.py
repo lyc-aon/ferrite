@@ -12,18 +12,18 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
-from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
-from cryptography.hazmat.primitives.hashes import SHA256
 from pydantic import BaseModel, ValidationError
 
 from ferrite import store
 from ferrite.errors import FerriteError, SessionEndedError
 from ferrite.models import Provider
+
+if TYPE_CHECKING:
+    from ferrite.backends.http import LazyClient
 
 REGISTRATION_ID = "dynamic_agent_client"
 """What a client that has no ID of its own registers with."""
@@ -102,6 +102,8 @@ class Account(BaseModel):
     organization: str | None = None
     id_token: str | None = None
     scopes: list[str] = []
+    login_id: str = ""
+    """Scopes cached model metadata to a login, not a short-lived token."""
 
     @property
     def identity(self) -> tuple[str, str, str | None]:
@@ -196,7 +198,9 @@ class SignedIn:
 
 
 class Auth:
-    def __init__(self, http: httpx.AsyncClient, service: Service, path: Path) -> None:
+    def __init__(
+        self, http: "httpx.AsyncClient | LazyClient", service: Service, path: Path
+    ) -> None:
         self._http = http
         self.service = service
         self._path = path
@@ -206,6 +210,13 @@ class Auth:
         """The signed-in account."""
         account = self._read().account
         return account.email if account and account.tokens else None
+
+    def cache_scope(self) -> str | None:
+        account = self._read().account
+        if not account or not account.tokens:
+            return None
+        # A routine token refresh can reorder scopes while discovery is in flight.
+        return json.dumps((account.identity, account.login_id))
 
     def profiles(self) -> list[tuple[int, str, bool, bool]]:
         """Only the fields a picker needs: number, label, active, connected."""
@@ -276,6 +287,7 @@ class Auth:
                     **extra,
                 )
                 account = await self._identity(response, client_id, nonce)
+                account.login_id = uuid.uuid4().hex
                 if known and account.identity != known.identity:
                     command = "new" if service.provider == Provider.CHATGPT else "anthropic new"
                     raise FerriteError(
@@ -440,6 +452,11 @@ class Auth:
         return claims
 
     async def _check_signature(self, signed: str, signature: str, key_id: str) -> None:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
+        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+        from cryptography.hazmat.primitives.hashes import SHA256
+
         try:
             response = await self._http.get(f"{OPENAI}/.well-known/jwks.json", timeout=30)
             keys = _Keys.model_validate_json(response.content).keys

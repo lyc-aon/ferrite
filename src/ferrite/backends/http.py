@@ -1,7 +1,9 @@
 """What the services have in common: failing, and saying so."""
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -18,6 +20,37 @@ type Explain = Callable[[str], str | None]
 def client() -> httpx.AsyncClient:
     # A model may think for as long as it likes before it says anything.
     return httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0))
+
+
+class LazyClient:
+    """Share one connection pool, but don't load TLS roots before the first frame."""
+
+    _opening: asyncio.Task[httpx.AsyncClient] | None = None
+
+    async def _pool(self) -> httpx.AsyncClient:
+        if self._opening is None:
+            self._opening = asyncio.create_task(asyncio.to_thread(client))
+        # An interrupted request mustn't cancel another provider's connection.
+        return await asyncio.shield(self._opening)
+
+    @asynccontextmanager
+    async def stream(self, method: str, url: str, **options: Any) -> AsyncGenerator[httpx.Response]:
+        pool = await self._pool()
+        async with pool.stream(method, url, **options) as response:
+            yield response
+
+    async def get(self, url: str, **options: Any) -> httpx.Response:
+        pool = await self._pool()
+        return await pool.get(url, **options)
+
+    async def post(self, url: str, **options: Any) -> httpx.Response:
+        pool = await self._pool()
+        return await pool.post(url, **options)
+
+    async def aclose(self) -> None:
+        if self._opening is not None:
+            pool = await self._opening
+            await pool.aclose()
 
 
 def parse(data: bytes) -> Any:

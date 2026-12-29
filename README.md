@@ -78,6 +78,10 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
 
+### Startup
+
+Ferrite remembers model names, context limits and capabilities for up to 24 hours in `models/` in its config folder. A matching model is ready to use while Ferrite checks the providers in the background. `/model` shows the list and requests a refresh. First runs, expired entries and cache misses use live discovery. The cache is separate for each server and sign-in; it doesn't store tokens or prompts. Deleting `models/` just makes the next launch rediscover models.
+
 ### Settings
 
 Open `/settings` in Tern or the text interface. ↑/↓ selects a row, ←/→ or Enter changes it, and Esc closes the panel. Changes apply immediately and are saved in `settings.json` in Ferrite's config folder. Other windows pick up saved defaults when restarted. `--model` and `--effort` override startup defaults; `/effort` and Shift+Tab change the current run only.

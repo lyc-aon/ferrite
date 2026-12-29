@@ -76,9 +76,12 @@ class Model:
     context_len: int | None
     efforts: tuple[Effort, ...]
     """The strengths it really has, weakest first. Never empty."""
+    max_tokens: int | None = None
+    adaptive: bool = False
+    """Claude plan limits needed even for a reply before discovery finishes."""
 
 
-class Output(BaseModel):
+class Output(BaseModel, defer_build=True):
     """What came of a tool call."""
 
     text: str
@@ -93,7 +96,7 @@ class Output(BaseModel):
     """Pictures and documents for the model to look at. `text` describes them."""
 
 
-class Call(BaseModel):
+class Call(BaseModel, defer_build=True):
     """The model's use of a tool."""
 
     id: str

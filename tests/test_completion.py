@@ -14,7 +14,10 @@ from ferrite.tui.composer import Composer as Field
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.chdir(tmp_path)
+    # Scan only project files, not the test user's config and model cache.
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(root)
     for name in (
         "src/agent.py",
         "tests/test_agent.py",
@@ -22,11 +25,11 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "node_modules/test.js",
         ".git/config",
     ):
-        path = tmp_path / name
+        path = root / name
         path.parent.mkdir(exist_ok=True)
         path.touch()
-    (tmp_path / "loop").symlink_to(tmp_path)
-    return tmp_path
+    (root / "loop").symlink_to(root)
+    return root
 
 
 async def test_fuzzy_files_insert_paths_in_place_and_undo(project: Path):

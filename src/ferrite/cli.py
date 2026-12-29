@@ -5,7 +5,7 @@ import asyncio
 import os
 import sys
 from collections.abc import AsyncGenerator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 
 from ferrite import attachments, guidance, store
 from ferrite.agent import Agent
@@ -156,19 +156,28 @@ async def _run(options: argparse.Namespace) -> int:
                 chat.guidance = guidance.discover()
                 if notice := chat.guidance.report(brief=True):
                     print(notice, file=sys.stderr)
-            catalog = await backends.catalog()
-            chat.model = catalog.choose(options.model, settings)
-            if options.effort:
-                chat.set_effort(options.effort)
-            await _print_reply(
-                backends, chat, Prompt(prompt=" ".join(options.prompt), attachments=files)
+            chat.model = backends.cached().startup(
+                options.model, settings, explicit_server=bool(options.url)
             )
+            refresh = asyncio.create_task(backends.catalog())
+            try:
+                if chat.model is None:
+                    chat.model = (await refresh).choose(options.model, settings)
+                if options.effort:
+                    chat.set_effort(options.effort)
+                await _print_reply(
+                    backends, chat, Prompt(prompt=" ".join(options.prompt), attachments=files)
+                )
+            finally:
+                refresh.cancel()
+                with suppress(asyncio.CancelledError):
+                    await refresh
             return 0
         if options.effort:
             chat.set_effort(options.effort)
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise FerriteError('the chat needs a terminal; `ferrite "a question"` works anywhere')
-        app = App(backends, chat, settings, options.model)
+        app = App(backends, chat, settings, options.model, explicit_server=bool(options.url))
         app.attachments = files
         try:
             await _show(app, options.start, tui=options.tui)
@@ -179,7 +188,7 @@ async def _run(options: argparse.Namespace) -> int:
 
 @asynccontextmanager
 async def _backends(url: str) -> AsyncGenerator[Backends]:
-    async with http.client() as client:
+    async with aclosing(http.LazyClient()) as client:
         auth = Auth(client, CHATGPT, store.path("chatgpt.json"))
         claude = Auth(client, ANTHROPIC, store.path("anthropic.json"))
         yield Backends(

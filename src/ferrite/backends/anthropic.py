@@ -3,6 +3,7 @@
 import json
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -10,7 +11,8 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from ferrite import tools
 from ferrite.auth import OAUTH_BETA, Auth
-from ferrite.backends.http import MODELS_TIMEOUT, api_error, check
+from ferrite.backends import cache
+from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -74,12 +76,17 @@ def _local_name(name: str) -> str:
 
 
 class Client:
-    def __init__(self, http: httpx.AsyncClient, base_url: str, api_key: str | None = None) -> None:
+    def __init__(
+        self, http: httpx.AsyncClient | LazyClient, base_url: str, api_key: str | None = None
+    ) -> None:
         self._http = http
         self._base_url = base_url.rstrip("/")
         self._headers = {"anthropic-version": "2023-06-01"}
         if api_key:
             self._headers["x-api-key"] = api_key
+
+    def cache_path(self) -> Path | None:
+        return cache.path(Provider.SERVER, self._base_url, self._headers.get("x-api-key", ""))
 
     async def models(self) -> list[Model]:
         async with self._send("GET", "/v1/models", timeout=MODELS_TIMEOUT) as response:
@@ -135,10 +142,17 @@ class Client:
 class Subscription(Client):
     """Never send a plan token to the configurable model server."""
 
-    def __init__(self, http: httpx.AsyncClient, auth: Auth) -> None:
+    def __init__(self, http: httpx.AsyncClient | LazyClient, auth: Auth) -> None:
         super().__init__(http, "https://api.anthropic.com")
         self.auth = auth
-        self._entries: dict[str, _Entry] = {}
+        self._entries: dict[str, Model] = {}
+
+    def cache_path(self) -> Path | None:
+        scope = self.auth.cache_scope()
+        return cache.path(Provider.ANTHROPIC, self._base_url, scope) if scope else None
+
+    def restore(self, models: list[Model]) -> None:
+        self._entries = {model.id: model for model in models}
 
     async def _request_headers(self) -> dict[str, str]:
         return {
@@ -198,10 +212,11 @@ class Subscription(Client):
             if not page.last_id or page.last_id == params.get("after_id"):
                 raise FerriteError("invalid model list cursor")
             params["after_id"] = page.last_id
-        self._entries = entries
         models: list[Model] = []
         for entry in entries.values():
             levels: Json = (entry.capabilities or {}).get("effort") or {}
+            thinking: Json = (entry.capabilities or {}).get("thinking") or {}
+            types: Json = thinking.get("types") or {}
             efforts = tuple(level for level in Effort if levels.get(level, {}).get("supported"))
             models.append(
                 Model(
@@ -210,8 +225,11 @@ class Subscription(Client):
                     entry.display_name or entry.id,
                     entry.context_len,
                     efforts or (Effort.OFF,),
+                    max_tokens=entry.max_tokens,
+                    adaptive=bool(types.get("adaptive", {}).get("supported")),
                 )
             )
+        self.restore(models)
         return models
 
     @asynccontextmanager
@@ -223,9 +241,7 @@ class Subscription(Client):
         if entry.max_tokens:
             payload["max_tokens"] = min(payload["max_tokens"], entry.max_tokens)
         # Only request adaptive thinking on models that advertise it.
-        thinking: Json = (entry.capabilities or {}).get("thinking") or {}
-        types: Json = thinking.get("types") or {}
-        if "output_config" in payload and types.get("adaptive", {}).get("supported"):
+        if "output_config" in payload and entry.adaptive:
             payload["thinking"] = {"type": "adaptive", "display": "summarized"}
         elif "output_config" not in payload:
             payload.pop("thinking", None)

@@ -68,7 +68,7 @@ _DIGEST_LAST = 6
 """How many exchanges a digest has from the beginning and the end."""
 
 
-class Prompt(BaseModel, frozen=True):
+class Prompt(BaseModel, frozen=True, defer_build=True):
     """A turn that replies to the user."""
 
     prompt: str
@@ -107,7 +107,7 @@ class Phase(StrEnum):
     """Interrupted by a correction, not abandoned like an unanswered Esc."""
 
 
-class Failed(BaseModel, frozen=True):
+class Failed(BaseModel, frozen=True, defer_build=True):
     """The phase of a turn that went wrong, and why."""
 
     failed: str
@@ -116,7 +116,7 @@ class Failed(BaseModel, frozen=True):
 _LIVE = (Phase.WAITING, Phase.THINKING, Phase.ANSWERING, Phase.CALLING)
 
 
-class Turn(BaseModel):
+class Turn(BaseModel, defer_build=True):
     """One reply of the model, and what led to it."""
 
     input: Input
@@ -202,7 +202,7 @@ class Turn(BaseModel):
             self.enter(Phase.CALLING if self.calls else Phase.DONE)
 
 
-class Compaction(BaseModel):
+class Compaction(BaseModel, defer_build=True):
     """A note that stands in for the older turns."""
 
     at: int

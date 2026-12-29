@@ -191,41 +191,41 @@ ALL = (
 )
 
 
-class Read(BaseModel):
+class Read(BaseModel, defer_build=True):
     path: str
     offset: int | None = None
     limit: int | None = None
 
 
-class Search(BaseModel):
+class Search(BaseModel, defer_build=True):
     query: str
 
 
-class Edit(BaseModel):
+class Edit(BaseModel, defer_build=True):
     path: str
     old: str
     new: str
     all: bool = False
 
 
-class Write(BaseModel):
+class Write(BaseModel, defer_build=True):
     path: str
     content: str
 
 
-class Bash(BaseModel):
+class Bash(BaseModel, defer_build=True):
     command: str
     timeout: int | None = None
     background: bool = False
 
 
-class Code(BaseModel):
+class Code(BaseModel, defer_build=True):
     code: str
     timeout: int | None = None
     fresh: bool = False
 
 
-class Look(BaseModel):
+class Look(BaseModel, defer_build=True):
     id: int | None = None
     wait: int = 0
     stop: bool = False

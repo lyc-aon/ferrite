@@ -12,12 +12,15 @@ import subprocess
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
-from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel
 
 from ferrite.errors import FerriteError
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 _TEXT = 32 * 1024
 _PDF = 5 * 1024 * 1024
@@ -26,7 +29,7 @@ _DROP = 16 * 1024
 """Longer pasted text is not looked at for file names."""
 
 
-class Attachment(BaseModel, frozen=True):
+class Attachment(BaseModel, frozen=True, defer_build=True):
     path: Path
     size: int
     modified: int
@@ -134,6 +137,10 @@ def _full_path(name: str, folder: str | None) -> str | None:
 
 def prepare(names: Sequence[str], previous: tuple[Attachment, ...] = ()) -> tuple[Attachment, ...]:
     """One batch succeeds or fails as a whole. Run off the UI thread."""
+    if not names:
+        return previous
+    from PIL import Image
+
     files = {file.path: file for file in previous}
     for name in names:
         try:
@@ -154,6 +161,8 @@ def prepare(names: Sequence[str], previous: tuple[Attachment, ...] = ()) -> tupl
 
 
 def _read(path: Path, size: int, modified: int) -> Attachment:
+    from PIL import Image, UnidentifiedImageError
+
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     with path.open("rb") as file:
         head = file.read(_TEXT)
@@ -211,7 +220,9 @@ def _read(path: Path, size: int, modified: int) -> Attachment:
     )
 
 
-def _jpeg(image: Image.Image) -> str:
+def _jpeg(image: "Image.Image") -> str:
+    from PIL import Image, ImageOps
+
     image.thumbnail((1536, 1536))
     rgb = ImageOps.exif_transpose(image).convert("RGBA")
     flat = Image.new("RGB", rgb.size, "white")
@@ -223,6 +234,8 @@ def _jpeg(image: Image.Image) -> str:
 
 def inline_picture(encoded: str, index: int) -> Attachment | None:
     """A tool's inline image. Never open a path or URL supplied by the server."""
+    from PIL import Image
+
     if len(encoded) > 12 * 1024 * 1024:
         return None
     try:

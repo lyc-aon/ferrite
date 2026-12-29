@@ -90,7 +90,13 @@ class App:
     the background changes the state itself, then tells the view."""
 
     def __init__(
-        self, backends: Backends, chat: Chat, settings: Settings, wanted: str | None = None
+        self,
+        backends: Backends,
+        chat: Chat,
+        settings: Settings,
+        wanted: str | None = None,
+        *,
+        explicit_server: bool = False,
     ) -> None:
         self.chat = chat
         self.chat.settings = settings
@@ -119,6 +125,7 @@ class App:
         self.view: View
         self._backends = backends
         self._settings = settings
+        self._explicit_server = explicit_server
         self._wanted = wanted
         """The model named on the command line, until it has been looked up."""
         self._unsaved = False
@@ -145,10 +152,17 @@ class App:
                 self.attachments = files
             case Start.RESUME:
                 view.show_chats()
+        self.catalog = self._backends.cached()
+        if self.chat.model is None:
+            self.chat.model = self.catalog.startup(
+                self._wanted, self._settings, explicit_server=self._explicit_server
+            )
         self._load_catalog()
 
     def close(self) -> None:
         """Leaves everything in good order."""
+        if self._loading:
+            self._loading.cancel()
         self._stop_preparing()
         if self._login:
             self._login.cancel()
@@ -557,19 +571,46 @@ class App:
         self._loading = self._spawn(self._find_models())
 
     async def _find_models(self) -> None:
-        catalog = await self._backends.catalog()
+        # Textual may run a task as soon as it is created, even during mount.
+        await asyncio.sleep(0)
+        refreshed: set[Provider] = set()
+
+        def ready(provider: Provider, models: list[Model]) -> None:
+            refreshed.add(provider)
+            # A saved preference or the first-priority server can be used now.
+            if self.chat.model is not None:
+                return
+            if provider == Provider.SERVER or (self._settings.model and self._wanted is None):
+                match = Catalog(models).preferred(self._wanted, self._settings)
+                if match:
+                    self.chat.model = match
+                    self.view.changed()
+
+        catalog = await self._backends.catalog(ready)
         self.catalog = catalog
         self._loading = None
-        if self.chat.model is None:
+        wanted, self._wanted = self._wanted, None
+        current = self.chat.model
+        if current is None:
             try:
-                self.chat.model = catalog.choose(self._wanted, self._settings)
+                self.chat.model = catalog.choose(wanted, self._settings)
             except FerriteError as error:
                 # While signing in, the notice says how to go on.
                 if not self._login:
                     self.notice = (
                         f"No model yet: {error}\n\n**/model** try again · **/login** accounts"
                     )
-            self._wanted = None
+        elif current.provider in refreshed:
+            updated = catalog.find(current.provider, current.id)
+            if updated == current:
+                return
+            # Never switch models behind a draft or change limits mid-turn.
+            while self._work and self.chat.model is current and self.catalog is catalog:
+                await asyncio.wait([self._work])
+            if self.chat.model is current and self.catalog is catalog:
+                self.chat.model = updated
+                if not updated and not self._login:
+                    self.notice = "That model is no longer listed. Choose another with **/model**."
 
     # Accounts
 

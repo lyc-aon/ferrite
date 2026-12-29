@@ -5,6 +5,7 @@ https://developers.openai.com/siwc/token-sharing-open-source
 
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,7 +13,8 @@ from pydantic import BaseModel
 
 from ferrite import tools
 from ferrite.auth import Auth
-from ferrite.backends.http import MODELS_TIMEOUT, api_error, check
+from ferrite.backends import cache
+from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -74,10 +76,14 @@ class _Models(BaseModel):
 
 
 class Client:
-    def __init__(self, http: httpx.AsyncClient, base_url: str, auth: Auth) -> None:
+    def __init__(self, http: httpx.AsyncClient | LazyClient, base_url: str, auth: Auth) -> None:
         self._http = http
         self._base_url = base_url
         self.auth = auth
+
+    def cache_path(self) -> Path | None:
+        scope = self.auth.cache_scope()
+        return cache.path(Provider.CHATGPT, self._base_url, scope) if scope else None
 
     async def models(self) -> list[Model]:
         """The account's models; none when signed out."""

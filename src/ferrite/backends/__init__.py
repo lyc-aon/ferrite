@@ -1,7 +1,7 @@
 """The services models can come from."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 
@@ -9,7 +9,7 @@ import httpx
 from pydantic import ValidationError
 
 from ferrite.auth import Auth
-from ferrite.backends import anthropic, http, responses, sse
+from ferrite.backends import anthropic, cache, http, responses, sse
 from ferrite.errors import FerriteError
 from ferrite.models import Answer, Done, Effort, Event, Json, Model, Provider, Request
 from ferrite.preferences import Settings as Settings
@@ -28,17 +28,35 @@ class Catalog:
     def choose(self, wanted: str | None, settings: Settings) -> Model:
         """The model to start with: the one asked for, else the last one used,
         else the first."""
-        if wanted is not None:
-            # Some servers answer requests for unknown models anyway.
-            for model in self.models:
-                if model.id == wanted:
-                    return model
-            raise self._missing(f"no model called {wanted}")
-        if settings.model and (model := self.find(*settings.model)):
+        if model := self.preferred(wanted, settings):
             return model
+        if wanted is not None:
+            raise self._missing(f"no model called {wanted}")
         if not self.models:
             raise self._missing("no models found")
         return self.models[0]
+
+    def preferred(self, wanted: str | None, settings: Settings) -> Model | None:
+        """Never substitute a different model on a partial or cached list."""
+        if wanted is not None:
+            return next((m for m in self.models if m.id == wanted), None)
+        if settings.model:
+            return self.find(*settings.model)
+        return self.models[0] if self.models else None
+
+    def startup(
+        self, wanted: str | None, settings: Settings, *, explicit_server: bool
+    ) -> Model | None:
+        model = self.preferred(wanted, settings)
+        # Don't use a cloud default while a newly specified server is still unknown.
+        if (
+            explicit_server
+            and model
+            and model.provider != Provider.SERVER
+            and not any(m.provider == Provider.SERVER for m in self.models)
+        ):
+            return None
+        return model
 
     def _missing(self, error: str) -> FerriteError:
         return FerriteError("; ".join([error, *self.problems]))
@@ -54,25 +72,58 @@ class Backends:
     def accounts(self) -> tuple[Auth, ...]:
         return self.chatgpt.auth, self.claude.auth
 
-    async def catalog(self) -> Catalog:
-        """Every model on offer."""
-        catalog = Catalog()
+    @property
+    def _sources(self) -> dict[Provider, anthropic.Client | responses.Client]:
+        return {
+            Provider.SERVER: self.server,
+            Provider.CHATGPT: self.chatgpt,
+            Provider.ANTHROPIC: self.claude,
+        }
 
-        async def listed(name: str, models: Awaitable[list[Model]]) -> list[Model]:
+    def cached(self) -> Catalog:
+        """A provisional list for the first frame, scoped to the current accounts."""
+        catalog = Catalog()
+        for provider, source in self._sources.items():
             try:
-                return await models
+                file = source.cache_path()
+            except FerriteError:
+                continue  # Report the broken account during discovery.
+            models = cache.read(file, provider) if file else []
+            if provider == Provider.ANTHROPIC:
+                self.claude.restore(models)
+            catalog.models.extend(models)
+        return catalog
+
+    async def catalog(
+        self, ready: Callable[[Provider, list[Model]], None] | None = None
+    ) -> Catalog:
+        """Refresh independently, preserving provider priority in the final list."""
+        catalog = Catalog()
+        sources = self._sources
+
+        async def listed(provider: Provider) -> list[Model]:
+            source = sources[provider]
+            name = "model server" if provider == Provider.SERVER else provider.source
+            try:
+                file = source.cache_path()
+                models = await source.models()
+                # A different window may have changed accounts during the request.
+                if file != source.cache_path():
+                    raise FerriteError("account changed; refresh with /model")
             except ValidationError:
                 catalog.problems.append(f"{name}: unexpected answer")
             except (FerriteError, httpx.TransportError) as error:
                 catalog.problems.append(f"{name}: {error}")
+            else:
+                if ready:
+                    ready(provider, models)
+                if file:
+                    await asyncio.to_thread(cache.save, file, models)
+                return models
             return []
 
-        for models in await asyncio.gather(
-            listed("model server", self.server.models()),
-            listed("ChatGPT", self.chatgpt.models()),
-            listed("Anthropic", self.claude.models()),
-        ):
-            catalog.models += models
+        for models in await asyncio.gather(*(listed(p) for p in sources)):
+            catalog.models.extend(models)
         return catalog
 
     async def stream(self, provider: Provider, body: Json) -> AsyncGenerator[Event]:
