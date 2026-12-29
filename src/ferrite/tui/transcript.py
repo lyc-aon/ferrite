@@ -4,6 +4,8 @@ import re
 import time
 from itertools import takewhile
 
+from markdown_it import MarkdownIt
+from markdown_it.rules_core import StateCore
 from rich.console import Group
 from rich.text import Text
 from textual import events
@@ -86,7 +88,10 @@ class Transcript(VerticalScroll, can_focus=False):
         for _, gone in self._shown[same:]:
             await gone.remove()
         self._shown[same:] = [(step, self._view(step)) for step in wanted[same:]]
-        await self._turns.mount_all([new for _, new in self._shown[same:]], before=self._waiting)
+        if same < len(wanted):
+            await self._turns.mount_all(
+                [new for _, new in self._shown[same:]], before=self._waiting
+            )
 
         last = self._shown[-1][1] if self._shown else None
         self._live = last if live and isinstance(last, TurnView) else None
@@ -381,6 +386,36 @@ class NoteView(Fold):
         return Markdown(self._compaction.note, classes="output", open_links=False)
 
 
+class _AnswerParser:
+    """Reuse the Markdown parser for appends. Textual reparses the last block;
+    don't guess its language or re-highlight a large program on every frame.
+    """
+
+    def __init__(self) -> None:
+        self.parser = MarkdownIt("gfm-like")
+        self.parser.core.ruler.push("streaming_code", self._code)
+        self.deferred = False
+        self.writing = True
+
+    def __call__(self) -> MarkdownIt:
+        return self.parser
+
+    def _code(self, state: StateCore) -> None:
+        self.deferred = False
+        if not self.writing or not state.tokens:
+            return
+        token = state.tokens[-1]
+        if token.type != "fence" or not token.map:
+            return
+        # The opening line plus the code, but no closing line yet.
+        lines = token.content.count("\n") + int(not token.content.endswith("\n"))
+        if token.map[1] - token.map[0] == lines + 1 and (
+            not token.info or len(token.content) > 2048
+        ):
+            token.info = "text"
+            self.deferred = True
+
+
 class TurnView(Vertical):
     """The prompt, the reasoning, the answer and the tool calls."""
 
@@ -392,6 +427,7 @@ class TurnView(Vertical):
         self.turn = turn
         self._thoughts: ThoughtsView | None = None
         self._answer: Markdown | None = None
+        self._parser: _AnswerParser | None = None
         self._shown = ""
         """The part of the answer that shows."""
         self._calls: list[CallView] = []
@@ -431,14 +467,24 @@ class TurnView(Vertical):
     async def _show_answer(self, turn: Turn) -> None:
         # More may arrive while this is being drawn.
         answer, shown = turn.answer, self._shown
-        if answer == shown:
+        writing = turn.phase == Phase.ANSWERING
+        if answer == shown and not (self._parser and self._parser.deferred and not writing):
             return
         self._shown = answer
         if self._answer is None:
-            self._answer = Markdown(answer, classes="answer", open_links=False)
+            if not writing:
+                self._answer = Markdown(answer, classes="answer", open_links=False)
+                await self.mount(self._answer)
+                return
+            # Start with append even for the first chunk: it may already span
+            # several lines of a block that the next chunk continues.
+            self._parser = _AnswerParser()
+            self._answer = Markdown(classes="answer", open_links=False, parser_factory=self._parser)
             await self.mount(self._answer)
-        else:
-            await self._answer.append(answer[len(shown) :])
+        assert self._parser is not None
+        self._parser.writing = writing
+        # An empty append on stop finishes highlighting an unclosed fence.
+        await self._answer.append(answer[len(shown) :])
 
 
 def _prompt(prompt: Prompt) -> Static:

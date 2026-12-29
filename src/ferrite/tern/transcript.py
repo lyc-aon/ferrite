@@ -4,7 +4,8 @@ import base64
 from collections.abc import Callable
 from typing import Literal
 
-from tern_sdk import Node, Session, span, ui
+from tern_sdk import Node, Session, View, span, ui
+from tern_sdk.wire import Op
 
 from ferrite import tools
 from ferrite.app import App, tokens
@@ -23,9 +24,9 @@ class Transcript:
         """What Tern calls the pictures it has been sent."""
         self._chat = 0
         """The chat this is, as `App.chats` counts."""
-        self._finished: list[Node] = []
+        self._tail = View()
+        """The changing end of main. Completed steps stay in Tern, not in the diff."""
         self._seen = Seen()
-        """What `_finished` holds."""
 
     def tray(self, app: App) -> Node:
         def chip(file: Attachment, index: int) -> Node:
@@ -109,28 +110,45 @@ class Transcript:
             pictures.append(ui.image(self._blobs[image], key=f"image{i}", alt=file.name, grow=1))
         return ui.row(*pictures, key="preview", gap="xs", min={"w": "34ch"})
 
-    def nodes(self, app: App) -> list[Node]:
+    def changes(self, app: App, surface: str) -> list[Op]:
+        """Own main via Surface.send. Its nodes have stable keys and no Python handlers;
+        Tern itself handles folding, scrolling, selection and media. The SDK still
+        reconciles dock and layer (including their handlers) via Surface.render.
+        """
+        ops: list[Op] = []
         if self._chat != app.chats:
-            self._chat, self._finished, self._seen = app.chats, [], Seen()
+            ops.extend(self._tail.ops(View(), surface))
+            self._chat, self._tail, self._seen = app.chats, View(), Seen()
             self._last = None
             self._blobs.clear()
+        nodes: list[Node] = []
         for index, what in app.chat.news(self._seen):
             match what:
                 case Turn():
                     if isinstance(what.input, Prompt):
-                        self._finished.append(self._prompt(index, what.input))
-                    self._finished += _turn(index, what, self._pictures, app.chat.settings)
+                        nodes.append(self._prompt(index, what.input))
+                    nodes += _turn(index, what, self._pictures, app.chat.settings)
                 case Compaction():
-                    self._finished.append(_compaction(index, what))
-        nodes = list(self._finished)
+                    nodes.append(_compaction(index, what))
+        finished = len(nodes)
         index = self._seen.turns
-        if app.chat.live:
-            if isinstance(app.chat.live.input, Prompt):
-                nodes.append(self._prompt(index, app.chat.live.input))
-            nodes += _turn(index, app.chat.live, self._pictures, app.chat.settings)
+        if live := app.chat.live:
+            if isinstance(live.input, Prompt):
+                nodes.append(self._prompt(index, live.input))
+            nodes += _turn(index, live, self._pictures, app.chat.settings)
         elif app.waiting_prompt is not None:
             nodes.append(self._prompt(index, app.waiting_prompt))
-        return nodes or [_welcome()]
+        if not nodes and not index and not self._seen.compactions:
+            nodes.append(_welcome())
+
+        tail = View.build({"main": nodes})
+        ops.extend(self._tail.ops(tail, surface))
+        # Diff the final state once (including stream=False), then forget that
+        # prefix on both sides of all future diffs. New children append after it.
+        assert tail.main is not None
+        del tail.main.children[:finished]
+        self._tail = tail
+        return ops
 
 
 def _welcome() -> Node:

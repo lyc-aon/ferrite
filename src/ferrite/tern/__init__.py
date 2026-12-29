@@ -7,7 +7,6 @@ omp's and follows the user's chat settings (style, width, folding).
 
 import asyncio
 import sys
-import time
 from pathlib import Path
 from typing import Self
 
@@ -20,6 +19,7 @@ from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
 from ferrite.completion import Completions
 from ferrite.errors import FerriteError
+from ferrite.frames import Frames
 from ferrite.login import Menu
 from ferrite.preferences import Panel
 from ferrite.tern.chats import Chats
@@ -85,7 +85,8 @@ class Window:
         self._controls: Controls | None = None
         self._start_folder = Path.cwd()
         self._title: str | None = None
-        self._changed = asyncio.Event()
+        self._frames = Frames(app, _FRAME)
+        self._deferred = False
         self._ended = asyncio.Event()
         self._tray: Node | None = None
         self._files: tuple[Attachment, ...] = ()
@@ -125,8 +126,8 @@ class Window:
         self._composer.clear()
         self._composer.insert(text)
 
-    def changed(self) -> None:
-        self._changed.set()
+    def changed(self, *, transcript_only: bool = False) -> None:
+        self._frames.changed(transcript_only=transcript_only)
 
     def show_models(self, menu: Menu | None = None) -> None:
         self._menu = menu
@@ -150,21 +151,40 @@ class Window:
 
     def _read(self) -> None:
         """Deals with all there is. Handlers of nodes run in here too."""
-        while item := self._session.poll(0):
-            if isinstance(item, Key) and not self._key(item):
-                self._ended.set()
+        self._poll()
         # At the end of input, the terminal is gone.
         if self._session._eof:  # pyright: ignore[reportPrivateUsage]
             self._ended.set()
         # The Escape key looks like the start of a sequence until nothing follows.
-        asyncio.get_running_loop().call_later(_FLUSH_AFTER, self._flush)
-        self.changed()
+        asyncio.get_running_loop().call_later(_FLUSH_AFTER, self._poll)
 
-    def _flush(self) -> None:
-        if not self._session.closed and (item := self._session.poll(0)):
+    def _poll(self) -> None:
+        if self._session.closed:
+            return
+        while item := self._session.poll(0):
             if isinstance(item, Key) and not self._key(item):
                 self._ended.set()
             self.changed()
+        if self._deferred and not self._surface.blocked:
+            self._deferred = False
+            self.changed()
+
+    def _interactive(self, node: Node) -> Node:
+        # poll consumes both routed events and frame acknowledgements. Invalidate
+        # on the actual callbacks, not on every read of the terminal.
+        def redraw(handler: ui.Handler) -> ui.Handler:
+            def handle(event: tern_sdk.Event) -> None:
+                handler(event)
+                self.changed()
+
+            return handle
+
+        for name, handler in node.handlers.items():
+            node.handlers[name] = redraw(handler)
+        for child in node.children:
+            if child is not self._tray:  # Cached; detach already calls changed.
+                self._interactive(child)
+        return node
 
     def _key(self, key: Key) -> bool:
         """Returns `False` to quit."""
@@ -316,15 +336,20 @@ class Window:
 
     async def _keep_drawing(self) -> None:
         while True:
-            await self._changed.wait()
-            self._changed.clear()
-            began = time.monotonic()
+            await self._frames.wait()
+            if self._surface.blocked:
+                # Coalesce until an ack rather than queueing stale text operations.
+                self._deferred = True
+                continue
             self._draw()
-            # A very long chat takes a while, which must not take all the time.
-            await asyncio.sleep(max(_FRAME, 2 * (time.monotonic() - began)))
+            self._frames.drawn()
 
     def _draw(self) -> None:
         app = self._app
+        if ops := self._transcript.changes(app, self._surface.id):
+            self._surface.send(ops)
+        if not self._frames.full:
+            return
         layer = None
         self._completions.update(self._composer.text, self._composer.caret)
         if self._controls:
@@ -336,9 +361,8 @@ class Window:
         elif self._completions.title:
             layer = ui.col(self._completion_view())
         self._surface.render(
-            main=ui.col(*self._transcript.nodes(app)),
-            dock=ui.col(ui.col(*self._dock(), key="stack")),
-            layer=layer,
+            dock=self._interactive(ui.col(ui.col(*self._dock(), key="stack"))),
+            layer=self._interactive(layer) if layer else None,
         )
         if app.title != self._title:
             self._title = app.title

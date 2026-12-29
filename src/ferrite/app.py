@@ -21,7 +21,7 @@ from ferrite.backends.responses import USAGE_URL
 from ferrite.chat import Chat, Phase, Prompt
 from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu, Operation, choices
-from ferrite.models import Effort, Event, Json, Model, Provider
+from ferrite.models import Answer, Effort, Event, Json, Model, Provider, Thinking
 from ferrite.preferences import Panel, Row
 
 SETTINGS = "settings.json"
@@ -72,8 +72,8 @@ class View(Protocol):
 
     def put_draft(self, text: str) -> None: ...
 
-    def changed(self) -> None:
-        """Something is different. Called often, so drawing should wait a little."""
+    def changed(self, *, transcript_only: bool = False) -> None:
+        """A streamed chunk needn't invalidate the composer and controls."""
         ...
 
     def show_panel(self, panel: Panel) -> None: ...
@@ -477,7 +477,7 @@ class App:
         if event is None:
             # A turn may be complete.
             self.save()
-        self.view.changed()
+        self.view.changed(transcript_only=isinstance(event, Answer | Thinking))
 
     def _ask(self, prompt: str) -> None:
         if self.chat.model is None:

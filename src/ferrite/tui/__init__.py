@@ -21,6 +21,7 @@ from ferrite.app import App, Start, open_browser, tokens
 from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
 from ferrite.errors import FerriteError
+from ferrite.frames import Frames
 from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
@@ -58,7 +59,7 @@ class Tui(textual.app.App[None]):
         self.theme = "ansi-dark"
         self._core = app
         self._start_with = start
-        self._changed = asyncio.Event()
+        self._frames = Frames(app, _FRAME)
         self._terminal_title: str | None = None
         self._working: tuple[tuple[bool, int], float] | None = None
         """What is being worked on, by count, and since when."""
@@ -96,7 +97,8 @@ class Tui(textual.app.App[None]):
         self._composer.focus()
         self._core.start(self, self._start_with)
         self.changed()  # Show a cached model without waiting for the network.
-        self.run_worker(self._keep_up(), exit_on_error=True)
+        # Stop updates when the chat screen is removed, before the app unmounts.
+        self.screen_stack[0].run_worker(self._keep_up(), exit_on_error=True)
 
     def on_unmount(self) -> None:
         self._core.close()
@@ -112,8 +114,8 @@ class Tui(textual.app.App[None]):
         self._composer.clear()
         self._composer.insert(text)
 
-    def changed(self) -> None:
-        self._changed.set()
+    def changed(self, *, transcript_only: bool = False) -> None:
+        self._frames.changed(transcript_only=transcript_only)
 
     def show_models(self, menu: Menu | None = None) -> None:
         if isinstance(self.screen, ModelDialog):
@@ -252,18 +254,13 @@ class Tui(textual.app.App[None]):
 
     async def _keep_up(self) -> None:
         while True:
-            try:
-                async with asyncio.timeout(_TICK if self._core.is_busy else None):
-                    await self._changed.wait()
-            except TimeoutError:
-                pass
-            self._changed.clear()
+            await self._frames.wait(_TICK if self._core.is_busy else None)
             try:
                 await self._show()
             except NoMatches:
                 # The window is closing.
                 return
-            await asyncio.sleep(_FRAME)
+            self._frames.drawn()
 
     async def _show(self) -> None:
         app, page = self._core, self.screen_stack[0]
@@ -271,8 +268,10 @@ class Tui(textual.app.App[None]):
         await transcript.show(app)
         page.query_one("#welcome").display = transcript.is_empty
         transcript.display = not transcript.is_empty
-        self._show_queue(page.query_one("#queue", Static))
         self._show_status(page.query_one("#status", Static))
+        if not self._frames.full:
+            return
+        self._show_queue(page.query_one("#queue", Static))
         if app.notice != self._notice:
             self._notice = app.notice
             notice = page.query_one("#notice", Markdown)
@@ -304,21 +303,21 @@ class Tui(textual.app.App[None]):
                 tray.query(Tile).last().scroll_visible(animate=False)
         attach = page.query_one("#attach", Chip)
         attach.display = not app.is_busy
-        attach.update("Preparing…" if app.preparing else "+ Attach")
+        _update(attach, "Preparing…" if app.preparing else "+ Attach")
 
-        page.query_one("#model", Chip).update(Content(app.model_label))
-        page.query_one("#effort", Chip).update(Content(app.effort[0]))
+        _update(page.query_one("#model", Chip), Content(app.model_label))
+        _update(page.query_one("#effort", Chip), Content(app.effort[0]))
         plan = page.query_one("#plan", Chip)
-        plan.update("Using ChatGPT plan")
+        _update(plan, "Using ChatGPT plan")
         plan.display = app.uses_plan
         jobs = page.query_one("#jobs", Chip)
-        jobs.update(app.jobs_label)
+        _update(jobs, app.jobs_label)
         jobs.display = bool(app.jobs_label)
         speed = app.chat.turns[-1].speed if app.chat.turns else None
         shown = f"{speed:.0f} tok/s" if speed is not None and not app.is_busy else ""
-        page.query_one("#speed", Static).update(shown)
+        _update(page.query_one("#speed", Static), shown)
         submit = page.query_one("#submit", Chip)
-        submit.update("Stop esc" if app.is_busy else "Send ⏎")
+        _update(submit, "Stop esc" if app.is_busy else "Send ⏎")
         submit.set_class(app.is_busy, "stop")
         submit.display = app.is_busy or app.can_send(self.draft)
 
@@ -342,14 +341,14 @@ class Tui(textual.app.App[None]):
             rows.append(Content.assemble((f"{label}  ", "$secondary"), entry.preview))
         if messages:
             rows.append(Content("└ Alt+↑ to edit the last message").stylize("dim"))
-        queue.update(Content("\n").join(rows))
+        _update(queue, Content("\n").join(rows))
 
     def _show_status(self, line: Static) -> None:
         """What is going on, and for how long."""
         app = self._core
         if not app.is_busy:
             self._working = None
-            line.update("")
+            _update(line, "", layout=False)
             return
         compacting = app.agent.compacting
         what = (compacting, len(app.chat.compactions if compacting else app.chat.turns))
@@ -357,8 +356,10 @@ class Tui(textual.app.App[None]):
             self._working = (what, time.monotonic())
         since = time.monotonic() - self._working[1]
         label = "Compacting the chat" if compacting else "Working"
-        line.update(
-            Content.assemble((spinner(since), "$secondary"), (f" {label} {elapsed(since)}", "dim"))
+        _update(
+            line,
+            Content.assemble((spinner(since), "$secondary"), (f" {label} {elapsed(since)}", "dim")),
+            layout=False,
         )
 
     def _set_title(self, title: str) -> None:
@@ -366,6 +367,12 @@ class Tui(textual.app.App[None]):
         if title != self._terminal_title and self._driver:
             self._terminal_title = title
             self._driver.write(f"\x1b]0;{title}\x07")
+
+
+def _update(widget: Static, content: str | Content, *, layout: bool = True) -> None:
+    # Static.update requests a fresh layout even if the label hasn't changed.
+    if widget.content != content:
+        widget.update(content, layout=layout)
 
 
 def _with_addresses(notice: str) -> str:
