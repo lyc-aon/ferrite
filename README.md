@@ -23,7 +23,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Diagrams, sketches and math** in replies, in Tern. The model writes them as Mermaid, SVG and TeX, and Tern draws them in your theme's colors.
 - **Charts under tables**, in Tern. If a table compares numbers of one kind, ferrite adds bars, or lines where the rows follow each other in time. They come from the table itself, not from the model.
-- **Compaction.** At 80% full by default, the model writes a handoff with the task, technical evidence and next steps. Ferrite keeps recent turns and records earlier requests, file operations, commands and Python assignments. The model gets the whole older history to judge what still matters, with only runs of passing tests folded. If that no longer fits its context, it is summarized in pieces and the last message is sent again.
+- **Compaction.** At 80% full by default, the model writes a handoff with the task, technical evidence and next steps. Ferrite keeps recent turns and records earlier requests, file operations, commands and Python assignments. The model gets the whole older history to judge what still matters. For local models, Ferrite folds runs of passing tests. If that no longer fits its context, it is summarized in pieces and the last message is sent again.
 - **Saved chats.** Tern and the text interface share the same chats. `/resume` lists all folders, with this folder's chats first and the newest first in each group. Press Tab to switch between this folder and all folders. A lock marks a chat open in another Ferrite; use `/new` there or quit it before resuming here. Each chat gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
 - **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request with excerpts from up to four recent exchanges, without attachments or tool results. `/suggest` turns them off.
 - **Effort levels** that match what each model really has, plus `auto`. Auto asks the same model to rate just the new request (not the chat or file contents), from low through xhigh where supported. Choose max explicitly for maximum reasoning. A single available level or a repeated rating in the same run needs no extra request. If rating fails or takes over four seconds, Ferrite uses high or the closest available level.
@@ -85,6 +85,14 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 If the connection drops or the provider is temporarily busy, Ferrite retries the same model request up to six times. Waits start around half a second and double up to eight seconds, with a little randomness. Ferrite honors longer `Retry-After` delays up to 60 seconds. If the provider asks for more, it reports the error instead of retrying early. The working line shows the attempt and countdown. Esc stops the wait; queued messages work as usual.
 
 Ferrite keeps completed tool results. It can discard unfinished reasoning and unexecuted calls, but won't replay a reply once answer text has appeared. Sign-in failures and known quota limits stop immediately. Compaction gets two retries per summary request; naming, suggestions, automatic effort selection and model discovery get one each. Auto still has its four-second deadline.
+
+### Prompt caching
+
+Services charge far less for the part of a request they have seen before. Ferrite only adds to the end of a conversation, so each request can reuse the one before it. On Claude plans it asks Anthropic to cache the system prompt and conversation for five minutes. On ChatGPT plans it sends a `session_id` made from the first message, which leads back to the same cache, also after `/resume` or a rewind.
+
+A handoff reuses the same tools, instructions and older messages, even passing test logs, and adds its directions at the end. GPT models and newer Claude models are kept from using tools for it. Ferrite never runs calls from a summary. After compaction, the new note starts a new message prefix.
+
+Cache hits depend on the provider, prompt size, timing and an exact prefix match. Changing models, tools, instructions or effort can cause a miss. Ferrite doesn't request cache writes for suggestions, effort ratings or the separate text pieces of an oversized chat.
 
 ### Startup
 

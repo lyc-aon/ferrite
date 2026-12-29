@@ -228,7 +228,7 @@ class Agent:
     def _plan(self, *, too_long: bool = False) -> Plan | None:
         """`None` if there is nothing to shorten."""
         try:
-            return self.chat.plan_compaction(too_long=too_long)
+            return self.chat.plan_compaction(too_long=too_long, extra=self.mcp.available)
         except FerriteError:
             return None
 

@@ -36,7 +36,7 @@ def test_automatic_discovery_order_and_override(project: Path, provider: Provide
     assert str(project / "AGENTS.md") in guides.report()
     assert not guides.report(brief=True)
     body = chat.ask(Prompt(prompt="hello")).body
-    system = str(body.get("instructions", body.get("system")))
+    system = str(body.get("system") or body["input"][0]["content"])
     assert (
         system.index("personal rules")
         < system.index("parent rules")
@@ -76,7 +76,7 @@ def test_large_instructions_reach_model_in_full(project: Path, config: Path, pro
     chat = Chat(model=model, guidance=guidance.discover())
     assert "tokens" in chat.guidance.report()
     body = chat.ask(Prompt(prompt="hello")).body
-    system = body.get("instructions", body.get("system"))
+    system = body.get("system") or body["input"][0]["content"]
     if provider == Provider.ANTHROPIC:
         system = "\n".join(block["text"] for block in body["system"])
     assert isinstance(system, str)

@@ -550,7 +550,7 @@ class App:
 
     def _compact(self) -> None:
         try:
-            plan = self.chat.plan_compaction()
+            plan = self.chat.plan_compaction(extra=self.agent.mcp.available)
         except FerriteError as error:
             self.notice = f"Nothing done: {error}."
         else:

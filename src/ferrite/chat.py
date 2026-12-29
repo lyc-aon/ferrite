@@ -13,12 +13,13 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, PrivateAttr
 
 from ferrite import compact, handoff, tools
 from ferrite.attachments import Attachment
-from ferrite.backends import Backends, Settings, request_body, with_effort
+from ferrite.backends import Backends, Settings, anthropic, request_body, responses, with_effort
 from ferrite.errors import FerriteError
 from ferrite.guidance import Guidance
 from ferrite.models import (
@@ -447,6 +448,20 @@ class Chat:
                 isinstance(last, ToolResult) and last.call.output and last.call.output.failed
             ):
                 items.append(UserText(_RESUME))
+        request = self._conversation(model, items, extra, picked, max_tokens)
+        return Ask(model=model, body=request_body(model.provider, request), rating=rating)
+
+    def _conversation(
+        self,
+        model: Model,
+        items: list[Item],
+        extra: tuple[Tool, ...],
+        picked: Effort | None,
+        max_tokens: int,
+    ) -> Request:
+        """Keep the prefix identical for replies and handoffs."""
+        if self.settings.access != "Full":
+            extra = ()
         system = self.instructions
         if extra and self.system is None:
             system += (
@@ -455,7 +470,7 @@ class Chat:
             )
         # For auto, the rating replaces this.
         effort = picked if picked and self.wanted == Effort.AUTO else self.wanted
-        request = Request(
+        return Request(
             model=model.id,
             system=system,
             items=items,
@@ -463,8 +478,15 @@ class Chat:
             definitions=tuple(t for t in (*tools.ALL, *extra) if self.settings.allows(t.name)),
             effort=effort.on(model),
             max_tokens=max_tokens,
+            cache=self._cache_key,
         )
-        return Ask(model=model, body=request_body(model.provider, request), rating=rating)
+
+    @property
+    def _cache_key(self) -> str:
+        """The first message stays when a chat is compacted, resumed or rewound,
+        and so does what is cached of it."""
+        first = self.turns[0].input
+        return str(uuid5(NAMESPACE_URL, first.summary if isinstance(first, Prompt) else first))
 
     def retry(self) -> None:
         """Drop only provisional reasoning and unexecuted calls. Replace the live
@@ -580,9 +602,17 @@ class Chat:
             if last.request is not None:
                 items.append(UserText(last.request))
         turns = self._context(first, end)
-        # Earlier reasoning only matters within the task at hand.
-        task = next((i for i in reversed(range(len(turns))) if not _continues(turns[i].input)), 0)
-        shown = self._shown(turns)
+        if self.model and self.model.provider != Provider.SERVER:
+            # Dropping reasoning on a new prompt changes the cached prefix. A
+            # note, however, makes the services refuse all reasoning before it.
+            reasoning_from = self.compactions[-1].at - first if self.compactions else 0
+            # Cutting off recent turns must not bring back evicted pictures.
+            shown = self._shown(turns if end is None else self._context(first))
+        else:
+            reasoning_from = next(
+                (i for i in reversed(range(len(turns))) if not _continues(turns[i].input)), 0
+            )
+            shown = self._shown(turns)
         # Only refer to full reads in this request, never across a compaction boundary.
         reads: dict[str, str] = {}
         for index, turn in enumerate(turns):
@@ -591,7 +621,7 @@ class Chat:
             if not turn.is_usable:
                 continue
             # Other models cannot read it, and finished turns do without.
-            if index >= task and turn.calls and self._wrote(turn):
+            if index >= reasoning_from and turn.calls and self._wrote(turn):
                 items.append(Reasoning(turn.thoughts, turn.sealed))
             if turn.answer:
                 items.append(AssistantText(turn.answer))
@@ -704,7 +734,9 @@ class Chat:
             return False
         return self.used + _estimate(self._pending_size(input)) > limit
 
-    def plan_compaction(self, *, too_long: bool = False) -> compact.Plan:
+    def plan_compaction(
+        self, *, too_long: bool = False, extra: tuple[Tool, ...] = ()
+    ) -> compact.Plan:
         """Prepares to replace the older turns by a note. `too_long` says that
         the chat no longer fits the model."""
         model = self._need_model()
@@ -745,19 +777,25 @@ class Chat:
         needed = max(self.used - _estimate(kept), 0) + room + 1024
         body = None
         if not too_long and (model.context_len is None or needed <= model.context_len):
-            rules = self.system if self.system is not None else self.guidance.prompt
-            request = Request(
-                model=model.id,
-                system="\n\n".join(
-                    filter(None, [rules, compact.SYSTEM, compact.handoff_prompt(model)])
-                ),
-                items=[*handoff.fold_passing(self.items(cut)), UserText(compact.END_OF_HISTORY)],
-                # Some Messages servers require definitions for historical tool calls.
-                definitions=() if model.provider == Provider.CHATGPT else None,
-                effort=Effort.OFF.on(model),
-                max_tokens=room,
-            )
-            body = request_body(model.provider, request)
+            instructions = compact.SYSTEM + "\n\n" + compact.handoff_prompt(model)
+            items = self.items(cut)
+            effort = Effort.OFF.on(model)
+            if model.provider != Provider.SERVER:
+                # Even folding passing tests would invalidate the rest of the prefix.
+                request = self._conversation(model, items, extra, turns[end - 1].picked, room)
+                service = anthropic if model.provider == Provider.ANTHROPIC else responses
+                body = service.handoff(request, compact.END_OF_HISTORY, instructions, effort)
+            else:
+                rules = self.system if self.system is not None else self.guidance.prompt
+                request = Request(
+                    model=model.id,
+                    system="\n\n".join(filter(None, [rules, instructions])),
+                    items=[*handoff.fold_passing(items), UserText(compact.END_OF_HISTORY)],
+                    # Some Messages servers require definitions for historical tool calls.
+                    effort=effort,
+                    max_tokens=room,
+                )
+                body = request_body(model.provider, request)
         earlier = self.compactions[-1].note if self.compactions else ""
         return compact.Plan(
             model=model,

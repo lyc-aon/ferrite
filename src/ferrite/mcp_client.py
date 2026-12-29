@@ -233,6 +233,11 @@ class Hub:
         self.start()
         for connection in list(self.connections.values()):
             await connection.ready.wait()
+        return self.available
+
+    @property
+    def available(self) -> tuple[Tool, ...]:
+        """The current definitions, without starting any servers."""
         return tuple(tool for _, _, tool in self._allowed())
 
     def _allowed(self) -> list[tuple[Connection, str, Tool]]:

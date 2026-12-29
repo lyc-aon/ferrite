@@ -131,7 +131,7 @@ class AssistantText:
 
 @dataclass(frozen=True)
 class Reasoning:
-    """Reasoning from earlier in the same task."""
+    """Earlier reasoning the service can reuse."""
 
     text: str
     sealed: Sequence[Json]
@@ -197,6 +197,9 @@ class Request:
     """Whether the model may use tools. It is told about them regardless, as
     services want to know the tools a conversation used."""
     definitions: tuple[Tool, ...] | None = None
+    cache: str | None = None
+    """What to call a growing conversation, always the same, so that the service
+    finds what it has cached of it. `None` for a one-off prompt."""
 
 
 # What a reply is made of, as it arrives.

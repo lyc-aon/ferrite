@@ -107,7 +107,7 @@ class Client:
         async with self._send("POST", "/v1/messages", json=body) as response:
             yield response
 
-    async def _request_headers(self) -> dict[str, str]:
+    async def _request_headers(self, body: Json | None) -> dict[str, str]:
         return self._headers
 
     async def _check(self, response: httpx.Response) -> None:
@@ -115,9 +115,8 @@ class Client:
 
     @asynccontextmanager
     async def _send(self, method: str, path: str, **options: Any) -> AsyncGenerator[httpx.Response]:
-        request = self._http.stream(
-            method, self._base_url + path, headers=await self._request_headers(), **options
-        )
+        headers = await self._request_headers(options.get("json"))
+        request = self._http.stream(method, self._base_url + path, headers=headers, **options)
         connected = False
         try:
             async with request as response:
@@ -154,10 +153,16 @@ class Subscription(Client):
     def restore(self, models: list[Model]) -> None:
         self._entries = {model.id: model for model in models}
 
-    async def _request_headers(self) -> dict[str, str]:
+    async def _request_headers(self, body: Json | None) -> dict[str, str]:
+        betas: list[str] = list(_CLAUDE_BETAS)
+        if body and body.get("messages") and (last := body["messages"][-1])["role"] == "system":
+            if body["tools"]:
+                betas.append("inline-tools-2026-09-15")
+            if "output_config" in last:
+                betas.append("mid-conversation-output-config-2026-07-01")
         return {
             **self._headers,
-            "anthropic-beta": ",".join(_CLAUDE_BETAS),
+            "anthropic-beta": ",".join(betas),
             "user-agent": f"claude-code/{_CLAUDE_CODE_VERSION} (external, cli)",
             "x-app": "cli",
             "authorization": f"Bearer {await self.auth.token()}",
@@ -269,9 +274,14 @@ def body(request: Request, *, subscription: bool = False) -> Json:
         "stream": True,
     }
     if subscription:
-        system = [{"type": "text", "text": _CLAUDE_SYSTEM_PREFIX}]
+        system: list[Json] = [{"type": "text", "text": _CLAUDE_SYSTEM_PREFIX}]
         if request.system:
             system.append({"type": "text", "text": request.system})
+        if request.cache:
+            # Automatic caching follows the conversation. Keep the system and tools
+            # independently reusable when a handoff replaces the message history.
+            system[-1]["cache_control"] = {"type": "ephemeral"}
+            body["cache_control"] = {"type": "ephemeral"}
         body["system"] = system
     elif request.system is not None:
         body["system"] = request.system
@@ -280,6 +290,55 @@ def body(request: Request, *, subscription: bool = False) -> Json:
     else:
         body["output_config"] = {"effort": request.effort}
     return body
+
+
+# Models that accept system instructions after a user message. The Models API
+# doesn't report this yet. Sonnet 5 (unlike 5.5) doesn't support it.
+_INLINE_EFFORT = {
+    "claude-opus-5",
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+}
+_INLINE = _INLINE_EFFORT | {"claude-opus-4-8", "claude-fable-5", "claude-mythos-5"}
+
+
+def handoff(request: Request, end: str, instructions: str, effort: Effort) -> Json:
+    """Branch from the live cache, not from a new system prompt. Changing even
+    tool_choice or the top-level effort can invalidate every cached message."""
+    payload = body(request, subscription=True)
+    history: list[Json] = payload["messages"]
+    # Match an earlier automatic write, even if many tool removals follow it.
+    # Don't pay to cache the one-off instructions.
+    for message in reversed(history):
+        if message["role"] == "user" and message["content"]:
+            message["content"][-1]["cache_control"] = payload.pop("cache_control")
+            break
+    if not history or history[-1]["role"] != "user":
+        history.append({"role": "user", "content": []})
+    tail: list[Json] = history[-1]["content"]
+    tail.append({"type": "text", "text": end})
+    instructions += "\nDo not call tools. Return only the note."
+    if request.model not in _INLINE:
+        tail.append({"type": "text", "text": instructions})
+        return payload
+
+    blocks: list[Json] = [
+        {"type": "tool_removal", "tool": {"type": "tool_reference", "name": tool["name"]}}
+        for tool in payload["tools"]
+    ]
+    blocks.append({"type": "text", "text": instructions})
+    directive: Json = {"role": "system", "content": blocks}
+    if request.model in _INLINE_EFFORT and effort not in (request.effort, Effort.OFF):
+        directive["output_config"] = {"effort": effort}
+    history.append(directive)
+    return payload
 
 
 def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]:

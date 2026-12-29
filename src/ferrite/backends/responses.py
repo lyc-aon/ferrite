@@ -111,6 +111,10 @@ class Client:
     @asynccontextmanager
     async def _send(self, method: str, path: str, **options: Any) -> AsyncGenerator[httpx.Response]:
         headers = {"authorization": f"Bearer {await self.auth.token()}"}
+        if key := options.get("json", {}).get("prompt_cache_key"):
+            # On a ChatGPT plan only this leads back to the machine with the
+            # cache. The key in the body does not, whatever the API docs say.
+            headers["session_id"] = key
         request = self._http.stream(method, self._base_url + path, headers=headers, **options)
         connected = False
         try:
@@ -155,9 +159,30 @@ def body(request: Request) -> Json:
         "store": False,
         "stream": True,
     }
+    if request.cache:
+        body["prompt_cache_key"] = request.cache
     if request.system is not None:
-        body["instructions"] = request.system
+        if request.cache:
+            # Models since GPT-6.2 read `instructions` last and never cache them.
+            body["input"].insert(0, {"role": "developer", "content": request.system})
+        else:
+            body["instructions"] = request.system
     return body
+
+
+def handoff(request: Request, end: str, instructions: str, effort: Effort) -> Json:
+    """Asks for a note at the end of the conversation, leaving what is cached of
+    it as it was. `tool_choice` is not part of that, but the effort is."""
+    payload = body(request)
+    payload["tool_choice"] = "none"
+    if effort != request.effort and request.model.startswith("gpt-6"):
+        update = {"type": "configuration_update", "reasoning": {"effort": effort}}
+        payload["input"].append(update)
+    payload["input"] += [
+        {"role": "user", "content": end},
+        {"role": "developer", "content": instructions},
+    ]
+    return payload
 
 
 def _input(items: Iterable[Item]) -> list[Json]:

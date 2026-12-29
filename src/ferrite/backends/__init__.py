@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from ferrite.auth import Auth
 from ferrite.backends import anthropic, cache, http, responses, retry, sse
 from ferrite.errors import FerriteError
-from ferrite.models import Answer, Done, Effort, Event, Json, Model, Provider, Request
+from ferrite.models import Answer, CallMade, Done, Effort, Event, Json, Model, Provider, Request
 from ferrite.preferences import Settings as Settings
 
 
@@ -182,6 +182,9 @@ class Backends:
                 match event:
                     case Answer(text):
                         answer += text
+                    case CallMade():
+                        # Never run calls here, or accept their preamble as a summary.
+                        return "", False
                     case Done(cut_off=cut_off):
                         return answer, cut_off
                     case _:

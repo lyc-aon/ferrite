@@ -41,7 +41,8 @@ async def test_summary_has_its_own_role_and_sees_old_results_in_full(
     provider: Provider, tmp_path: Path
 ):
     chat = Chat(
-        model=make_model(provider=provider, context_len=8192), system="Do not disclose credentials."
+        model=make_model("claude-opus-5-6", provider=provider, context_len=8192),
+        system="Do not disclose credentials.",
     )
     path = tmp_path / "a.py"
     source = [f"line_{i} = {i}" for i in range(400)]
@@ -63,6 +64,22 @@ async def test_summary_has_its_own_role_and_sees_old_results_in_full(
     assert "Do not disclose credentials" in data and "internal housekeeping" in data
     assert "Stop here" not in data
     history = body["input" if provider == Provider.CHATGPT else "messages"]
+    if provider == Provider.ANTHROPIC:
+        directive = history[-1]
+        assert directive["role"] == "system" and "Write the handoff note" in str(directive)
+        assert body["tool_choice"] == {"type": "auto"}
+        assert [block["tool"]["name"] for block in directive["content"][:-1]] == [
+            tool["name"] for tool in body["tools"]
+        ]
+        history = history[:-1]
+    else:
+        assert "cache_control" not in data
+        choice = body["tool_choice"]
+        assert (choice if provider == Provider.CHATGPT else choice["type"]) == "none"
+    if provider == Provider.CHATGPT:
+        assert history[-1]["role"] == "developer"
+        assert "Write the handoff note" in history[-1]["content"]
+        history = history[:-1]
     last = history[-1]["content"]
     assert (last if provider == Provider.CHATGPT else last[-1]["text"]) == compact.END_OF_HISTORY
     assert "Write the handoff note" in data and "Write the handoff note" not in str(history)
@@ -70,10 +87,8 @@ async def test_summary_has_its_own_role_and_sees_old_results_in_full(
     assert all(json.dumps(c.result)[1:-1] in data for c in chat.turns[0].calls)
     assert f"lookupOrder in {path}" in plan.record and "lookupOrder in b.py" not in plan.record
     if provider == Provider.CHATGPT:
-        assert body["tools"] == [] and body["tool_choice"] == "none"
+        assert body["tools"] and "instructions" not in body
         assert [v["call_id"] for v in body["input"] if "output" in v] == ["1-0", "1-1"]
-    else:
-        assert body["tool_choice"]["type"] == "none"
     assert chat.items() == before
     assert chat.turns[0].calls[0].result == output.text
     chat.compacted("summary", plan.until)
