@@ -704,7 +704,7 @@ class Chat:
             return False
         return self.used + _estimate(self._pending_size(input)) > limit
 
-    def plan_compaction(self, *, too_long: bool = False, pending: Input = RESULTS) -> compact.Plan:
+    def plan_compaction(self, *, too_long: bool = False) -> compact.Plan:
         """Prepares to replace the older turns by a note. `too_long` says that
         the chat no longer fits the model."""
         model = self._need_model()
@@ -746,27 +746,12 @@ class Chat:
         body = None
         if not too_long and (model.context_len is None or needed <= model.context_len):
             rules = self.system if self.system is not None else self.guidance.prompt
-            # Use the model-visible prefix, not raw turn sizes: repeated reads can
-            # already be short references. Leave small investigations intact.
-            items = self.items(cut)
-            budget = min(64_000, (model.context_len or 32_768) // 3)
-            excess = sum(map(_item_size, items)) + _size(rules) - 3 * budget
-            # Recent and pending questions can make an old read relevant. Use them
-            # only to rank excerpts, never as part of the history being replaced.
-            prompts.extend(
-                turn.input.prompt
-                for turn in turns[cut:end]
-                if turn.is_usable and isinstance(turn.input, Prompt) and not turn.input.label
-            )
-            if isinstance(pending, Prompt) and not pending.label:
-                prompts.append(pending.prompt)
-            items = handoff.excerpts(items, prompts, excess)
             request = Request(
                 model=model.id,
                 system="\n\n".join(
                     filter(None, [rules, compact.SYSTEM, compact.handoff_prompt(model)])
                 ),
-                items=[*items, UserText(compact.END_OF_HISTORY)],
+                items=[*handoff.fold_passing(self.items(cut)), UserText(compact.END_OF_HISTORY)],
                 # Some Messages servers require definitions for historical tool calls.
                 definitions=() if model.provider == Provider.CHATGPT else None,
                 effort=Effort.OFF.on(model),

@@ -222,13 +222,13 @@ class Agent:
 
     async def _make_room(self, input: Input) -> None:
         """Compacts the chat if it is too full to go on with `input`."""
-        if self.chat.is_full(input) and (plan := self._plan(pending=input)):
+        if self.chat.is_full(input) and (plan := self._plan()):
             await self._compact(plan)
 
-    def _plan(self, *, too_long: bool = False, pending: Input = RESULTS) -> Plan | None:
+    def _plan(self, *, too_long: bool = False) -> Plan | None:
         """`None` if there is nothing to shorten."""
         try:
-            return self.chat.plan_compaction(too_long=too_long, pending=pending)
+            return self.chat.plan_compaction(too_long=too_long)
         except FerriteError:
             return None
 

@@ -37,10 +37,9 @@ def read(path: str, body: str) -> Call:
 
 
 @pytest.mark.parametrize("provider", list(Provider))
-async def test_summary_has_its_own_role_and_only_excerpts_old_results(
+async def test_summary_has_its_own_role_and_sees_old_results_in_full(
     provider: Provider, tmp_path: Path
 ):
-    # Force the two old files over the source budget, even after cutting the newest turn.
     chat = Chat(
         model=make_model(provider=provider, context_len=8192), system="Do not disclose credentials."
     )
@@ -67,11 +66,8 @@ async def test_summary_has_its_own_role_and_only_excerpts_old_results(
     last = history[-1]["content"]
     assert (last if provider == Provider.CHATGPT else last[-1]["text"]) == compact.END_OF_HISTORY
     assert "Write the handoff note" in data and "Write the handoff note" not in str(history)
-    assert "new result" not in data and "line_101" not in data
-    assert "line_0" in data and "line_399" in data
-    assert "lookupOrder" in data and "def verify" in data
-    assert f"'{path}':241: RETRY_BUDGET = 41" in data
-    assert "'b.py':241: RETRY_BUDGET = 45" in data
+    assert "new result" not in data
+    assert all(json.dumps(c.result)[1:-1] in data for c in chat.turns[0].calls)
     assert f"lookupOrder in {path}" in plan.record and "lookupOrder in b.py" not in plan.record
     if provider == Provider.CHATGPT:
         assert body["tools"] == [] and body["tool_choice"] == "none"
@@ -84,60 +80,32 @@ async def test_summary_has_its_own_role_and_only_excerpts_old_results(
     assert any(isinstance(x, ToolResult) and x.text == "new result\n" * 400 for x in chat.items())
 
 
-def test_moderate_investigation_reaches_summarizer_in_full():
-    chat = Chat(model=make_model(context_len=272_000))
-    source = "# generated\n" * 800
-    earlier = source + "return quote(units + 2)\n" + source
-    add(chat, Prompt(prompt="Trace pricing"), read("billing.py", earlier))
-    add(chat, RESULTS, read("other.py", source * 3))
+@pytest.mark.parametrize("provider", list(Provider))
+def test_a_large_history_reaches_the_summarizer_whole(provider: Provider):
+    chat = Chat(model=make_model(provider=provider, context_len=1_000_000))
+    files = [
+        read(f"part{i}.py", f"# start {i}\n" + "x = 1  # generated\n" * 14_000 + f"# end {i}\n")
+        for i in range(8)
+    ]
+    for i, file in enumerate(files):
+        add(chat, RESULTS if i else Prompt(prompt="Trace pricing"), file)
+    add(chat, RESULTS, read("newest.py", "new\n" * 20_000))
+    chat.used = 800_000
     plan = chat.plan_compaction()
-    assert plan.handoff and "return quote(units + 2)" in str(plan.handoff)
-    assert "Source excerpt" not in str(plan.handoff)
-    assert "verbatim" in str(plan.handoff)
+    assert plan.until == len(files) and plan.handoff
+    data = json.dumps(plan.handoff)
+    # Far more than 64k tokens, and nothing picked out of it beforehand.
+    assert len(data) > 2_000_000
+    assert all(json.dumps(file.result)[1:-1] in data for file in files)
 
 
-def test_pressure_preserves_structure_and_natural_language_matches():
-    padding = "# generated\n" * 300
-    code = (
-        padding
-        + "from prices import quote\nMAX_UNITS = 77\n"
-        + "def checkQuantity(units):\n    return quote(units + 2)\n"
-        + padding
-        + "def unrelated():\n    pass\n"
-        + padding
-    )
-    original = ToolResult(read("validators.py", code))
-    [part] = handoff.excerpts([original], ["Review quantity bounds"], excess=len(code))
-    assert isinstance(part, ToolResult) and len(part.text) < 512
-    assert "def checkQuantity(units):\n    return quote(units + 2)" in part.text
-    assert "from prices import quote" in part.text and "MAX_UNITS = 77" in part.text
-    assert "def unrelated" in part.text and original.text == code
-
-
-def test_trim_less_relevant_reads_first_and_stop_at_budget():
-    body = "# boilerplate\n" * 400
-    target = ToolResult(read("a.py", body + "def check_quantity(): pass\n" + body))
-    noise = ToolResult(read("b.py", body * 2))
-    for context in ("Review quantity bounds", "Investigate a.py"):
-        first, last = handoff.excerpts([target, noise], [context], excess=6000)
-        assert first is target and isinstance(last, ToolResult) and last.reference
-    # Even without a keyword, the read before a failure outweighs a later routine read.
-    failure = ToolResult(call("bash", {}, result("Oops", failed=True)))
-    first, middle, last = handoff.excerpts([target, failure, noise], [], excess=6000)
-    assert first is target and middle is failure and last != noise
-
-
-def test_pending_prompt_can_prioritize_a_file_without_becoming_history():
-    chat = Chat(model=make_model(context_len=16_384))
-    code = "# boilerplate\n" * 800
-    first = read("a.py", code + "unrelated_a = 1\n" + code[:400])
-    other = read("b.py", code + "unrelated_b = 2\n" + code[:400])
-    add(chat, Prompt(prompt="Review"), first, other)
-    add(chat, RESULTS, read("tail.py", code))
-    plan = chat.plan_compaction(pending=Prompt(prompt="Revisit a.py now"))
-    data = str(plan.handoff)
-    assert "unrelated_a" in data and "unrelated_b" not in data
-    assert "Revisit" not in data + plan.text + plan.record
+def test_a_history_that_cannot_fit_is_left_to_the_pieces():
+    chat = Chat(model=make_model(context_len=100_000))
+    add(chat, Prompt(prompt="Trace pricing"), read("a.py", "x = 1\n" * 60_000))
+    add(chat, RESULTS, read("b.py", "y = 2\n" * 100))
+    chat.used = 99_000
+    plan = chat.plan_compaction()
+    assert plan.handoff is None and "x = 1\n" * 60_000 in plan.text
 
 
 def test_fold_only_recognized_passing_lines_and_keep_middle_diagnostics():
@@ -147,7 +115,7 @@ def test_fold_only_recognized_passing_lines_and_keep_middle_diagnostics():
     log = passing + warning + passing + "Ran 200 tests\nOK\n"
     for raw in (log, pytest_lines + warning + "100 passed in 0.2s\n"):
         shell = call("bash", {"command": "test"}, result(raw))
-        [item] = handoff.excerpts([ToolResult(shell)], [])
+        [item] = handoff.fold_passing([ToolResult(shell)])
         assert isinstance(item, ToolResult) and "100 passing tests omitted" in item.text
         assert warning in item.text and item.text.endswith(raw.splitlines()[-1] + "\n")
         assert shell.result == raw
@@ -162,7 +130,7 @@ def test_fold_only_recognized_passing_lines_and_keep_middle_diagnostics():
         read("notes.txt", log),
         call("write", {}, result(log)),
     ):
-        assert handoff.excerpts([ToolResult(c)], []) == [ToolResult(c)]
+        assert handoff.fold_passing([ToolResult(c)]) == [ToolResult(c)]
 
 
 def test_bounded_record_of_observed_results_and_python_resets():
