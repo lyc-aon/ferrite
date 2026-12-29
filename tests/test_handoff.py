@@ -40,7 +40,10 @@ def read(path: str, body: str) -> Call:
 async def test_summary_has_its_own_role_and_only_excerpts_old_results(
     provider: Provider, tmp_path: Path
 ):
-    chat = Chat(model=make_model(provider=provider), system="Do not disclose credentials.")
+    # Force the two old files over the source budget, even after cutting the newest turn.
+    chat = Chat(
+        model=make_model(provider=provider, context_len=8192), system="Do not disclose credentials."
+    )
     path = tmp_path / "a.py"
     source = [f"line_{i} = {i}" for i in range(400)]
     source[200] = "def lookupOrder(): ..."
@@ -60,6 +63,10 @@ async def test_summary_has_its_own_role_and_only_excerpts_old_results(
     data = json.dumps(body)
     assert "Do not disclose credentials" in data and "internal housekeeping" in data
     assert "Stop here" not in data
+    history = body["input" if provider == Provider.CHATGPT else "messages"]
+    last = history[-1]["content"]
+    assert (last if provider == Provider.CHATGPT else last[-1]["text"]) == compact.END_OF_HISTORY
+    assert "Write the handoff note" in data and "Write the handoff note" not in str(history)
     assert "new result" not in data and "line_101" not in data
     assert "line_0" in data and "line_399" in data
     assert "lookupOrder" in data and "def verify" in data
@@ -75,6 +82,62 @@ async def test_summary_has_its_own_role_and_only_excerpts_old_results(
     assert chat.turns[0].calls[0].result == output.text
     chat.compacted("summary", plan.until)
     assert any(isinstance(x, ToolResult) and x.text == "new result\n" * 400 for x in chat.items())
+
+
+def test_moderate_investigation_reaches_summarizer_in_full():
+    chat = Chat(model=make_model(context_len=272_000))
+    source = "# generated\n" * 800
+    earlier = source + "return quote(units + 2)\n" + source
+    add(chat, Prompt(prompt="Trace pricing"), read("billing.py", earlier))
+    add(chat, RESULTS, read("other.py", source * 3))
+    plan = chat.plan_compaction()
+    assert plan.handoff and "return quote(units + 2)" in str(plan.handoff)
+    assert "Source excerpt" not in str(plan.handoff)
+    assert "verbatim" in str(plan.handoff)
+
+
+def test_pressure_preserves_structure_and_natural_language_matches():
+    padding = "# generated\n" * 300
+    code = (
+        padding
+        + "from prices import quote\nMAX_UNITS = 77\n"
+        + "def checkQuantity(units):\n    return quote(units + 2)\n"
+        + padding
+        + "def unrelated():\n    pass\n"
+        + padding
+    )
+    original = ToolResult(read("validators.py", code))
+    [part] = handoff.excerpts([original], ["Review quantity bounds"], excess=len(code))
+    assert isinstance(part, ToolResult) and len(part.text) < 512
+    assert "def checkQuantity(units):\n    return quote(units + 2)" in part.text
+    assert "from prices import quote" in part.text and "MAX_UNITS = 77" in part.text
+    assert "def unrelated" in part.text and original.text == code
+
+
+def test_trim_less_relevant_reads_first_and_stop_at_budget():
+    body = "# boilerplate\n" * 400
+    target = ToolResult(read("a.py", body + "def check_quantity(): pass\n" + body))
+    noise = ToolResult(read("b.py", body * 2))
+    for context in ("Review quantity bounds", "Investigate a.py"):
+        first, last = handoff.excerpts([target, noise], [context], excess=6000)
+        assert first is target and isinstance(last, ToolResult) and last.reference
+    # Even without a keyword, the read before a failure outweighs a later routine read.
+    failure = ToolResult(call("bash", {}, result("Oops", failed=True)))
+    first, middle, last = handoff.excerpts([target, failure, noise], [], excess=6000)
+    assert first is target and middle is failure and last != noise
+
+
+def test_pending_prompt_can_prioritize_a_file_without_becoming_history():
+    chat = Chat(model=make_model(context_len=16_384))
+    code = "# boilerplate\n" * 800
+    first = read("a.py", code + "unrelated_a = 1\n" + code[:400])
+    other = read("b.py", code + "unrelated_b = 2\n" + code[:400])
+    add(chat, Prompt(prompt="Review"), first, other)
+    add(chat, RESULTS, read("tail.py", code))
+    plan = chat.plan_compaction(pending=Prompt(prompt="Revisit a.py now"))
+    data = str(plan.handoff)
+    assert "unrelated_a" in data and "unrelated_b" not in data
+    assert "Revisit" not in data + plan.text + plan.record
 
 
 def test_fold_only_recognized_passing_lines_and_keep_middle_diagnostics():

@@ -27,12 +27,26 @@ note in the conversation's language, with these sections:
 Current goal, preferences, constraints and decisions with their reasons. Newer corrections \
 supersede older requests and notes. Do not revive superseded tasks.
 ## Progress
-Completed work, changed paths, commands and results, errors, warnings, exact identifiers, \
-measurements, Python variables and what relevant pictures or documents showed. Keep facts \
-from earlier notes that still apply. Source excerpts are for summarization only: don't infer \
-what was omitted or what the assistant saw. Distinguish observations from plans.
+Preserve the investigation, not just a list of files. Trace relevant calls across files, \
+giving paths, symbols and short verbatim snippets of decisive code (especially the exact \
+faulty line). Keep boundary conditions, inputs, intermediate calculations, units, errors, \
+warnings, commands and results. Explain likely causes, alternatives ruled out and why. \
+Separate verified changes from proposed fixes. Preserve original values before replacements \
+separately from current state, including measurements, Python variables and relevant visual \
+observations. Carry forward still-relevant evidence from earlier notes and assistant reports. \
+A missing line in a source excerpt is not evidence against an earlier observation. Do not \
+invent omitted details. Skip unrelated boilerplate and routine successful logs.
 ## Next
 Unresolved work, blockers, and what still needs confirmation. Do not do the task yourself."""
+
+
+# Re-anchor the output format after long tool exchanges. Keep it explicitly
+# outside the transcript so it doesn't supersede the last real user request.
+END_OF_HISTORY = """\
+[End of conversation. Internal maintenance only, NOT a user message.]
+Required output: one cumulative handoff note (## Task, ## Progress, ## Next), not a reply. \
+Include still-relevant evidence from the previous note, not just the last exchange. \
+Never attribute this maintenance step to the user or include it in the note."""
 
 
 def handoff_prompt(model: Model) -> str:
@@ -40,8 +54,8 @@ def handoff_prompt(model: Model) -> str:
     words = note_tokens(model) // 2
     return (
         "Write the handoff note for the conversation, excluding these summary instructions. "
-        f"Aim for {min(200, words)} words or fewer for a simple task. Use more only as needed "
-        f"to preserve important details, at most {words} words. Omit routine logs and boilerplate."
+        "Keep simple tasks brief. For technical work include enough exact evidence for another "
+        f"assistant to continue without repeating the investigation. At most {words} words."
     )
 
 

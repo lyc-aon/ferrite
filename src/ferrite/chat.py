@@ -525,7 +525,14 @@ class Chat:
         if self.compactions:
             last = self.compactions[-1]
             first = last.until
-            items += [UserText(last.message), AssistantText(_NOTE_REPLY)]
+            message = last.message
+            if self.settings.allows("read"):
+                message = (
+                    "For missing evidence from this chat, use read on history:// to list saved "
+                    "tool results, then read a listed history://turn/call for its original text. "
+                    "Use live files for current state.\n\n" + message
+                )
+            items += [UserText(message), AssistantText(_NOTE_REPLY)]
             if last.request is not None:
                 items.append(UserText(last.request))
         turns = self.turns[first:end]
@@ -634,7 +641,7 @@ class Chat:
         # that a long prompt is what fills it.
         return self.used + _estimate(_input_size(input)) > limit and self.used > limit * 5 // 12
 
-    def plan_compaction(self, *, too_long: bool = False) -> compact.Plan:
+    def plan_compaction(self, *, too_long: bool = False, pending: Input = RESULTS) -> compact.Plan:
         """Prepares to replace the older turns by a note. `too_long` says that
         the chat no longer fits the model."""
         model = self._need_model()
@@ -672,11 +679,27 @@ class Chat:
         body = None
         if not too_long and (model.context_len is None or needed <= model.context_len):
             rules = self.system if self.system is not None else self.guidance.prompt
-            items = handoff.excerpts(self.items(cut), prompts)
+            # Use the model-visible prefix, not raw turn sizes: repeated reads can
+            # already be short references. Leave small investigations intact.
+            items = self.items(cut)
+            budget = min(64_000, (model.context_len or 32_768) // 3)
+            excess = sum(map(_item_size, items)) + _size(rules) - 3 * budget
+            # Recent and pending questions can make an old read relevant. Use them
+            # only to rank excerpts, never as part of the history being replaced.
+            prompts.extend(
+                turn.input.prompt
+                for turn in self.turns[cut:end]
+                if turn.is_usable and isinstance(turn.input, Prompt) and not turn.input.label
+            )
+            if isinstance(pending, Prompt) and not pending.label:
+                prompts.append(pending.prompt)
+            items = handoff.excerpts(items, prompts, excess)
             request = Request(
                 model=model.id,
-                system="\n\n".join(filter(None, [rules, compact.SYSTEM])),
-                items=[*items, UserText(compact.handoff_prompt(model))],
+                system="\n\n".join(
+                    filter(None, [rules, compact.SYSTEM, compact.handoff_prompt(model)])
+                ),
+                items=[*items, UserText(compact.END_OF_HISTORY)],
                 # Some Messages servers require definitions for historical tool calls.
                 definitions=() if model.provider == Provider.CHATGPT else None,
                 effort=Effort.OFF.on(model),

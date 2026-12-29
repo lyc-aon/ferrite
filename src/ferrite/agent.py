@@ -169,6 +169,7 @@ class Agent:
             self._on_event(None)
 
         remaining = len(calls)
+        until = self.chat.compactions[-1].until if self.chat.compactions else 0
         running = tools.run(
             calls,
             self.chat.model,
@@ -177,6 +178,7 @@ class Agent:
             on_output,
             settings=self.chat.settings,
             mcp=self.mcp,
+            history=self.chat.turns[:until],
         )
         async with aclosing(running):
             async for index, output in running:
@@ -191,13 +193,13 @@ class Agent:
 
     async def _make_room(self, input: Input) -> None:
         """Compacts the chat if it is too full to go on with `input`."""
-        if self.chat.is_full(input) and (plan := self._plan()):
+        if self.chat.is_full(input) and (plan := self._plan(pending=input)):
             await self._compact(plan)
 
-    def _plan(self, *, too_long: bool = False) -> Plan | None:
+    def _plan(self, *, too_long: bool = False, pending: Input = RESULTS) -> Plan | None:
         """`None` if there is nothing to shorten."""
         try:
-            return self.chat.plan_compaction(too_long=too_long)
+            return self.chat.plan_compaction(too_long=too_long, pending=pending)
         except FerriteError:
             return None
 

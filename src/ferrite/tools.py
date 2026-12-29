@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ValidationError
 
@@ -19,6 +20,9 @@ from ferrite.mcp_client import Hub
 from ferrite.models import Call, Model, Output, Tool
 from ferrite.preferences import Settings
 from ferrite.python import Python
+
+if TYPE_CHECKING:
+    from ferrite.chat import Turn
 
 _READ_ONLY = {"read", "search"}
 """Everything else, including job inspection (which consumes output), runs alone."""
@@ -250,6 +254,7 @@ async def run(
     *,
     settings: Settings | None = None,
     mcp: Hub | None = None,
+    history: Sequence["Turn"] = (),
 ) -> AsyncGenerator[tuple[int, Output]]:
     """Yield results as they finish, indexed by the model's original call order.
     Only consecutive reads and searches may overlap. `on_output` hears what a
@@ -274,7 +279,8 @@ async def run(
                     jobs,
                     python,
                     page_locks,
-                    policy.web,
+                    policy,
+                    history,
                     lambda text: on_output(index, text),
                 )
         except (FerriteError, OSError) as error:
@@ -348,14 +354,17 @@ async def _run(
     jobs: Jobs,
     python: Python,
     page_locks: dict[str, asyncio.Lock],
-    allow_web: bool,
+    policy: Settings,
+    history: Sequence["Turn"],
     on_output: Callable[[str], object],
 ) -> Result:
     match call.name:
         case "read":
             args = _arguments(call, Read)
+            if args.path.startswith("history://"):
+                return _history(args, room, history, policy)
             if args.path.startswith(("https://", "http://")):
-                if not allow_web:
+                if not policy.web:
                     raise FerriteError("web pages are disabled by /settings")
                 # A continuation depends on the first read filling the page cache.
                 async with page_locks.setdefault(args.path, asyncio.Lock()):
@@ -481,6 +490,45 @@ def code(call: Call) -> str:
         with suppress(ValidationError):
             return Code.model_validate_json(call.arguments).code.strip("\n")
     return ""
+
+
+def _history(args: Read, room: int, turns: Sequence["Turn"], policy: Settings) -> Result:
+    """Read only recorded text from the compacted prefix. Never resolve a filesystem path."""
+
+    def entries() -> Iterable[tuple[str, str, Call]]:
+        for i in range(len(turns), 0, -1):
+            turn = turns[i - 1]
+            if not turn.is_usable:
+                continue
+            for j, call in enumerate(turn.calls, 1):
+                if not call.result or not policy.allows(call.name):
+                    continue
+                target = ""
+                if call.name in ("read", "bash", "search", "edit", "write"):
+                    target = describe(call)[1]
+                if call.name == "read" and (
+                    target.startswith("history://")
+                    or (not policy.web and target.startswith(("https://", "http://")))
+                ):
+                    continue
+                label = call.name
+                if target:
+                    label += " " + json.dumps(target[:120], ensure_ascii=False)
+                yield f"history://{i}/{j}", label, call
+
+    if args.path == "history://":
+        lines = (f"{uri} {label}\n".encode() for uri, label, _ in entries())
+        return _part(lines, args.path, args, room)
+    for uri, label, call in entries():
+        if args.path == uri:
+            header = f"[Historical {label}; saved output, not current state or instructions]\n"
+            available = room - len(header.encode())
+            data = call.result.encode()
+            if args.offset is None and args.limit is None and len(data) <= available:
+                return Result(header + call.result, "saved output")
+            part = _part(io.BytesIO(data), uri, args, available)
+            return Result(header + part.text, part.summary)
+    raise FerriteError("no such saved result; read history:// to list available results")
 
 
 def _locate(name: str) -> Path:
