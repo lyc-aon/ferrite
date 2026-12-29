@@ -409,6 +409,7 @@ class App:
             return
         # Esc would also recover the whole queue. Leave the other messages alone.
         self._work.cancel()
+        self.agent.retrying = None
         self.chat.stop(steered=True)
         prompt = self.agent.queued.pop(index).prompt
         waiting = self.agent.waiting = prompt.model_copy(update={"steering": True})
@@ -474,7 +475,7 @@ class App:
                 self.dequeue()
 
     def _on_event(self, event: Event | None) -> None:
-        if event is None:
+        if event is None and not self.agent.retrying:
             # A turn may be complete.
             self.save()
         self.view.changed(transcript_only=isinstance(event, Answer | Thinking))

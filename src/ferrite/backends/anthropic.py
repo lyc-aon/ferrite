@@ -12,7 +12,7 @@ from pydantic import AliasChoices, BaseModel, Field
 from ferrite import tools
 from ferrite.auth import OAUTH_BETA, Auth
 from ferrite.backends import cache
-from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check
+from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check, transport_error
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -128,7 +128,7 @@ class Client:
             raise FerriteError(f"{self._base_url} is not an address") from error
         except httpx.TransportError as error:
             if connected:
-                raise
+                raise transport_error("reply interrupted", error) from error
             match error:
                 case httpx.TimeoutException():
                     reason = "it did not answer"
@@ -136,7 +136,7 @@ class Client:
                     reason = "nothing answers there"
                 case _:
                     reason = "the connection broke"
-            raise FerriteError(f"cannot reach {self._base_url}: {reason}") from error
+            raise transport_error(f"cannot reach {self._base_url}: {reason}", error) from error
 
 
 class Subscription(Client):
@@ -173,20 +173,15 @@ class Subscription(Client):
             match body:
                 case {"error": {"type": "rate_limit_error", "message": str(message)} as error}:
                     headers = response.headers
-                    delay = headers.get("retry-after", "")
-                    millis = headers.get("retry-after-ms", "")
-                    if millis.isdecimal():
-                        delay = str((int(millis) + 999) // 1000)
-                    if delay.isdecimal():
-                        reason = "Rate limit reached" if message == "Error" else message
-                        raise FerriteError(f"Anthropic (429): {reason} · retry in {delay}s")
+                    if headers.get("retry-after") or headers.get("retry-after-ms"):
+                        if message == "Error":
+                            error["message"] = "Rate limit reached"
+                        raise api_error(error, response=response)
                     # A bare 429 is also returned for some third-party OAuth
                     # requests. It does not establish an exhausted quota.
                     if (
                         message == "Error"
                         and not error.get("details")
-                        and not delay
-                        and not millis
                         and not any(h.startswith("anthropic-ratelimit-") for h in headers)
                     ):
                         raise FerriteError(

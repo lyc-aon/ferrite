@@ -5,7 +5,7 @@ from contextlib import aclosing
 from dataclasses import dataclass
 
 from ferrite import tools
-from ferrite.backends import Backends
+from ferrite.backends import Backends, retry
 from ferrite.chat import RESULTS, Chat, Input, Phase, Prompt
 from ferrite.compact import Plan
 from ferrite.errors import FerriteError, TooLongError
@@ -56,6 +56,7 @@ class Agent:
         self.queued: list[Queued] = []
         """In submission order, so the last one is always the one to edit."""
         self.compacting = False
+        self.retrying: str | None = None
         self._backends = backends
         self._on_event = on_event
         """Hears of every event of a reply, and with `None` of other changes."""
@@ -67,6 +68,10 @@ class Agent:
         when it is nearly full."""
         self.waiting = input
         await self._drain()
+
+    @property
+    def working_label(self) -> str:
+        return self.retrying or ("Compacting the chat" if self.compacting else "Working")
 
     @property
     def next_steer(self) -> int | None:
@@ -138,6 +143,7 @@ class Agent:
     def stop(self) -> list[Prompt]:
         """Returns unsent user messages, oldest first, with their original files."""
         self.chat.stop()
+        self.retrying = None
         self.compacting = False
         waiting, self.waiting = self.waiting, None
         unsent = [entry.prompt for entry in self.queued]
@@ -155,10 +161,33 @@ class Agent:
     async def _reply(self, input: Input, extra: tuple[Tool, ...]) -> None:
         ask = self.chat.ask(input, extra=extra)
         self._on_event(None)
-        async with aclosing(ask.reply(self._backends)) as events:
-            async for event in events:
-                self.chat.receive(event)
-                self._on_event(event)
+        provider = ask.model.provider
+        body, picked = await ask.prepare(self._backends)
+        if picked:
+            self.chat.receive(picked)
+            self._on_event(picked)
+
+        async def send() -> None:
+            turn = self.chat.turns[-1]
+            try:
+                async with aclosing(self._backends.stream(provider, body)) as events:
+                    async for event in events:
+                        self.chat.receive(event)
+                        self._on_event(event)
+            except retry.TransientError as error:
+                if turn.usage is not None:
+                    return  # Only closing the connection failed after Done.
+                if turn.answer:
+                    raise FerriteError(str(error)) from error  # Already shown. Never replay.
+                raise
+
+        await retry.run(send, retries=6, notify=self._retry, scope=self._backends.scope(provider))
+
+    def _retry(self, label: str | None) -> None:
+        if label and not self.retrying and not self.compacting:
+            self.chat.retry()
+        self.retrying = label
+        self._on_event(None)
 
     async def _call_tools(self) -> None:
         assert self.chat.model is not None
@@ -208,7 +237,7 @@ class Agent:
         self.compacting = True
         self._on_event(None)
         try:
-            note = await plan.write_note(self._backends)
+            note = await plan.write_note(self._backends, notify=self._retry)
         except FerriteError as error:
             self._on_problem(f"Could not compact the chat: {error}")
             worked = False

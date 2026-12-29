@@ -355,10 +355,12 @@ class Tui(textual.app.App[None]):
         if self._working is None or self._working[0] != what:
             self._working = (what, time.monotonic())
         since = time.monotonic() - self._working[1]
-        label = "Compacting the chat" if compacting else "Working"
+        label = app.agent.working_label
+        if not app.agent.retrying:
+            label += f" {elapsed(since)}"
         _update(
             line,
-            Content.assemble((spinner(since), "$secondary"), (f" {label} {elapsed(since)}", "dim")),
+            Content.assemble((spinner(since), "$secondary"), (f" {label}", "dim")),
             layout=False,
         )
 

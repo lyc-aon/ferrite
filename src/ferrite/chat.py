@@ -7,8 +7,7 @@ import asyncio
 import os
 import re
 import time
-from collections.abc import AsyncGenerator, Iterator
-from contextlib import aclosing
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha256
@@ -244,15 +243,12 @@ class Ask:
     rating: str | None
     """For automatic effort: the message to classify before answering."""
 
-    async def reply(self, backends: Backends) -> AsyncGenerator[Event]:
-        provider, body = self.model.provider, self.body
-        if self.rating is not None:
-            effort = await _rate(backends, self.model, self.rating)
-            body = with_effort(provider, body, effort)
-            yield Picked(effort)
-        async with aclosing(backends.stream(provider, body)) as events:
-            async for event in events:
-                yield event
+    async def prepare(self, backends: Backends) -> tuple[Json, Picked | None]:
+        """Settle Auto once, even if the prepared request needs to be retried."""
+        if self.rating is None:
+            return self.body, None
+        effort = await _rate(backends, self.model, self.rating)
+        return with_effort(self.model.provider, self.body, effort), Picked(effort)
 
 
 _RATING_TIMEOUT = 4.0
@@ -441,6 +437,13 @@ class Chat:
             max_tokens=max_tokens,
         )
         return Ask(model=model, body=request_body(model.provider, request), rating=rating)
+
+    def retry(self) -> None:
+        """Drop only provisional reasoning and unexecuted calls. Replace the live
+        view too: it may already have rendered those blocks as append-only."""
+        turn = self.live
+        assert turn and not turn.answer and turn.usage is None
+        self.turns[-1] = Turn(input=turn.input, model=turn.model, picked=turn.picked)
 
     def receive(self, event: Event) -> None:
         """Applies an event to the live turn."""

@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from ferrite import tools
 from ferrite.auth import Auth
 from ferrite.backends import cache
-from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check
+from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check, transport_error
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -119,9 +119,8 @@ class Client:
                 await check(response, _EXPLANATIONS.get)
                 yield response
         except httpx.TransportError as error:
-            if connected:
-                raise
-            raise FerriteError("cannot reach OpenAI") from error
+            message = "reply interrupted" if connected else "cannot reach OpenAI"
+            raise transport_error(message, error) from error
 
 
 def _efforts(levels: list[_Level]) -> tuple[Effort, ...]:
@@ -252,8 +251,8 @@ class Decoder:
                 raise FerriteError(f"OpenAI ended the reply early: {reason}")
             case {"type": "response.incomplete", "response": {**response}}:
                 return _done(response, cut_off=True)
-            case {"type": "error", "message": str(message)}:
-                raise FerriteError(message)
+            case {"type": "error", "message": str()}:
+                raise api_error(event, _EXPLANATIONS.get)
             case {"type": "response.failed", "response": {"error": {"message": _} as error}} | {
                 "type": "error",
                 "error": {"message": _} as error,

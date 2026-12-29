@@ -78,6 +78,12 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
 
+### Provider retries
+
+If the connection drops or the provider is temporarily busy, Ferrite retries the same model request up to six times. Waits start around half a second and double up to eight seconds, with a little randomness. Ferrite honors longer `Retry-After` delays up to 60 seconds. If the provider asks for more, it reports the error instead of retrying early. The working line shows the attempt and countdown. Esc stops the wait; queued messages work as usual.
+
+Ferrite keeps completed tool results. It can discard unfinished reasoning and unexecuted calls, but won't replay a reply once answer text has appeared. Sign-in failures and known quota limits stop immediately. Compaction gets two retries per summary request; naming, suggestions, automatic effort selection and model discovery get one each. Auto still has its four-second deadline.
+
 ### Startup
 
 Ferrite remembers model names, context limits and capabilities for up to 24 hours in `models/` in its config folder. A matching model is ready to use while Ferrite checks the providers in the background. `/model` shows the list and requests a refresh. First runs, expired entries and cache misses use live discovery. The cache is separate for each server and sign-in; it doesn't store tokens or prompts. Deleting `models/` just makes the next launch rediscover models.

@@ -9,7 +9,7 @@ import httpx
 from pydantic import ValidationError
 
 from ferrite.auth import Auth
-from ferrite.backends import anthropic, cache, http, responses, sse
+from ferrite.backends import anthropic, cache, http, responses, retry, sse
 from ferrite.errors import FerriteError
 from ferrite.models import Answer, Done, Effort, Event, Json, Model, Provider, Request
 from ferrite.preferences import Settings as Settings
@@ -110,7 +110,7 @@ class Backends:
             name = "model server" if provider == Provider.SERVER else provider.source
             try:
                 file = source.cache_path()
-                models = await source.models()
+                models = await retry.run(source.models, scope=source.cache_path)
                 # A different window may have changed accounts during the request.
                 if file != source.cache_path():
                     raise FerriteError("account changed; refresh with /model")
@@ -141,20 +141,41 @@ class Backends:
                 reply, decoder = self.claude.reply(body), anthropic.Decoder(subscription=True)
             case Provider.CHATGPT:
                 reply, decoder = self.chatgpt.reply(body), responses.Decoder()
-        try:
-            async with reply as response:
-                async for data in sse.events(response.aiter_bytes()):
-                    event = decoder.decode(http.parse(data))
-                    if event is not None:
-                        yield event
-                    if isinstance(event, Done):
-                        return
-        except httpx.TransportError as error:
-            raise FerriteError("reply interrupted") from error
-        raise FerriteError("server closed the connection mid-reply")
+        async with reply as response:
+            async for data in sse.events(response.aiter_bytes()):
+                event = decoder.decode(http.parse(data))
+                if event is not None:
+                    yield event
+                if isinstance(event, Done):
+                    return
+        raise retry.TransientError("server closed the connection mid-reply")
 
-    async def text(self, provider: Provider, body: Json) -> tuple[str, bool]:
-        """The whole answer, and whether it was cut off."""
+    def scope(self, provider: Provider) -> Callable[[], str | None] | None:
+        match provider:
+            case Provider.CHATGPT:
+                return self.chatgpt.auth.cache_scope
+            case Provider.ANTHROPIC:
+                return self.claude.auth.cache_scope
+            case Provider.SERVER:
+                return None
+
+    async def text(
+        self,
+        provider: Provider,
+        body: Json,
+        *,
+        retries: int = 1,
+        notify: retry.Notify | None = None,
+    ) -> tuple[str, bool]:
+        """An unpublished one-shot answer. Even partial text can be discarded."""
+        return await retry.run(
+            lambda: self._text(provider, body),
+            retries=retries,
+            notify=notify,
+            scope=self.scope(provider),
+        )
+
+    async def _text(self, provider: Provider, body: Json) -> tuple[str, bool]:
         answer = ""
         async with aclosing(self.stream(provider, body)) as events:
             async for event in events:

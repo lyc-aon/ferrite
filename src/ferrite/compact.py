@@ -3,7 +3,7 @@
 from contextlib import suppress
 from dataclasses import dataclass
 
-from ferrite.backends import Backends, request_body
+from ferrite.backends import Backends, request_body, retry
 from ferrite.errors import FerriteError, TooLongError
 from ferrite.models import Effort, Json, Model, Request, UserText
 
@@ -11,6 +11,10 @@ _MIN_PIECE = 4_000
 """Never cut the chat into pieces smaller than this, in characters."""
 _CONTEXT_LEN = 32_768
 """Assumed for models that do not say."""
+
+
+class _BadNoteError(FerriteError):
+    """A shorter piece might work. Don't split on provider failures."""
 
 
 def note_tokens(model: Model) -> int:
@@ -77,21 +81,21 @@ class Plan:
     record: str = ""
     """Short exact facts to append once, after the model has finished."""
 
-    async def write_note(self, backends: Backends) -> str:
+    async def write_note(self, backends: Backends, *, notify: retry.Notify | None = None) -> str:
         replaced = self.size + len(self.earlier)
         note = ""
         if self.handoff is not None:
-            with suppress(FerriteError):
-                note = await self._ask(backends, self.handoff)
+            with suppress(TooLongError, _BadNoteError):
+                note = await self._ask(backends, self.handoff, notify)
         if not note or len(note) >= replaced:
-            note = await self._in_pieces(backends)
+            note = await self._in_pieces(backends, notify)
         if len(note) >= replaced:
             raise FerriteError("the summary came out no shorter than the chat")
         if len(note) + len(self.record) < replaced:
             note += self.record
         return note
 
-    async def _in_pieces(self, backends: Backends) -> str:
+    async def _in_pieces(self, backends: Backends, notify: retry.Notify | None) -> str:
         """Works through the text piece by piece, updating the note each time,
         so it does not matter how long the chat is."""
         room = note_tokens(self.model)
@@ -121,7 +125,8 @@ Update the earlier note with this part of the conversation. {handoff_prompt(self
                 max_tokens=room,
             )
             try:
-                note = await self._ask(backends, request_body(self.model.provider, request))
+                body = request_body(self.model.provider, request)
+                note = await self._ask(backends, body, notify)
             except TooLongError:
                 if size == _MIN_PIECE:
                     raise
@@ -130,12 +135,12 @@ Update the earlier note with this part of the conversation. {handoff_prompt(self
                 rest = rest[len(piece) :]
         return note
 
-    async def _ask(self, backends: Backends, body: Json) -> str:
-        note, cut_off = await backends.text(self.model.provider, body)
+    async def _ask(self, backends: Backends, body: Json, notify: retry.Notify | None) -> str:
+        note, cut_off = await backends.text(self.model.provider, body, retries=2, notify=notify)
         if cut_off:
-            raise FerriteError("the summary ran past its length limit")
+            raise _BadNoteError("the summary ran past its length limit")
         if not (note := note.strip()):
-            raise FerriteError("the model wrote no summary")
+            raise _BadNoteError("the model wrote no summary")
         return note
 
 

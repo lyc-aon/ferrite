@@ -462,11 +462,13 @@ class Window:
             )
         if app.agent.queued:
             above.append(_queue(app))
-        if app.agent.compacting:
-            key = f"compacting{len(app.chat.compactions)}"
-            above.append(_working(key, "Compacting the chat"))
-        elif app.is_busy:
-            above.append(_working(f"working{len(app.chat.turns)}", "Working"))
+        if app.is_busy:
+            key = (
+                f"compacting{len(app.chat.compactions)}"
+                if app.agent.compacting
+                else f"working{len(app.chat.turns)}"
+            )
+            above.append(_working(key, app.agent.working_label))
         if app.notice:
             above.append(ui.md(app.notice, key="notice"))
         if app.preparing:
