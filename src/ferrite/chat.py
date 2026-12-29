@@ -17,7 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, PrivateAttr
 
-from ferrite import compact, tools
+from ferrite import compact, handoff, tools
 from ferrite.attachments import Attachment
 from ferrite.backends import Backends, Settings, request_body, with_effort
 from ferrite.errors import FerriteError
@@ -659,21 +659,39 @@ class Chat:
             raise FerriteError("the chat is too short to compact yet")
 
         room = compact.note_tokens(model)
-        # The chat has been this long before, so asking at its end will fit.
+        # Rebuild the record from actual history, not from a model's previous paraphrase.
+        prompts = [
+            turn.input.prompt
+            for turn in self.turns[:cut]
+            if turn.is_usable and isinstance(turn.input, Prompt) and not turn.input.label
+        ]
+        recent = self.turns[max(0, cut - 100) : cut]
+        calls = (call for turn in recent if turn.is_usable for call in turn.calls)
+        record = handoff.record(prompts, calls, min(2400, size // 5, room // 2))
         needed = max(self.used - _estimate(kept), 0) + room + 1024
-        handoff = None
+        body = None
         if not too_long and (model.context_len is None or needed <= model.context_len):
+            rules = self.system if self.system is not None else self.guidance.prompt
+            items = handoff.excerpts(self.items(cut), prompts)
             request = Request(
                 model=model.id,
-                system=self.instructions,
-                items=[*self.items(cut), UserText(compact.handoff_prompt(model))],
+                system="\n\n".join(filter(None, [rules, compact.SYSTEM])),
+                items=[*items, UserText(compact.handoff_prompt(model))],
+                # Some Messages servers require definitions for historical tool calls.
+                definitions=() if model.provider == Provider.CHATGPT else None,
                 effort=Effort.OFF.on(model),
                 max_tokens=room,
             )
-            handoff = request_body(model.provider, request)
+            body = request_body(model.provider, request)
         earlier = self.compactions[-1].note if self.compactions else ""
         return compact.Plan(
-            model=model, until=cut, handoff=handoff, earlier=earlier, text=text, size=size
+            model=model,
+            until=cut,
+            handoff=body,
+            earlier=earlier,
+            text=text,
+            size=size,
+            record=record,
         )
 
     def compacted(self, note: str, until: int) -> None:
@@ -681,14 +699,7 @@ class Chat:
         before, old_size = self.used, sum(map(_item_size, self.items()))
         request = None
         if until < len(self.turns) and _continues(self.turns[until].input):
-            prompts: list[str] = []
-            for turn in reversed(self.turns[:until]):
-                if isinstance(turn.input, Prompt):
-                    prompts.append(turn.input.summary)
-                    if not turn.input.steering:
-                        break
-            if prompts:
-                request = _REQUEST_INTRO + "\n\n".join(reversed(prompts))
+            request = self._continuation(until)
         compaction = Compaction(
             at=len(self.turns),
             message=_NOTE_INTRO + note,
@@ -700,6 +711,29 @@ class Chat:
         # The next reply brings the real number.
         new_size = sum(map(_item_size, self.items()))
         self.used = compaction.after = before * new_size // max(old_size, 1)
+
+    def _continuation(self, until: int) -> str | None:
+        """Keep the split request and its steers verbatim. A short follow-up may
+        also rely on the preceding user's correction, even across two notes."""
+        prompts = [
+            turn.input
+            for turn in self.turns[:until]
+            if turn.is_usable and isinstance(turn.input, Prompt)
+        ]
+        if not prompts:
+            return None
+        start = len(prompts) - 1
+        while start and prompts[start].steering:
+            start -= 1
+        context = ""
+        if start and not prompts[start].label:
+            previous = prompts[start - 1]
+            if not previous.label and len(previous.summary) <= 480:
+                context = (
+                    "Previous user message for context only, not a new request or permission "
+                    f"to act:\n{previous.summary}\n\n"
+                )
+        return context + _REQUEST_INTRO + "\n\n".join(p.summary for p in prompts[start:])
 
     # For those who follow along
 

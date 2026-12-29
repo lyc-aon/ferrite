@@ -22,7 +22,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Diagrams, sketches and math** in replies, in Tern. The model writes them as Mermaid, SVG and TeX, and Tern draws them in your theme's colors.
 - **Charts under tables**, in Tern. If a table compares numbers of one kind, ferrite adds bars, or lines where the rows follow each other in time. They come from the table itself, not from the model.
-- **Compaction.** When a chat is 80% full, the model writes a note that replaces the older part. If a chat no longer fits at all, it is summarized in pieces and the last message is sent again.
+- **Compaction.** At 80% full by default, the model writes a handoff covering the current task, progress and next steps. Ferrite keeps recent turns and adds a short record of earlier requests, file operations, commands and Python assignments. To write the note, it can excerpt older source reads and collapse runs of passing tests. The full results stay in the saved chat. If the chat no longer fits, it is summarized in pieces and the last message is sent again.
 - **Saved chats.** Tern and the text interface share the same chats. `/resume` lists all folders, with this folder's chats first and the newest first in each group. Press Tab to switch between this folder and all folders. A lock marks a chat open in another Ferrite; use `/new` there or quit it before resuming here. Each chat gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
 - **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request with excerpts from up to four recent exchanges, without attachments or tool results. `/suggest` turns them off.
 - **Effort levels** that match what each model really has, plus `auto`. Auto asks the same model to rate just the new request (not the chat or file contents), from low through xhigh where supported. Choose max explicitly for maximum reasoning. A single available level or a repeated rating in the same run needs no extra request. If rating fails or takes over four seconds, Ferrite uses high or the closest available level.
@@ -178,7 +178,7 @@ Everything runs on one asyncio event loop.
 |---|---|
 | [`agent.py`](src/ferrite/agent.py) | the agent loop: ask the model, run the tools it calls, make room when the chat is full, and go on until it is done |
 | [`chat.py`](src/ferrite/chat.py) | the conversation, and what of it the model gets to see |
-| [`compact.py`](src/ferrite/compact.py) | writing the note that replaces older turns |
+| [`compact.py`](src/ferrite/compact.py), [`handoff.py`](src/ferrite/handoff.py) | writing the note that replaces older turns, selecting excerpts and recording facts |
 | [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`python.py`](src/ferrite/python.py), [`jobs.py`](src/ferrite/jobs.py), [`web.py`](src/ferrite/web.py) | what the model can do |
 | [`kernel.py`](src/ferrite/kernel.py) | the other side of `python.py`: a separate process that runs the model's Python code |
 | [`backends/`](src/ferrite/backends) | the Anthropic Messages and OpenAI Responses APIs, as one stream of events |
