@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
@@ -45,6 +45,7 @@ from ferrite.models import (
     ToolResult,
     ToolUse,
     UserText,
+    Verbatim,
 )
 
 _MAX_REPLY_TOKENS = 16_384
@@ -136,7 +137,8 @@ class Turn(BaseModel, defer_build=True):
     input: Input
     thoughts: str = ""
     sealed: list[Json] = []
-    """The same in a form only the service can read."""
+    """The same in a form only the service can read. From ChatGPT it is all of
+    the reply, in order."""
     answer: str = ""
     calls: list[Call] = []
     model: tuple[Provider, str]
@@ -183,6 +185,18 @@ class Turn(BaseModel, defer_build=True):
         )
         return _input_size(self.input) + _size(self.answer) + calls
 
+    @property
+    def verbatim(self) -> Verbatim | None:
+        """The reply just as ChatGPT gave it, if all of that is known."""
+        if self.model[0] != Provider.CHATGPT or not self.usage or self.usage.cut_off:
+            return None
+        kinds = [item.get("type") for item in self.sealed]
+        if bool(self.answer) != ("message" in kinds):
+            return None
+        if kinds.count("function_call") != len(self.calls):
+            return None
+        return Verbatim(self.sealed, self.answer + "".join(x.arguments for x in self.calls))
+
     def written_out(self) -> str:
         """The turn as text, for a summary."""
         parts: list[str] = []
@@ -217,6 +231,8 @@ class Turn(BaseModel, defer_build=True):
             # The last call may be incomplete.
             self.calls.clear()
             self.enter(Phase.CUT_OFF)
+        elif done.steered and not self.calls:
+            self.enter(Phase.STEERED)
         else:
             self.enter(Phase.CALLING if self.calls else Phase.DONE)
 
@@ -549,8 +565,10 @@ class Chat:
                 turn.thoughts += text
             case Sealed(item):
                 turn.sealed.append(item)
-            case CallMade(call):
+            case CallMade(call, sealed):
                 turn.calls.append(call)
+                if sealed:
+                    turn.sealed.append(sealed)
             case Answer(text):
                 turn.enter(Phase.ANSWERING)
                 turn.answer += text
@@ -665,12 +683,19 @@ class Chat:
                 items.append(UserText(prompt.prompt, prompt.attachments, efforts.get(index)))
             if not turn.is_usable:
                 continue
-            # Other models cannot read it, and finished turns do without.
-            if index >= reasoning_from and turn.calls and self._wrote(turn):
-                items.append(Reasoning(turn.thoughts, turn.sealed))
-            if turn.answer:
-                items.append(AssistantText(turn.answer))
-            items += map(ToolUse, turn.calls)
+            verbatim = turn.verbatim if self._wrote(turn) else None
+            if verbatim:
+                if index < reasoning_from:
+                    rest = [x for x in verbatim.sealed if x.get("type") != "reasoning"]
+                    verbatim = replace(verbatim, sealed=rest)
+                items.append(verbatim)
+            else:
+                # Other models cannot read it, and finished turns do without.
+                if index >= reasoning_from and turn.calls and self._wrote(turn):
+                    items.append(Reasoning(turn.thoughts, turn.sealed))
+                if turn.answer:
+                    items.append(AssistantText(turn.answer))
+                items += map(ToolUse, turn.calls)
             for call in turn.calls:
                 output = call.output
                 files = output.files if output and call.id in shown else ()
@@ -985,7 +1010,7 @@ def _forgotten(turn: Turn, done: Done) -> int:
     """How much of a reply is not sent back: its reasoning, unless the task
     goes on. Where the service does not count it, its share of the text has to
     do."""
-    if turn.phase == Phase.CALLING:
+    if turn.phase == Phase.CALLING or turn.verbatim:
         return 0
     if done.reasoning_tokens is not None:
         return min(done.reasoning_tokens, done.output_tokens)
@@ -1027,7 +1052,7 @@ def _item_size(item: Item) -> int:
     match item:
         case UserText(text, files):
             return _size(text) + sum(f.estimate for f in files)
-        case AssistantText(text) | Reasoning(text):
+        case AssistantText(text) | Reasoning(text) | Verbatim(text=text):
             return _size(text)
         case ToolUse(call):
             return _size(call.arguments)

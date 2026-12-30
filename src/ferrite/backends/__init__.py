@@ -9,9 +9,20 @@ import httpx
 from pydantic import ValidationError
 
 from ferrite.auth import Auth
-from ferrite.backends import anthropic, cache, http, responses, retry, sse
+from ferrite.backends import anthropic, cache, responses, retry
 from ferrite.errors import FerriteError
-from ferrite.models import Answer, CallMade, Done, Effort, Event, Json, Model, Provider, Request
+from ferrite.models import (
+    Answer,
+    CallMade,
+    Done,
+    Effort,
+    Event,
+    Json,
+    Model,
+    Provider,
+    Request,
+    UserText,
+)
 from ferrite.preferences import Settings as Settings
 
 
@@ -136,19 +147,24 @@ class Backends:
         closes the connection, which makes the server stop generating."""
         match provider:
             case Provider.SERVER:
-                reply, decoder = self.server.reply(body), anthropic.Decoder()
+                events, decoder = self.server.events(body), anthropic.Decoder()
             case Provider.ANTHROPIC:
-                reply, decoder = self.claude.reply(body), anthropic.Decoder(subscription=True)
+                events, decoder = self.claude.events(body), anthropic.Decoder(subscription=True)
             case Provider.CHATGPT:
-                reply, decoder = self.chatgpt.reply(body), responses.Decoder()
-        async with reply as response:
-            async for data in sse.events(response.aiter_bytes()):
-                event = decoder.decode(http.parse(data))
+                events, decoder = self.chatgpt.events(body), responses.Decoder()
+        async with aclosing(events):
+            async for data in events:
+                event = decoder.decode(data)
                 if event is not None:
                     yield event
                 if isinstance(event, Done):
                     return
         raise retry.TransientError("server closed the connection mid-reply")
+
+    async def steer(self, provider: Provider, message: UserText) -> bool:
+        """Gives the model a message while it replies, where that is possible.
+        Returns whether it will get it: then the next request needs it too."""
+        return provider == Provider.CHATGPT and await self.chatgpt.steer(message)
 
     def scope(self, provider: Provider) -> Callable[[], str | None] | None:
         match provider:

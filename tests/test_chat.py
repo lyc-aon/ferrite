@@ -16,6 +16,7 @@ from ferrite.models import (
     ToolResult,
     ToolUse,
     UserText,
+    Verbatim,
 )
 
 
@@ -42,6 +43,8 @@ def sent(chat: Chat) -> list[str]:
                 shown.append(f"call {call.id}")
             case ToolResult(call):
                 shown.append(f"{call.id}: {call.result}")
+            case Verbatim(text=text):
+                shown.append(f"< {text}")
     return shown
 
 

@@ -6,8 +6,8 @@ https://github.com/openai/codex/tree/main/codex-rs/codex-api
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, Iterable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Iterable, Mapping
+from contextlib import aclosing, asynccontextmanager, suppress
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -17,8 +17,15 @@ from pydantic import BaseModel, ValidationError
 
 from ferrite import __version__, tools
 from ferrite.auth import Auth
-from ferrite.backends import cache
-from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check, transport_error
+from ferrite.backends import cache, live, sse
+from ferrite.backends.http import (
+    MODELS_TIMEOUT,
+    LazyClient,
+    api_error,
+    check,
+    parse,
+    transport_error,
+)
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -40,9 +47,11 @@ from ferrite.models import (
     ToolResult,
     ToolUse,
     UserText,
+    Verbatim,
 )
 
 CHATGPT_URL = "https://chatgpt.com/backend-api"
+LIVE_URL = "wss://chatgpt.com/backend-api/codex/responses"
 USAGE_URL = "https://chatgpt.com/settings/usage"
 """Where users see what is left of their plan."""
 _CODEX_VERSION = "0.172.0"
@@ -71,6 +80,21 @@ class _Usage(BaseModel):
     rate_limit: _RateLimit | None = None
 
 
+class _EventWindow(BaseModel):
+    used_percent: float
+    window_minutes: int | None = None
+    reset_at: int | None = None
+
+
+class _EventWindows(BaseModel):
+    primary: _EventWindow | None = None
+    secondary: _EventWindow | None = None
+
+
+class _LimitEvent(BaseModel):
+    rate_limits: _EventWindows
+
+
 class _Level(BaseModel):
     effort: str
 
@@ -88,8 +112,18 @@ class _Models(BaseModel):
 
 
 class Client:
-    def __init__(self, http: httpx.AsyncClient | LazyClient, base_url: str, auth: Auth) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient | LazyClient,
+        base_url: str,
+        auth: Auth,
+        live_url: str | None = None,
+    ) -> None:
         self._http = http
+        self._live_url = live_url
+        """Where chats can keep a connection open."""
+        self._line: live.Line | None = None
+        self._no_line_until = 0.0
         self._base_url = base_url
         self.auth = auth
         self._limits: tuple[str | None, tuple[Limit, ...]] = (None, ())
@@ -153,7 +187,7 @@ class Client:
         with suppress(FerriteError, ValidationError):
             await self.usage()
 
-    def _note_limits(self, account: str | None, headers: httpx.Headers) -> None:
+    def _note_limits(self, account: str | None, headers: Mapping[str, str]) -> None:
         def number(name: str) -> float | None:
             with suppress(KeyError, ValueError):
                 value = float(headers[name])
@@ -171,6 +205,74 @@ class Client:
         if limits:
             self._limits = (account, tuple(limits))
 
+    async def events(self, body: Json) -> AsyncGenerator[Json]:
+        """The events of a reply. Those of a chat come over a connection that
+        stays open, if that works here."""
+        for fresh in (False, True):
+            line = await self._find_line(body, fresh=fresh)
+            if line is None:
+                break
+            ended = False
+            try:
+                async with aclosing(line.reply(body)) as events:
+                    async for event in events:
+                        ended = event.get("type") in live.ENDS
+                        self._note_limit_event(line.owner[0], event)
+                        yield event
+                return
+            except live.LostError:
+                if fresh:
+                    raise
+            finally:
+                if not ended:
+                    self.hang_up()
+        async with self.reply(body) as response:
+            async for data in sse.events(response.aiter_bytes()):
+                yield parse(data)
+
+    async def _find_line(self, body: Json, *, fresh: bool) -> live.Line | None:
+        key = body.get("prompt_cache_key")
+        if not self._live_url or not key or time.monotonic() < self._no_line_until:
+            return None
+        owner = self.auth.cache_scope(), key
+        line = self._line
+        if line and not fresh and line.owner == owner and await line.takes(body):
+            return line
+        self.hang_up()
+        self._line = await live.Line.open(self._live_url, await self._headers(key), owner)
+        if self._line is None:
+            # A proxy may be in the way. Plain requests also say what is wrong.
+            self._no_line_until = time.monotonic() + 600
+        elif self._line.headers:
+            self._note_limits(owner[0], self._line.headers)
+        return self._line
+
+    def hang_up(self) -> None:
+        if self._line:
+            self._line.hang_up()
+            self._line = None
+
+    async def steer(self, message: UserText) -> bool:
+        """Gives the model a message while it replies. Returns whether it will get
+        it: then it also has to be in the next request."""
+        if self._line is None:
+            return False
+        return await self._line.steer(_input([message])[0])
+
+    def _note_limit_event(self, account: str | None, event: Json) -> None:
+        if event.get("type") != "codex.rate_limits":
+            return
+        # Only for show, so nothing in there may break a reply.
+        with suppress(ValidationError):
+            windows = _LimitEvent.model_validate(event).rate_limits
+            limits = tuple(
+                Limit(x.used_percent, x.window_minutes, x.reset_at)
+                for x in (windows.primary, windows.secondary)
+                if x
+            )
+            if limits:
+                self._limits = (account, limits)
+
     @asynccontextmanager
     async def reply(self, body: Json) -> AsyncGenerator[httpx.Response]:
         async with self._send("POST", "/codex/responses", json=body) as response:
@@ -178,17 +280,7 @@ class Client:
 
     @asynccontextmanager
     async def _send(self, method: str, path: str, **options: Any) -> AsyncGenerator[httpx.Response]:
-        headers = {
-            "authorization": f"Bearer {await self.auth.token()}",
-            "originator": "ferrite",
-            "user-agent": f"ferrite/{__version__}",
-        }
-        if workspace := self.auth.organization():
-            headers["chatgpt-account-id"] = workspace
-        if key := options.get("json", {}).get("prompt_cache_key"):
-            # On a ChatGPT plan only this leads back to the machine with the
-            # cache. The key in the body does not, whatever the API docs say.
-            headers["session-id"] = key
+        headers = await self._headers(options.get("json", {}).get("prompt_cache_key"))
         account = self.auth.cache_scope()
         request = self._http.stream(method, self._base_url + path, headers=headers, **options)
         connected = False
@@ -201,6 +293,20 @@ class Client:
         except httpx.TransportError as error:
             message = "reply interrupted" if connected else "cannot reach OpenAI"
             raise transport_error(message, error) from error
+
+    async def _headers(self, key: str | None) -> dict[str, str]:
+        headers = {
+            "authorization": f"Bearer {await self.auth.token()}",
+            "originator": "ferrite",
+            "user-agent": f"ferrite/{__version__}",
+        }
+        if workspace := self.auth.organization():
+            headers["chatgpt-account-id"] = workspace
+        if key:
+            # On a ChatGPT plan only this leads back to the machine with the
+            # cache. The key in the body does not, whatever the API docs say.
+            headers["session-id"] = key
+        return headers
 
 
 def _efforts(levels: list[_Level]) -> tuple[Effort, ...]:
@@ -274,7 +380,7 @@ def _input(items: Iterable[Item]) -> list[Json]:
                 entries.append({"role": "user", "content": text})
             case AssistantText(text):
                 entries.append({"role": "assistant", "content": text})
-            case Reasoning(sealed=sealed):
+            case Reasoning(sealed=sealed) | Verbatim(sealed):
                 entries.extend(sealed)
             case ToolUse(call):
                 entries.append(
@@ -321,7 +427,10 @@ class Decoder:
             case {"type": "response.output_item.added", "item": {"type": "reasoning"}}:
                 # The first summary can take ten seconds more, and may never come.
                 return Thinking("")
-            case {"type": "response.output_item.done", "item": {"type": "reasoning"} as item}:
+            case {
+                "type": "response.output_item.done",
+                "item": {"type": "reasoning" | "message"} as item,
+            }:
                 return Sealed(item)
             case {"type": "response.output_item.done", "item": {"type": "function_call"} as item}:
                 return CallMade(
@@ -329,7 +438,8 @@ class Decoder:
                         id=item.get("call_id", ""),
                         name=item.get("name", ""),
                         arguments=item.get("arguments", ""),
-                    )
+                    ),
+                    item,
                 )
             case {"type": "response.reasoning_summary_part.added"} if self._summarized:
                 return Thinking("\n\n")
@@ -342,7 +452,12 @@ class Decoder:
             }:
                 return Answer(text)
             case {"type": "response.completed", "response": {**response}}:
-                return _done(response, cut_off=False)
+                return _done(response)
+            case {
+                "type": "response.incomplete",
+                "response": {"incomplete_details": {"reason": "steered"}, **response},
+            }:
+                return _done(response, steered=True)
             case {
                 "type": "response.incomplete",
                 "response": {"incomplete_details": {"reason": str(reason)}},
@@ -363,7 +478,7 @@ class Decoder:
                 return None
 
 
-def _done(response: Json, *, cut_off: bool) -> Done:
+def _done(response: Json, *, cut_off: bool = False, steered: bool = False) -> Done:
     usage: Json = response.get("usage") or {}
     inputs: Json = usage.get("input_tokens_details") or {}
     details: Json = usage.get("output_tokens_details") or {}
@@ -373,4 +488,5 @@ def _done(response: Json, *, cut_off: bool) -> Done:
         reasoning_tokens=details.get("reasoning_tokens"),
         cut_off=cut_off,
         cached_tokens=inputs.get("cached_tokens") or 0,
+        steered=steered,
     )

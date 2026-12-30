@@ -91,6 +91,8 @@ Ferrite keeps completed tool results. It can discard unfinished reasoning and un
 
 Services charge far less for the part of a request they have seen before. Ferrite only adds to the end of a conversation, so each request can reuse the one before it. On Claude plans it asks Anthropic to cache the system prompt and conversation for an hour after each use. On ChatGPT plans it sends a `session-id` made from the first message, which leads back to the same cache, also after `/resume` or a rewind.
 
+Chats with GPT models keep a connection open, so that each step only sends what is new. That is quicker, and what lets a message through while the model works. If the connection is lost or cannot be made, Ferrite sends the whole chat again, which finds the same cache.
+
 A handoff reuses the same tools, instructions and older messages, even passing test logs, and adds its directions at the end. GPT models and newer Claude models are kept from using tools for it. Ferrite never runs calls from a summary. After compaction, the new note starts a new message prefix.
 
 Cache hits depend on the provider, prompt size, timing and an exact prefix match. Changing models, tools or instructions can cause a miss. So can another effort, except on newer Claude models: there Ferrite adds the change after your next message and leaves the rest as it was, so it does not affect a task already running. When pictures and documents from tools exceed 16 MiB (64 MiB on Claude models with a 1M context), Ferrite leaves out the oldest, about a quarter of that at a time, so that not every new one costs a miss. Ferrite doesn't request cache writes for suggestions, effort ratings or the separate text pieces of an oversized chat.
@@ -175,13 +177,13 @@ During a streaming reply, `.` interrupts the stream and resumes from there. A pe
 
 | Key | |
 |---|---|
-| Enter | **Steer** the current task. The model gets the message at its next step, after the current reply and any tools it called. This does not stop a command or prevent an edit already underway. |
+| Enter | **Steer** the current task. GPT-6 models get the message while they still think, and can stop before they act on something else; a check mark shows that it arrived. Other models get it at their next step, after the current reply and any tools it called. This does not stop a command or prevent an edit already underway. |
 | Enter with an empty composer | **Steer now.** While a steer is queued, press Enter at any time to interrupt the streaming reply and send the oldest pending steer. Follow-ups alone never interrupt. Running tools and compaction still finish first. |
 | Ctrl+Enter or Ctrl+Q | **Follow up** after the task finishes. |
 | Alt+↑ or Shift+↑ | Take the last queued message back into the composer, files included. Use Ctrl+Enter or Ctrl+Q to send it again as a follow-up. |
 | Esc | Stop the reply or command. Unsent messages become drafts, not new tasks. |
 
-Pending messages appear above **Working**. Steers go first, then follow-ups, one at a time in each group. In Tern the arrow means steer, the clock means follow up, and **Edit** takes back the last message. If you were still typing, your draft is kept too. Use Alt+↑ to cycle through unsent drafts once the queue is empty. Only delivered messages go into the saved chat.
+Pending messages appear above **Working**. Steers go first, then follow-ups, one at a time in each group. In Tern the arrow means steer, a check mark that the model has it already, the clock means follow up, and **Edit** takes back the last message. If you were still typing, your draft is kept too. Use Alt+↑ to cycle through unsent drafts once the queue is empty. Only delivered messages go into the saved chat.
 
 Outside Tern, the chat works with keys and the mouse:
 

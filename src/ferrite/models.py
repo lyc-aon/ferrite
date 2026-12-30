@@ -205,7 +205,17 @@ class ToolResult:
                 yield "image/jpeg", data
 
 
-type Item = UserText | AssistantText | Reasoning | ToolUse | ToolResult
+@dataclass(frozen=True)
+class Verbatim:
+    """A whole reply just as the service gave it. Anything else in its place
+    would lose the cache and the reasoning after it."""
+
+    sealed: Sequence[Json]
+    text: str
+    """What there is to read in it."""
+
+
+type Item = UserText | AssistantText | Reasoning | ToolUse | ToolResult | Verbatim
 
 
 @dataclass(frozen=True)
@@ -255,7 +265,8 @@ class Thinking:
 
 @dataclass(frozen=True)
 class Sealed:
-    """Reasoning only the service can read, to be sent back to it."""
+    """Part of the reply in the service's own form, to be sent back to it. For
+    Claude only the reasoning, which nobody else can read."""
 
     item: Json
 
@@ -268,6 +279,8 @@ class Answer:
 @dataclass(frozen=True)
 class CallMade:
     call: Call
+    sealed: Json | None = None
+    """The same in the service's own form, where that goes back too."""
 
 
 @dataclass(frozen=True)
@@ -285,6 +298,8 @@ class Done:
     """Input served from cache."""
     cache_write_tokens: int = 0
     """Input used to create a cache entry, where reported separately."""
+    steered: bool = False
+    """It ended early for a message that arrived meanwhile."""
 
 
 type Event = Picked | Thinking | Sealed | Answer | CallMade | Done

@@ -1,8 +1,9 @@
 """The agent loop: ask the model, run the tools it calls, and go on until it is done."""
 
+import asyncio
 from collections.abc import Callable
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ferrite import tools
 from ferrite.backends import Backends, retry
@@ -11,7 +12,7 @@ from ferrite.compact import Plan
 from ferrite.errors import FerriteError, TooLongError
 from ferrite.jobs import Jobs
 from ferrite.mcp_client import Hub
-from ferrite.models import Event, Tool
+from ferrite.models import Event, Provider, Tool, UserText
 from ferrite.python import Python
 
 
@@ -23,6 +24,8 @@ def _ignore(_: object) -> None:
 class Queued:
     prompt: Prompt
     follow_up: bool = False
+    delivered: bool = False
+    """The model has it already, and answers it next."""
 
     @property
     def preview(self) -> str:
@@ -62,6 +65,35 @@ class Agent:
         """Hears of every event of a reply, and with `None` of other changes."""
         self._on_problem = on_problem
         """Hears of what went wrong outside of a reply."""
+        self._replying: Provider | None = None
+        self._offered: Queued | None = None
+        """The steer last offered to the model during this reply."""
+        self._offering: asyncio.Task[None] | None = None
+
+    def queue(self, entry: Queued) -> None:
+        self.queued.append(entry)
+        self._offer()
+
+    def _offer(self) -> None:
+        """Lets the model have the oldest steer while it still works, where that
+        is possible. Otherwise it goes with the next request."""
+        i = self.next_steer
+        if self._replying is None or i is None or self._offering:
+            return
+        entry = self.queued[i]
+        if entry.delivered or entry is self._offered:
+            return
+        self._offered = entry
+        self._offering = asyncio.create_task(self._deliver(self._replying, entry))
+
+    async def _deliver(self, provider: Provider, entry: Queued) -> None:
+        message = UserText(entry.prompt.prompt, entry.prompt.attachments)
+        if await self._backends.steer(provider, message):
+            for i, other in enumerate(self.queued):
+                if other is entry:
+                    self.queued[i] = replace(entry, delivered=True)
+        self._offering = None
+        self._on_event(None)
 
     async def run(self, input: Input) -> None:
         """Replies to `input`, using tools as needed. The chat gets compacted
@@ -91,7 +123,8 @@ class Agent:
         prompt = self.queued[i].prompt
         if take:
             self.queued.pop(i)
-        if self.waiting == RESULTS:
+        steered = bool(self.chat.turns) and self.chat.turns[-1].phase == Phase.STEERED
+        if self.waiting == RESULTS or steered:
             return prompt.model_copy(update={"steering": True})
         return prompt
 
@@ -169,17 +202,28 @@ class Agent:
 
         async def send() -> None:
             turn = self.chat.turns[-1]
+            # What a lost connection had taken has to go out again.
+            self.queued[:] = [replace(entry, delivered=False) for entry in self.queued]
+            self._offered = None
             try:
                 async with aclosing(self._backends.stream(provider, body)) as events:
                     async for event in events:
                         self.chat.receive(event)
                         self._on_event(event)
+                        # Only once a reply is under way can it be steered.
+                        self._replying = provider
+                        self._offer()
             except retry.TransientError as error:
                 if turn.usage is not None:
                     return  # Only closing the connection failed after Done.
                 if turn.answer:
                     raise FerriteError(str(error)) from error  # Already shown. Never replay.
                 raise
+            finally:
+                # By now the service has said whether it took a message.
+                self._replying = None
+                if self._offering:
+                    await self._offering
 
         await retry.run(send, retries=6, notify=self._retry, scope=self._backends.scope(provider))
 

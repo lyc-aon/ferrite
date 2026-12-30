@@ -659,17 +659,21 @@ def _queue(app: App) -> Node:
         rows.append(
             ui.row(
                 ui.icon(
-                    "clock" if entry.follow_up else "send",
+                    "check" if entry.delivered else "clock" if entry.follow_up else "send",
                     key="icon",
                     role=f"omp.queue.icon.{kind}",
                 ),
                 ui.text(entry.preview, key="text", wrap="none", truncate="end", grow=1),
-                edit if index == len(messages) - 1 else None,
+                edit if index == len(messages) - 1 and not entry.delivered else None,
                 key=f"item{index}",
                 role="omp.queue.item",
                 gap="sm",
                 align="center",
-                title="Follow up after this task" if entry.follow_up else "Steer at the next step",
+                title="The model has it and answers next"
+                if entry.delivered
+                else "Follow up after this task"
+                if entry.follow_up
+                else "Steer at the next step",
             )
         )
     return ui.col(*rows, key="queue", role="omp.queue", gap="xs")

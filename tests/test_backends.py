@@ -147,7 +147,7 @@ def test_reads_a_reply_with_two_summary_parts():
         Thinking("\n\n"),
         Thinking("b"),
         Sealed(reasoning),
-        CallMade(Call(id="c", name="read", arguments="{}")),
+        CallMade(Call(id="c", name="read", arguments="{}"), function),
         Answer("hi"),
         Done(7, 9, reasoning_tokens=4),
     ]

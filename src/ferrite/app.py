@@ -427,7 +427,7 @@ class App:
         if text.strip() == "." and not self.attachments:
             self._continue_task()
         else:
-            self.agent.queued.append(Queued(self._prompt(text.strip()), follow_up))
+            self.agent.queue(Queued(self._prompt(text.strip()), follow_up))
         self.view.changed()
         return True
 
@@ -484,6 +484,8 @@ class App:
     def dequeue(self) -> None:
         """Edit the last queued message, keeping any draft and its files separate."""
         if self.preparing or self._before_attach is not None or self._login:
+            return
+        if self.agent.queued and self.agent.queued[-1].delivered:
             return
         if self.agent.queued:
             prompt = self.agent.queued.pop().prompt

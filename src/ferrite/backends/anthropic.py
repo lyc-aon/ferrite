@@ -12,8 +12,15 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from ferrite import tools
 from ferrite.auth import OAUTH_BETA, Auth
-from ferrite.backends import cache
-from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check, transport_error
+from ferrite.backends import cache, sse
+from ferrite.backends.http import (
+    MODELS_TIMEOUT,
+    LazyClient,
+    api_error,
+    check,
+    parse,
+    transport_error,
+)
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -35,6 +42,7 @@ from ferrite.models import (
     ToolResult,
     ToolUse,
     UserText,
+    Verbatim,
 )
 
 
@@ -127,6 +135,11 @@ class Client:
             )
             for entry in listed.data
         ]
+
+    async def events(self, body: Json) -> AsyncGenerator[Json]:
+        async with self.reply(body) as response:
+            async for data in sse.events(response.aiter_bytes()):
+                yield parse(data)
 
     @asynccontextmanager
     async def reply(self, body: Json) -> AsyncGenerator[httpx.Response]:
@@ -426,7 +439,8 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
                     else:
                         messages.append({"role": "assistant", "content": blocks})
                 continue
-            case Reasoning(text=""):
+            case Reasoning(text="") | Verbatim():
+                # The latter is only for the service that wrote it.
                 continue
             case Reasoning(text):
                 role = "assistant"

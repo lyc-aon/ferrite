@@ -190,11 +190,15 @@ async def _backends(url: str) -> AsyncGenerator[Backends]:
     async with aclosing(http.LazyClient()) as client:
         auth = Auth(client, CHATGPT, store.path("codex.json"))
         claude = Auth(client, ANTHROPIC, store.path("anthropic.json"))
-        yield Backends(
-            server=anthropic.Client(client, url, os.environ.get("FERRITE_API_KEY")),
-            chatgpt=responses.Client(client, responses.CHATGPT_URL, auth),
-            claude=anthropic.Subscription(client, claude),
-        )
+        chatgpt = responses.Client(client, responses.CHATGPT_URL, auth, responses.LIVE_URL)
+        try:
+            yield Backends(
+                server=anthropic.Client(client, url, os.environ.get("FERRITE_API_KEY")),
+                chatgpt=chatgpt,
+                claude=anthropic.Subscription(client, claude),
+            )
+        finally:
+            chatgpt.hang_up()
 
 
 async def _show(app: App, start: Start, *, tui: bool) -> None:

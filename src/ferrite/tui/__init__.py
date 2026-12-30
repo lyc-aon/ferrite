@@ -361,8 +361,10 @@ class Tui(textual.app.App[None]):
             rows.append(Content(f"+{earlier} earlier").stylize("dim"))
         for entry in messages:
             label = "Follow-up" if entry.follow_up else "Steering"
+            if entry.delivered:
+                label = "Delivered"
             rows.append(Content.assemble((f"{label}  ", "$secondary"), entry.preview))
-        if messages:
+        if messages and not messages[-1].delivered:
             rows.append(Content("└ Alt+↑ to edit the last message").stylize("dim"))
         _update(queue, Content("\n").join(rows))
 
