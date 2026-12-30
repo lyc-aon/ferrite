@@ -20,6 +20,7 @@ from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
 from ferrite.backends.responses import USAGE_URL
 from ferrite.chat import CONTINUE, Chat, Phase, Prompt
+from ferrite.completion import COMMANDS
 from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu, Operation, choices
 from ferrite.models import Answer, Effort, Event, Json, Model, Provider, Thinking
@@ -96,6 +97,15 @@ class View(Protocol):
         ...
 
     def show_rewind(self, messages: list[rewind.Message]) -> None: ...
+
+
+_REPLACE_THE_CHAT = ("/new", "/resume", "/compact")
+
+
+def _is_command(text: str) -> bool:
+    """Not a message that begins with a path. The model must never get one by accident."""
+    name, *more = text.split() or [""]
+    return name in COMMANDS or (name.startswith("/") and "/" not in name[1:] and not more)
 
 
 class App:
@@ -238,6 +248,8 @@ class App:
         """What the empty message field says."""
         if self.form:
             return "Type an answer of your own, or pick one with ↑↓ and Enter"
+        if self.can_interrupt:
+            return "Enter again to interrupt and send it now"
         return "Enter to steer · Ctrl+Enter to follow up" if self.is_busy else "Message"
 
     @property
@@ -269,7 +281,7 @@ class App:
         """What the user wrote answers the open question; nothing takes the marked
         option. Returns whether there was a question."""
         form = self.form
-        if form is None or self.preparing:
+        if form is None or self.preparing or _is_command(text):
             return False
         if self.attachments:
             # Files only go with a message, which is sent right after the answers.
@@ -402,6 +414,10 @@ class App:
         self.notice = None
         self._drop_suggestion()
         command, _, argument = text.partition(" ")
+        if self.is_busy and command in _REPLACE_THE_CHAT:
+            self.notice = f"**{command}** has to wait until Ferrite is done. **esc** stops it."
+            self.view.changed()
+            return True
         match command, argument.strip():
             case ".", "" if not self.attachments:
                 self._continue_task()
@@ -459,7 +475,7 @@ class App:
                     self.chat.set_effort(level)
                 except FerriteError as error:
                     self.notice = str(error)
-            case _, "" if text.startswith("/") and "/" not in text[1:] and "\n" not in text:
+            case _ if _is_command(text):
                 self.notice = f"Unknown command `{text}`. Try **/help**."
             case "", "" if not self.attachments:
                 pass
@@ -469,17 +485,13 @@ class App:
         return True
 
     def can_send(self, text: str) -> bool:
-        """Never accidentally queue a slash command as a message to the model."""
         if self._login:
             return text.strip() in ("/quit", "/exit")
-        if self.preparing or not (text.strip() or self.attachments):
-            return False
-        command = text.lstrip().partition(" ")[0]
-        return not self.is_busy or not command.startswith("/") or "/" in command[1:]
+        return not self.preparing and bool(text.strip() or self.attachments)
 
     def send(self, text: str, *, follow_up: bool = False) -> bool:
         """Submits what the user wrote, if `can_send`. Returns `False` to quit."""
-        if not self.is_busy:
+        if not self.is_busy or _is_command(text):
             return self.submit(text)
         if text.strip() == "." and not self.attachments:
             self._continue_task()
@@ -509,13 +521,15 @@ class App:
         self._start_work(lambda: self.agent.run(CONTINUE))
 
     def steer_now(self) -> None:
-        """Empty Enter delivers a pending steer without waiting for the reply.
-        Cancel only a model stream, never a tool or compaction."""
-        live = self.chat.live
-        if not self._work or not live or live.phase == Phase.CALLING or self.preparing:
-            return
+        """Empty Enter delivers a pending steer without waiting for the reply or for
+        tools. Never cancels a compaction."""
         index = self.agent.next_steer
-        if index is None:
+        live = self.chat.live
+        if not self.can_interrupt or index is None or not live or not self._work:
+            return
+        if live.phase == Phase.CALLING:
+            # It goes with the results there are.
+            self.agent.cut_tools()
             return
         # Esc would also recover the whole queue. Leave the other messages alone.
         self._work.cancel()
@@ -525,6 +539,12 @@ class App:
         waiting = self.agent.waiting = prompt.model_copy(update={"steering": True})
         self._start_work(lambda: self.agent.run(waiting))
         self.view.changed()
+
+    @property
+    def can_interrupt(self) -> bool:
+        """Whether a message waits that could go out at once."""
+        waits = self.agent.next_steer is not None
+        return waits and self.chat.live is not None and not self.preparing
 
     @property
     def queue_rows(self) -> list[Queued]:

@@ -1,4 +1,5 @@
-"""Commands that go on in the background, and telling the model when they end."""
+"""The commands the model runs. Those that go on in the background are jobs, and the
+model is told when they end."""
 
 import asyncio
 import time
@@ -24,7 +25,9 @@ class News:
 
 
 class Job:
-    def __init__(self, number: int, command: str, on_end: Callable[[], object]) -> None:
+    def __init__(
+        self, number: int, command: str, on_end: Callable[[], object], room: int = _ROOM
+    ) -> None:
         self.number = number
         self.command = command
         self.failure: str | None = None
@@ -33,18 +36,16 @@ class Job:
         """The model knows that it has ended."""
         self.watch: Callable[[str], object] | None = None
         """Hears of its output while someone looks."""
-        self._kept = shell.Kept(_ROOM)
+        self._kept = shell.Kept(room)
         self._began = time.monotonic()
         self._on_end = on_end
         self._task = asyncio.create_task(self._run())
 
     async def _run(self) -> None:
         try:
-            self.failure = await shell.follow(
-                self.command, self._kept, seconds=None, on_output=self._show
-            )
+            self.failure = await shell.follow(self.command, self._kept, self._show)
         except asyncio.CancelledError:
-            self.failure = "stopped"
+            self.failure = self.failure or "stopped"
             raise
         except OSError as error:
             self.failure = error.strerror or str(error)
@@ -56,8 +57,13 @@ class Job:
         if self.watch:
             self.watch(text)
 
-    def stop(self) -> None:
+    def stop(self, why: str | None = None) -> None:
+        self.failure = why
         self._task.cancel()
+
+    def take(self) -> str:
+        """The output nobody has seen yet."""
+        return self._kept.take()
 
     @property
     def state(self) -> str:
@@ -68,9 +74,7 @@ class Job:
     def report(self) -> str:
         """Its state, and the output nobody has seen yet."""
         self.told = self.ended.is_set()
-        output = self._kept.take()
-        if output and not output.endswith("\n"):
-            output += "\n"
+        output = _line(self.take())
         return f"{output or '[no new output]\n'}[job {self.number}: {self.state}]"
 
 
@@ -86,6 +90,42 @@ class Jobs:
     def running(self) -> list[Job]:
         return [job for job in self._jobs.values() if not job.ended.is_set()]
 
+    async def run(
+        self,
+        command: str,
+        *,
+        seconds: float,
+        room: int,
+        on_output: Callable[[str], object],
+        aside: asyncio.Event | None = None,
+    ) -> tuple[str, str | None, str]:
+        """Runs a command to its end, unless `aside` is set meanwhile: then it goes on
+        as a job. Returns its output, at most about `room` bytes, how it failed if it
+        did, and a word for the user."""
+        job = Job(0, command, self._on_end, room)
+        job.watch = on_output
+        try:
+            if not await _ends(job, seconds, aside):
+                if aside and aside.is_set():
+                    self._count += 1
+                    job.number, self._jobs[self._count] = self._count, job
+                    note = (
+                        f"[this goes on as job {job.number}, because the user has something to "
+                        "say. You will be told when it ends. The job tool shows its output and "
+                        "stops it.]"
+                    )
+                    return _line(job.take()) + note, None, f"now job {job.number}"
+                job.stop(f"timed out after {seconds:g} s")
+                await job.ended.wait()
+        except asyncio.CancelledError:
+            job.stop()
+            raise
+        finally:
+            job.watch = None
+        if job.failure is None:
+            return job.take() or "[no output]", None, ""
+        return f"{_line(job.take())}[{job.failure}]", job.failure, job.failure
+
     async def start(self, command: str) -> tuple[str, str | None]:
         """Returns what to tell the model, and how the job failed if it has."""
         self._count += 1
@@ -99,7 +139,13 @@ class Jobs:
         )
 
     async def look(
-        self, number: int | None, *, wait: float, stop: bool, on_output: Callable[[str], object]
+        self,
+        number: int | None,
+        *,
+        wait: float,
+        stop: bool,
+        on_output: Callable[[str], object],
+        aside: asyncio.Event | None = None,
     ) -> tuple[str, str]:
         """What a job, or all of them, are doing: for the model, and in short
         for the user."""
@@ -116,7 +162,7 @@ class Jobs:
             await job.ended.wait()
         job.watch = on_output
         try:
-            await _ends(job, wait)
+            await _ends(job, wait, aside)
         finally:
             job.watch = None
         return job.report(), job.state
@@ -142,10 +188,18 @@ class Jobs:
         return News(label, "\n\n".join(f"$ {job.command}\n{job.report()}" for job in ended))
 
 
-async def _ends(job: Job, seconds: float) -> bool:
+async def _ends(job: Job, seconds: float, aside: asyncio.Event | None = None) -> bool:
+    """Waits for its end. Once `aside` is set, only a moment more."""
+    waits = [asyncio.create_task(event.wait()) for event in (job.ended, aside) if event]
     try:
-        async with asyncio.timeout(seconds):
-            await job.ended.wait()
-    except TimeoutError:
-        return False
-    return True
+        await asyncio.wait(waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+        if aside and aside.is_set():
+            await asyncio.wait(waits[:1], timeout=_AT_ONCE)
+    finally:
+        for wait in waits:
+            wait.cancel()
+    return job.ended.is_set()
+
+
+def _line(text: str) -> str:
+    return text + "\n" if text and not text.endswith("\n") else text

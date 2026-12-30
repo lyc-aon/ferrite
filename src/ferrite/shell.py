@@ -23,40 +23,13 @@ ENVIRONMENT = {
 }
 
 
-async def run(
-    command: str, *, seconds: float, room: int, on_output: Callable[[str], object]
-) -> tuple[str, str | None]:
-    """Runs a command to its end. Returns its output, at most about `room`
-    bytes, and how it failed if it did."""
-    kept = Kept(room)
-    ending = await follow(command, kept, seconds=seconds, on_output=on_output)
-    text = kept.take()
-    if not text and ending is None:
-        text = "[no output]"
-    if ending is not None:
-        separator = "\n" if text and not text.endswith("\n") else ""
-        text += f"{separator}[{ending}]"
-    return text, ending
-
-
-async def follow(
-    command: str, kept: "Kept", *, seconds: float | None, on_output: Callable[[str], object]
-) -> str | None:
-    """Runs a command to its end, or for so many `seconds`. Its output goes into
-    `kept`. Returns how it failed if it did. Cancelling this stops the command
-    and everything it started."""
+async def follow(command: str, kept: "Kept", on_output: Callable[[str], object]) -> str | None:
+    """Runs a command to its end. Its output goes into `kept`. Returns how it
+    failed if it did. Cancelling this stops the command and everything it started."""
     async with _started(command) as (process, output):
         reading = asyncio.create_task(_read(output, kept, on_output))
         try:
-            try:
-                async with asyncio.timeout(seconds):
-                    status = await process.wait()
-            except TimeoutError:
-                _stop(process.pid)
-                await process.wait()
-                ending = f"timed out after {seconds:g} s"
-            else:
-                ending = how_it_ended(status)
+            ending = how_it_ended(await process.wait())
             # Take what is left, but do not wait for what runs on in the
             # background.
             await asyncio.wait([reading], timeout=_GRACE)

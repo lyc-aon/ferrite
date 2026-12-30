@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import make_model
 
-from ferrite import shell, tools
+from ferrite import tools
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
 from ferrite.models import Call
@@ -96,7 +96,10 @@ def test_calls_are_described_whatever_the_model_wrote():
 
 
 async def bash(command: str, seconds: float = 120) -> tuple[str, str | None]:
-    return await shell.run(command, seconds=seconds, room=4_000, on_output=lambda _: None)
+    text, failure, _ = await Jobs().run(
+        command, seconds=seconds, room=4_000, on_output=lambda _: None
+    )
+    return text, failure
 
 
 def is_running(process: int) -> bool:
@@ -150,7 +153,7 @@ async def test_stopping_takes_everything_along():
     command = "trap '' TERM; sleep 30 & echo $!; wait; sleep 30"
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(1):
-            await shell.run(command, seconds=120, room=4_000, on_output=show)
+            await Jobs().run(command, seconds=120, room=4_000, on_output=show)
     assert is_running(int(live))
     await asyncio.sleep(2.5)
     assert not is_running(int(live))

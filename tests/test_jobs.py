@@ -93,7 +93,7 @@ async def test_a_busy_model_hears_of_it_with_the_next_result(serve: Serve):
                 return events(*call("a", "bash", quick), STOP)
             case 2:
                 agent.queued.append(Queued(Prompt(prompt="one more thing")))
-                return events(*call("b", "bash", {"command": "sleep 1; echo mine"}), STOP)
+                return events(*call("b", "bash", {"command": "sleep 0.3; echo mine"}), STOP)
             case _:
                 return events(text("ok"), STOP)
 

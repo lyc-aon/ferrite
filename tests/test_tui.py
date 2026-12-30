@@ -219,6 +219,10 @@ async def test_stopping_and_quitting(serve: Serve):
         assert app.agent.queued[0].prompt.prompt == "next"
         await user.press("enter")  # A double tap must not kill a running command.
         assert app.chat.pending_calls and app.agent.queued
+        await until(user, lambda: len(app.chat.turns) > 1 and bool(app.chat.pending_calls))
+        assert app.chat.turns[0].calls[0].result.startswith("[this goes on as job 1")
+        assert app.agent.jobs.running
+        await write(user, tui, "next")
         await user.press("escape")
         assert app.view.draft == "next"
         assert app.chat.turns[-1].phase == Phase.STOPPED
@@ -363,10 +367,31 @@ async def test_commands(serve: Serve):
         # A path is a message.
         app.submit("/etc/hosts is what?")
         assert app.is_busy
-        # A second Enter on an empty draft does nothing; commands stay local.
+        # A second Enter on an empty draft does nothing. Commands still work, but
+        # none that would take the chat away.
         assert not app.can_send("")
-        assert not app.can_send("/new")
-        assert app.can_send("again")
+        path = app.session.path
+        for command in ("/new", "/resume", "/compact"):
+            app.send(command)
+            assert "has to wait" in app.notice and app.is_busy
+        assert app.session.path == path and len(app.chat.turns) <= 1
+        app.send("/rewind")
+        assert "Wait until" in app.notice
+        app.send("/effort high")
+        assert app.chat.effort == "high"
+        app.send("/help")
+        assert "/usage" in app.notice
+        for odd in ("/nonsense", "/effort", "/new please"):
+            app.send(odd)
+        assert not app.agent.queued
+        # These begin with a path.
+        for message in ("/tmp is full", "/etc/hosts too"):
+            app.send(message)
+        assert [entry.prompt.prompt for entry in app.agent.queued] == [
+            "/tmp is full",
+            "/etc/hosts too",
+        ]
+        app.agent.queued.clear()
         app.stop()
         assert app.view.draft == "/etc/hosts is what?"
 

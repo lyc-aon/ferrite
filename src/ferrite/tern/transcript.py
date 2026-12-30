@@ -268,7 +268,7 @@ def _call(
     if done is None:
         status = "running"
     elif done.failed:
-        status = "cancelled" if stopped else "error"
+        status = "cancelled" if stopped or done.summary == "interrupted" else "error"
     else:
         status = "done"
     output = done.text if done else call.live

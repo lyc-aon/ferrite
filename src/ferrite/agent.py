@@ -82,10 +82,26 @@ class Agent:
         self._offering: asyncio.Task[None] | None = None
         self._unlisted = 0
         """How much was done since the to-do list last changed."""
+        self._tools: asyncio.Task[None] | None = None
+        """The calls being run."""
+        self._aside = asyncio.Event()
+        """The user has something to say, so commands should not hold it up."""
+        self._cut = False
+        """It cannot wait for the other tools either."""
 
     def queue(self, entry: Queued) -> None:
         self.queued.append(entry)
+        if self._tools and not entry.follow_up:
+            self._aside.set()
         self._offer()
+
+    def cut_tools(self) -> None:
+        """Interrupts the tools for a message that waits. Commands are left alone: they
+        are about to go on in the background, and a double tap must not end one."""
+        running = next((call for call in self.chat.pending_calls if call.output is None), None)
+        if self._tools and running and running.name not in ("bash", "job"):
+            self._cut = True
+            self._tools.cancel()
 
     def _offer(self) -> None:
         """Lets the model have the oldest steer while it still works, where that
@@ -276,6 +292,31 @@ class Agent:
         self._on_event(None)
 
     async def _call_tools(self) -> None:
+        calls = self.chat.pending_calls
+        self._cut = False
+        self._aside.clear()
+        if any(not entry.follow_up and not entry.delivered for entry in self.queued):
+            self._aside.set()
+        self._tools = asyncio.create_task(self._run_tools())
+        try:
+            await self._tools
+        except asyncio.CancelledError:
+            this = asyncio.current_task()
+            if not self._cut or (this and this.cancelling()):
+                raise
+        finally:
+            self._tools = None
+        for index, call in enumerate(calls):
+            if call.output is None:
+                text = (
+                    f"{call.live.rstrip()}\n[interrupted or not run, because the user has "
+                    "something to say. Call it again if it is still needed]"
+                ).lstrip()
+                output = Output(text=text, summary="interrupted", failed=True, took=0)
+                self.chat.called(index, output)
+        self._on_event(None)
+
+    async def _run_tools(self) -> None:
         assert self.chat.model is not None
         calls = self.chat.pending_calls
 
@@ -296,6 +337,7 @@ class Agent:
             history=self.chat.turns[:until],
             todos=lambda: self.chat.todo,
             ask=self._ask if self._attended else None,
+            aside=self._aside,
         )
         async with aclosing(running):
             async for index, output in running:

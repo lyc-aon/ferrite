@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ValidationError
 
-from ferrite import attachments, edits, questions, shell, todo, web
+from ferrite import attachments, edits, questions, todo, web
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
@@ -368,10 +368,12 @@ async def run(
     history: Sequence["Turn"] = (),
     todos: Callable[[], todo.List] = lambda: (),
     ask: Asker | None = None,
+    aside: asyncio.Event | None = None,
 ) -> AsyncGenerator[tuple[int, Output]]:
     """Yield results as they finish, indexed by the model's original call order.
     Only consecutive reads and searches may overlap. `on_output` hears what a
-    call has written so far. The output budget is shared by the whole reply."""
+    call has written so far. The output budget is shared by the whole reply. Once
+    `aside` is set, commands go on in the background."""
     room = (model.context_len or _CONTEXT_LEN) // 4 * 3 // max(len(calls), 1)
     room = min(max(room, _MIN_OUTPUT), _MAX_OUTPUT)
     page_locks: dict[str, asyncio.Lock] = {}
@@ -396,6 +398,7 @@ async def run(
                     history,
                     todos,
                     ask,
+                    aside,
                     lambda text: on_output(index, text),
                 )
         except (FerriteError, OSError) as error:
@@ -475,6 +478,7 @@ async def _run(
     history: Sequence["Turn"],
     todos: Callable[[], todo.List],
     ask: Asker | None,
+    aside: asyncio.Event | None,
     on_output: Callable[[str], object],
 ) -> Result:
     match call.name:
@@ -512,10 +516,14 @@ async def _run(
             if args.background:
                 text, failure = await jobs.start(args.command)
                 return Result(text, summary=failure or "in the background", failed=bool(failure))
-            text, failure = await shell.run(
-                args.command, seconds=_seconds(args.timeout), room=room, on_output=on_output
+            text, failure, summary = await jobs.run(
+                args.command,
+                seconds=_seconds(args.timeout),
+                room=room,
+                on_output=on_output,
+                aside=aside,
             )
-            return Result(text, summary=failure or "", failed=failure is not None)
+            return Result(text, summary=summary, failed=failure is not None)
         case "python":
             args = _arguments(call, Code)
             ran = await python.run(
@@ -537,7 +545,11 @@ async def _run(
         case "job":
             args = _arguments(call, Look)
             text, summary = await jobs.look(
-                args.id, wait=min(max(args.wait, 0), 600), stop=args.stop, on_output=on_output
+                args.id,
+                wait=min(max(args.wait, 0), 600),
+                stop=args.stop,
+                on_output=on_output,
+                aside=aside,
             )
             return Result(text, summary)
         case "todo":

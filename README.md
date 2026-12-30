@@ -185,11 +185,12 @@ During a streaming reply, `.` interrupts the stream and resumes from there. A pe
 
 | Key | |
 |---|---|
-| Enter | **Steer** the current task. GPT-6 models get the message while they still think, and can stop before they act on something else; a check mark shows that it arrived. Other models get it at their next step, after the current reply and any tools it called. This does not stop a command or prevent an edit already underway. |
-| Enter with an empty composer | **Steer now.** While a steer is queued, press Enter at any time to interrupt the streaming reply and send the oldest pending steer. Follow-ups alone never interrupt. Running tools and compaction still finish first. |
+| Enter | **Steer** the current task. GPT-6 models get the message while they still think, and can stop before they act on something else; a check mark shows that it arrived. Other models get it at their next step, after the current reply and the tools it called. A command does not hold it up: it goes on as a background job, and the model hears when it ends. |
+| Enter with an empty composer | **Steer now.** While a steer is queued, press Enter at any time to interrupt the reply, or Python code and other tools, and send the oldest pending steer. A double tap never ends a command, follow-ups alone never interrupt, and compaction still finishes first. |
 | Ctrl+Enter or Ctrl+Q | **Follow up** after the task finishes. |
 | Alt+↑ or Shift+↑ | Take the last queued message back into the composer, files included. Use Ctrl+Enter or Ctrl+Q to send it again as a follow-up. |
 | Esc | Stop the reply or command. Unsent messages become drafts, not new tasks. |
+| `/usage`, `/jobs`, … | Commands work at any time. Only `/new`, `/resume`, `/rewind` and `/compact` have to wait, as they replace the chat. |
 
 Pending messages appear above **Working**. Steers go first, then follow-ups, one at a time in each group. In Tern the arrow means steer, a check mark that the model has it already, the clock means follow up, and **Edit** takes back the last message. If you were still typing, your draft is kept too. Use Alt+↑ to cycle through unsent drafts once the queue is empty. Only delivered messages go into the saved chat.
 

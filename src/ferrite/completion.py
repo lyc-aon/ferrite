@@ -16,7 +16,7 @@ _SKIP = {"node_modules", "__pycache__", "target", "venv", "dist", "build"}
 _MAX_PATHS = 20_000
 _ROWS = 6
 
-_COMMANDS = {
+COMMANDS = {
     "/help": "Show commands and shortcuts",
     "/new": "Start a new chat",
     "/resume": "Open a saved chat",
@@ -127,7 +127,7 @@ def _path_word(before: str) -> tuple[int, str] | None:
         [word] = shlex.split(before[start:] + quote)
     except ValueError:
         return None
-    if "://" in word or (not start and word in _COMMANDS):
+    if "://" in word or (not start and word in COMMANDS):
         return None
     return start, word
 
@@ -215,11 +215,11 @@ class Completions:
                 return
         if re.fullmatch(r"/[a-zA-Z]*", before):
             self.close()
-            if before not in _COMMANDS:
+            if before not in COMMANDS:
                 self._start = 0
                 self.choices = [
                     Choice(name, name, detail)
-                    for name, detail in _COMMANDS.items()
+                    for name, detail in COMMANDS.items()
                     if name.startswith(before.lower())
                 ]
                 if self.choices:
