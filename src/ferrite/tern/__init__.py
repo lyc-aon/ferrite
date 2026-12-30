@@ -30,6 +30,7 @@ from ferrite.tern.composer import Composer, chord
 from ferrite.tern.key import KeyWindow
 from ferrite.tern.panel import Controls
 from ferrite.tern.rewind import Rewind
+from ferrite.tern.todo import checklist
 from ferrite.tern.transcript import Transcript
 from ferrite.tern.usage import UsageWindow
 from ferrite.usage import Usage
@@ -491,13 +492,23 @@ class Window:
             )
         if app.agent.queued:
             above.append(_queue(app))
-        if app.is_busy:
+        stages = app.chat.shown_todo
+        if app.is_busy or stages:
             key = (
                 f"compacting{len(app.chat.compactions)}"
                 if app.agent.compacting
                 else f"working{len(app.chat.turns)}"
             )
-            above.append(_working(key, app.agent.working_label))
+            above.append(
+                ui.row(
+                    _working(key, app.agent.working_label) if app.is_busy else None,
+                    checklist(stages, hud=True) if stages else None,
+                    key="activity",
+                    role="omp.hud.activity",
+                    align="center",
+                    gap="sm",
+                )
+            )
         if app.notice:
             above.append(ui.md(app.notice, key="notice"))
         if app.preparing:

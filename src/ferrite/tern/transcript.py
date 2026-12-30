@@ -14,6 +14,7 @@ from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
 from ferrite.preferences import Settings
 from ferrite.tern import charts
+from ferrite.tern.todo import checklist
 
 
 class Transcript:
@@ -251,6 +252,7 @@ def _call(
         "bash": ("command", "execute"),
         "python": ("text", "execute"),
         "job": ("text", "execute"),
+        "todo": ("text", "read"),
     }
     kind, access = kinds.get(call.name, ("text", "execute"))
     done = call.output
@@ -283,6 +285,10 @@ def _call(
         ran = ui.code(code, "python", key="code", numbers=True)
         text = ui.ansi(output, key="output") if output or done else None
         body = ui.col(ran, text, *shown, key="ran", gap="sm")
+    if done and done.todo is not None:
+        body, preview = checklist(done.todo), None
+    # After that, the one over the composer shows how it goes.
+    expand |= call.name == "todo" and target == tools.NEW_LIST
     return ui.tool(
         body,
         key=key,

@@ -27,7 +27,9 @@ class Settings(BaseModel):
     def allows(self, name: str) -> bool:
         if name == "search" and not self.web:
             return False
-        return self.access == "Full" or (self.access == "Read only" and name in ("read", "search"))
+        # A to-do list changes nothing but itself.
+        harmless = ("read", "search", "todo")
+        return self.access == "Full" or (self.access == "Read only" and name in harmless)
 
 
 @dataclass(frozen=True)

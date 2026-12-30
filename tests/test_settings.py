@@ -46,7 +46,8 @@ def test_only_enabled_tools_are_offered(provider: Provider):
     settings = Settings(access="Read only", web=False)
     chat = Chat(model=make_model(provider=provider), settings=settings)
     body = chat.ask(Prompt(prompt="go")).body
-    assert [tool["name"].removeprefix("mcp__") for tool in body["tools"]] == ["read"]
+    names = [tool["name"].removeprefix("mcp__") for tool in body["tools"]]
+    assert names == ["read", "todo"]
     chat.clear()
     settings.access = "Off"
     assert not chat.ask(Prompt(prompt="go")).body["tools"]

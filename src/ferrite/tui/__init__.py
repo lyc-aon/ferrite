@@ -41,6 +41,7 @@ from ferrite.tui.dialogs import (
     RewindDialog,
     UsageDialog,
 )
+from ferrite.tui.todo import brief
 from ferrite.tui.transcript import Transcript, elapsed, spinner
 from ferrite.usage import Usage
 
@@ -85,6 +86,7 @@ class Tui(textual.app.App[None]):
             yield Static(id="welcome")
             with Vertical(id="dock"):
                 yield Static(id="queue")
+                yield Static(id="todo")
                 yield Static(id="status")
                 yield Markdown(id="notice", open_links=False)
                 yield Static(id="completions")
@@ -305,6 +307,10 @@ class Tui(textual.app.App[None]):
         if not self._frames.full:
             return
         self._show_queue(page.query_one("#queue", Static))
+        listed, stages = page.query_one("#todo", Static), app.chat.shown_todo
+        listed.display = bool(stages)
+        if stages:
+            _update(listed, brief(stages))
         if app.notice != self._notice:
             self._notice = app.notice
             notice = page.query_one("#notice", Markdown)

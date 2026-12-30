@@ -20,6 +20,7 @@ from ferrite.app import App, tokens
 from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
 from ferrite.tui.attachments import preview
+from ferrite.tui.todo import full
 
 _PREVIEW = 8
 """How many lines of a running command's output show while it is folded."""
@@ -291,8 +292,10 @@ class CallView(Fold):
         if text is not None and isinstance(body, Static):
             body.update(text)
 
-    def _text(self) -> Text | Group | None:
+    def _text(self) -> Text | Group | Content | None:
         done = self.call.output
+        if done and done.todo is not None:
+            return full(done.todo) if self._open else None
         if done and done.diff:
             return _diff(done.diff, None if self._open else self.content_size.width - 4)
         code = tools.code(self.call)
@@ -321,6 +324,11 @@ class CallView(Fold):
         else:
             return None
         return Text.from_ansi("\n".join(lines)) if any(lines) else None
+
+
+def _is_plan(call: Call) -> bool:
+    """A new to-do list. After that, the one over the composer shows how it goes."""
+    return call.name == "todo" and tools.describe(call)[1] == tools.NEW_LIST
 
 
 def _numbered(code: str) -> Text:
@@ -447,7 +455,7 @@ class TurnView(Vertical):
         await self._show_answer(turn)
         for call in turn.calls[len(self._calls) :]:
             unfolded = self.unfolded or self._expand
-            self._calls.append(CallView(call, stopped=False, unfolded=unfolded))
+            self._calls.append(CallView(call, stopped=False, unfolded=unfolded or _is_plan(call)))
             await self.mount(self._calls[-1])
         for view in self._calls:
             view.stopped = turn.phase in (Phase.STOPPED, Phase.STEERED)

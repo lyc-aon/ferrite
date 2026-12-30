@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ValidationError
 
-from ferrite import attachments, edits, shell, web
+from ferrite import attachments, edits, shell, todo, web
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
@@ -190,6 +190,55 @@ ALL = (
             },
         },
     ),
+    Tool(
+        name="todo",
+        description=(
+            "Keeps a to-do list that the user sees while you work. It NEVER takes a turn of its "
+            "own: emit it in the same response as your next real tool call (parallel tool calls), "
+            "`init` beside the first read or command, `done` beside the first call for the task "
+            "after it. Make a list for work of three or more steps, or when the user asks for "
+            "several things: list each of those on its own. Not for a question or a quick change. "
+            "Mark each task done as soon as it is, not several at the end; the next one then "
+            "starts by itself. Name tasks by their exact text, about 5 to 10 words each. `init` "
+            "starts a new list, `append` adds `items`, `drop` is for what is no longer needed."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["init", "append", "start", "done", "drop", "view"],
+                },
+                "list": {
+                    "type": "array",
+                    "description": "For init: the tasks, in phases",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "phase": {"type": "string"},
+                            "items": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["phase", "items"],
+                    },
+                },
+                "items": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "For append, or an init without phases: the tasks",
+                },
+                "task": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": "For start, done and drop: the task, or several",
+                },
+                "phase": {
+                    "type": "string",
+                    "description": "Where to append; or done and drop for all that is open in it",
+                },
+            },
+            "required": ["op"],
+        },
+    ),
 )
 
 
@@ -243,6 +292,7 @@ class Result:
     diff: str = ""
     files: tuple[Attachment, ...] = ()
     full_read: str | None = None
+    todo: todo.List | None = None
 
 
 async def run(
@@ -255,6 +305,7 @@ async def run(
     settings: Settings | None = None,
     mcp: Hub | None = None,
     history: Sequence["Turn"] = (),
+    todos: Callable[[], todo.List] = lambda: (),
 ) -> AsyncGenerator[tuple[int, Output]]:
     """Yield results as they finish, indexed by the model's original call order.
     Only consecutive reads and searches may overlap. `on_output` hears what a
@@ -281,6 +332,7 @@ async def run(
                     page_locks,
                     policy,
                     history,
+                    todos,
                     lambda text: on_output(index, text),
                 )
         except (FerriteError, OSError) as error:
@@ -293,6 +345,7 @@ async def run(
             diff=result.diff,
             files=result.files,
             full_read=result.full_read,
+            todo=result.todo,
         )
 
     reads: set[asyncio.Task[tuple[int, Output]]] = set()
@@ -356,6 +409,7 @@ async def _run(
     page_locks: dict[str, asyncio.Lock],
     policy: Settings,
     history: Sequence["Turn"],
+    todos: Callable[[], todo.List],
     on_output: Callable[[str], object],
 ) -> Result:
     match call.name:
@@ -421,6 +475,11 @@ async def _run(
                 args.id, wait=min(max(args.wait, 0), 600), stop=args.stop, on_output=on_output
             )
             return Result(text, summary)
+        case "todo":
+            change = _arguments(call, todo.Change)
+            stages = todo.apply(todos(), change)
+            changed = None if change.op == "view" else stages
+            return Result(todo.written(stages), todo.progress(stages), todo=changed)
         case name:
             raise FerriteError(f"there is no tool called {name}")
 
@@ -454,6 +513,7 @@ _TITLES = {
     "bash": ("Run", "command"),
     "python": ("Python", "code"),
     "job": ("Job", "id"),
+    "todo": ("To-do", "op"),
 }
 """What the user sees of a call: a verb, and the argument it is about."""
 
@@ -474,8 +534,28 @@ def describe(call: Call) -> tuple[str, str]:
             target = str(target)
     if call.name == "python" and isinstance(target, str):
         target = _gist(target)
+    if call.name == "todo":
+        return title, _todo_gist(call)
     # Shown as written if it is not what it should be.
     return title, target if isinstance(target, str) else call.arguments
+
+
+NEW_LIST = "new list"
+
+
+def _todo_gist(call: Call) -> str:
+    try:
+        change = todo.Change.model_validate_json(call.arguments)
+    except ValidationError:
+        return ""
+    names = [change.task] if isinstance(change.task, str) else change.task or change.items or []
+    if change.op == "init":
+        return NEW_LIST
+    verb = {"append": "added", "start": "started", "done": "done", "drop": "dropped"}
+    if change.op not in verb:
+        return ""
+    what = names[0] if len(names) == 1 else f"{len(names)} tasks" if names else change.phase or ""
+    return f"{verb[change.op]} · {what}"
 
 
 def _gist(code: str) -> str:

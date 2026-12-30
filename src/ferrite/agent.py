@@ -5,15 +5,20 @@ from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 
-from ferrite import tools
+from ferrite import todo, tools
 from ferrite.backends import Backends, retry
 from ferrite.chat import RESULTS, Chat, Input, Phase, Prompt
 from ferrite.compact import Plan
 from ferrite.errors import FerriteError, TooLongError
 from ferrite.jobs import Jobs
 from ferrite.mcp_client import Hub
-from ferrite.models import Event, Provider, Tool, UserText
+from ferrite.models import Event, Output, Provider, Tool, UserText
 from ferrite.python import Python
+
+_CHANGES = {"edit", "write", "bash", "python"}
+_LEFT = "left on the to-do list"
+_NUDGES = {12, 36, 84, 180}
+"""After how many of those without a word on the to-do list the model hears of it."""
 
 
 def _ignore(_: object) -> None:
@@ -69,6 +74,8 @@ class Agent:
         self._offered: Queued | None = None
         """The steer last offered to the model during this reply."""
         self._offering: asyncio.Task[None] | None = None
+        self._unlisted = 0
+        """How much was done since the to-do list last changed."""
 
     def queue(self, entry: Queued) -> None:
         self.queued.append(entry)
@@ -164,9 +171,38 @@ class Agent:
             if self.chat.pending_calls:
                 await self._call_tools()
                 self.waiting = RESULTS
+            elif not self.queued and (reminder := self._reminder()):
+                self.waiting = reminder
             elif not self.queued:
                 # Now rather than when the user is waiting for a reply.
                 await self._make_room(RESULTS)
+
+    def _reminder(self) -> Prompt | None:
+        """Has the model go on if it ends its reply with work left on its to-do
+        list. Once per message from the user, and not when it asks something."""
+        chat = self.chat
+        if not chat.settings.allows("todo") or not todo.is_open(chat.todo) or self.jobs.running:
+            return None
+        if chat.turns[-1].phase != Phase.DONE or "?" in chat.turns[-1].answer[-300:]:
+            return None
+        listed = False
+        for turn in reversed(chat.turns):
+            listed |= any(call.output and call.output.todo for call in turn.calls)
+            if isinstance(turn.input, Prompt) and not turn.input.steering:
+                if turn.input.label.endswith(_LEFT):
+                    return None
+                if not turn.input.label:
+                    break
+        if not listed:
+            return None
+        left = [task.text for task in todo.tasks(chat.todo) if task.is_open]
+        text = (
+            "You ended your reply with this left on your to-do list:\n"
+            + "\n".join(f"- {task}" for task in left)
+            + "\nGo on with it. If it is done or no longer needed, update the list and say so in "
+            "a few words, without repeating your answer. If you need the user for it, ask."
+        )
+        return Prompt(prompt=text, label=f"{len(left)} {_LEFT}")
 
     async def compact(self, plan: Plan) -> None:
         """Compacts the chat, then replies to messages left in the meantime."""
@@ -252,6 +288,7 @@ class Agent:
             settings=self.chat.settings,
             mcp=self.mcp,
             history=self.chat.turns[:until],
+            todos=lambda: self.chat.todo,
         )
         async with aclosing(running):
             async for index, output in running:
@@ -261,8 +298,19 @@ class Agent:
                 if not remaining and not output.files and (news := self.jobs.news()):
                     output.text += f"\n\nMeanwhile:\n{news.text}"
                     output.full_read = None
+                self._nudge(calls[index].name, output)
                 self.chat.called(index, output)
                 self._on_event(None)
+
+    def _nudge(self, name: str, output: Output) -> None:
+        """Reminds the model of its to-do list when it has done a lot without it."""
+        if output.todo is not None:
+            self._unlisted = 0
+        elif name in _CHANGES and not output.failed:
+            self._unlisted += 1
+            left = sum(task.is_open for task in todo.tasks(self.chat.todo))
+            if left and self._unlisted in _NUDGES and not output.files:
+                output.text += f"\n\n[{left} {_LEFT}. Mark what is done with your next call.]"
 
     async def _make_room(self, input: Input) -> None:
         """Compacts the chat if it is too full to go on with `input`."""

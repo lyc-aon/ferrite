@@ -8,6 +8,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer
 
 from ferrite.attachments import Attachment
+from ferrite.todo import Stage
 
 type Json = dict[str, Any]
 
@@ -132,6 +133,8 @@ class Output(BaseModel, defer_build=True):
     """Pictures and documents for the model to look at. `text` describes them."""
     full_read: str | None = None
     """The path if this is just the complete text of a local file."""
+    todo: tuple[Stage, ...] | None = None
+    """All of the to-do list, if the call changed it."""
 
 
 class Call(BaseModel, defer_build=True):

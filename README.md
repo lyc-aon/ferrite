@@ -21,6 +21,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Searching the web and reading pages** as plain text. Searches go to [Exa](https://exa.ai), which allows some without a key; set `EXA_API_KEY` to use your own.
 - **Interactive pages** through [Python's `browser` helper](#interactive-pages). Watch the model use a native picture-in-picture browser in Tern, or run it headlessly.
 - **Editing and writing files**, with a diff of every change in the chat. Edits replace exact text, and are refused if it is missing or not unique.
+- **A to-do list** for longer work, which the model keeps while you watch, as in [Oh My Pi](https://github.com/can1357/oh-my-pi). It stands over the composer: in Tern as a pill that opens to the whole list, elsewhere with the tasks at hand. It survives compaction, `/resume` and rewinding. If the model stops with tasks left, it is asked once to go on, unless it asked you something.
 - **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
 - **Diagrams, sketches and math** in replies, in Tern. The model writes them as Mermaid, SVG and TeX, and Tern draws them in your theme's colors.
 - **Charts under tables**, in Tern. If a table compares numbers of one kind, ferrite adds bars, or lines where the rows follow each other in time. They come from the table itself, not from the model.
@@ -113,7 +114,7 @@ Open `/settings` in Tern or the text interface. ↑/↓ selects a row, ←/→ o
 
 Choose the model, default effort, suggested messages, when to compact (60–90% of context), reasoning visibility, whether tool results start expanded, and parallel reads (1, 2, 4 or 8). Hiding reasoning only changes the display. The AGENTS.md row lists the loaded instruction files.
 
-**Tool access** defaults to Full. Read only permits only `read` and `search`; Off disables model tool calls. The web switch disables built-in searches, URL reads and the Python browser helper. These controls do not sandbox shell commands or Python, restrict which local files can be read, or stop existing background jobs.
+**Tool access** defaults to Full. Read only permits only `read`, `search` and the to-do list; Off disables model tool calls. The web switch disables built-in searches, URL reads and the Python browser helper. These controls do not sandbox shell commands or Python, restrict which local files can be read, or stop existing background jobs.
 
 ### Interactive pages
 
