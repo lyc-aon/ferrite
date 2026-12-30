@@ -33,6 +33,8 @@ class Provider(StrEnum):
     CHATGPT = "chatgpt"
     """OpenAI, on the user's ChatGPT plan."""
     ANTHROPIC = "anthropic"
+    DEEPSEEK = "deepseek"
+    """With an API key."""
 
     @property
     def source(self) -> str:
@@ -43,6 +45,8 @@ class Provider(StrEnum):
                 return "ChatGPT plan"
             case Provider.ANTHROPIC:
                 return "Anthropic"
+            case Provider.DEEPSEEK:
+                return "DeepSeek"
 
 
 class Effort(StrEnum):

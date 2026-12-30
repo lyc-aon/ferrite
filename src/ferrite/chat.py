@@ -19,7 +19,15 @@ from pydantic import BaseModel, PrivateAttr
 
 from ferrite import compact, handoff, tools
 from ferrite.attachments import Attachment
-from ferrite.backends import Backends, Settings, anthropic, request_body, responses, with_effort
+from ferrite.backends import (
+    Backends,
+    Settings,
+    anthropic,
+    deepseek,
+    request_body,
+    responses,
+    with_effort,
+)
 from ferrite.errors import FerriteError
 from ferrite.guidance import Guidance
 from ferrite.models import (
@@ -690,8 +698,10 @@ class Chat:
                     verbatim = replace(verbatim, sealed=rest)
                 items.append(verbatim)
             else:
-                # Other models cannot read it, and finished turns do without.
-                if index >= reasoning_from and turn.calls and self._wrote(turn):
+                # Other models cannot read it, and finished turns do without,
+                # except that DeepSeek caches it with the answer.
+                needed = turn.calls or (turn.sealed and turn.model[0] == Provider.DEEPSEEK)
+                if index >= reasoning_from and needed and self._wrote(turn):
                     items.append(Reasoning(turn.thoughts, turn.sealed))
                 if turn.answer:
                     items.append(AssistantText(turn.answer))
@@ -734,6 +744,8 @@ class Chat:
     @property
     def _picture_room(self) -> tuple[int, int]:
         """How much pictures may take, in bytes, and how many there may be."""
+        if self.model and self.model.provider == Provider.DEEPSEEK:
+            return _MAX_SHOWN, 600
         if self.model is None or self.model.provider != Provider.ANTHROPIC:
             return _MAX_SHOWN, 1000
         # Claude takes 600, but only 100 on models with a smaller context.
@@ -879,6 +891,8 @@ class Chat:
                 end_of_history = compact.END_OF_HISTORY
                 if model.provider == Provider.ANTHROPIC:
                     body = anthropic.handoff(request, end_of_history, instructions, effort)
+                elif model.provider == Provider.DEEPSEEK:
+                    body = deepseek.handoff(request, end_of_history, instructions)
                 else:
                     body = responses.handoff(request, end_of_history, instructions)
             else:

@@ -86,6 +86,10 @@ class View(Protocol):
 
     def show_models(self, menu: Menu | None = None) -> None: ...
 
+    def ask_key(self, choice: Choice) -> None:
+        """Lets the user paste an API key, without showing it, and connects with it."""
+        ...
+
     def show_chats(self) -> None:
         """Lets the user choose an earlier chat."""
         ...
@@ -705,23 +709,28 @@ class App:
         else:
             self.connect(selected)
 
-    def connect(self, choice: Choice) -> None:
+    def connect(self, choice: Choice, key: str | None = None) -> None:
         if self._login or self.is_busy:
             self._tell("Stop the current operation before changing accounts.")
+            return
+        if choice.operation == Operation.KEY and key is None:
+            self.view.ask_key(choice)
             return
         self._drop_suggestion()
         if self._naming:
             self._naming.cancel()
             self._naming = None
-        self._login = self._spawn(self._connect(choice))
+        self._login = self._spawn(self._connect(choice, key or ""))
 
-    async def _connect(self, choice: Choice) -> None:
+    async def _connect(self, choice: Choice, key: str) -> None:
         def launch(url: str) -> None:
             self._tell(f"Continue in the browser: <{url}> · **esc** cancel")
             open_browser(url)
 
+        # As in `_find_models`. It could end before `_login` is set.
+        await asyncio.sleep(0)
         try:
-            notice = await choice.run(launch)
+            notice = await choice.run(launch, key)
         except (FerriteError, OSError) as error:
             self._tell(f"Could not change accounts: {error}")
             return

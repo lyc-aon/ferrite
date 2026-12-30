@@ -8,7 +8,8 @@ import httpx
 import pytest
 
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
-from ferrite.backends import Backends, anthropic, responses
+from ferrite.backends import Backends, anthropic, deepseek, responses
+from ferrite.keys import DEEPSEEK, KeyAuth
 from ferrite.models import Effort, Json, Model, Provider
 
 
@@ -16,6 +17,7 @@ from ferrite.models import Effort, Json, Model, Provider
 def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Keeps the user's own files out of it."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     return tmp_path / "config" / "ferrite"
 
 
@@ -96,6 +98,7 @@ async def serve(config: Path) -> AsyncIterator[Serve]:
             claude=anthropic.Subscription(
                 client, Auth(client, ANTHROPIC, config / "anthropic.json")
             ),
+            deepseek=deepseek.Client(client, KeyAuth(client, DEEPSEEK, config / "deepseek.json")),
         )
 
     yield serve

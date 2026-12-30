@@ -19,6 +19,7 @@ from textual.widgets.option_list import Option
 from ferrite import rewind, sessions
 from ferrite.app import App, short_age, short_path, short_size, tokens
 from ferrite.errors import FerriteError
+from ferrite.keys import KeyService
 from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
@@ -99,7 +100,7 @@ class ModelDialog(Dialog[Model | Choice | Literal["sign-in"] | str]):
         if app.is_loading and not options:
             options.append(Option("Looking for models…", disabled=True))
         elif not app.is_loading:
-            options.append(Option("Accounts · ChatGPT and Anthropic", id=SIGN_IN))
+            options.append(Option("Accounts · ChatGPT, Anthropic, DeepSeek", id=SIGN_IN))
         rows.clear_options()
         rows.add_options(options)
         ids = [option.id for option in options]
@@ -126,6 +127,26 @@ class ModelDialog(Dialog[Model | Choice | Literal["sign-in"] | str]):
 
 def _key(model: Model) -> str:
     return f"{model.provider}:{model.id}"
+
+
+class KeyDialog(Dialog[str]):
+    """Takes an API key without showing it."""
+
+    def __init__(self, service: KeyService) -> None:
+        super().__init__()
+        self._service = service
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="key", classes="dialog") as box:
+            box.border_title = f"{self._service.name} API key"
+            box.border_subtitle = "⏎ save · esc cancel"
+            yield Input(placeholder="Paste your key", password=True, compact=True)
+            yield Static(Content.assemble(("Get one at " + self._service.page, "dim")))
+
+    @on(Input.Submitted)
+    def _save(self, event: Input.Submitted) -> None:
+        if event.value.strip():
+            self.dismiss(event.value)
 
 
 class PreferencesDialog(Dialog[Row]):

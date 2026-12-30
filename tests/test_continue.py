@@ -35,6 +35,7 @@ async def test_a_one_request_cue_not_a_prompt(
     provider: Provider, serve: Serve, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(Auth, "token", AsyncMock(return_value="test-only"))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
     bodies: list[Json] = []
 
     def reply(body: Json) -> str:

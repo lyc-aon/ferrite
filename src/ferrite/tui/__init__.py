@@ -23,6 +23,7 @@ from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
 from ferrite.errors import FerriteError
 from ferrite.frames import Frames
+from ferrite.keys import KeyService
 from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
@@ -34,6 +35,7 @@ from ferrite.tui.dialogs import (
     SIGN_IN,
     ChatDialog,
     Dialog,
+    KeyDialog,
     ModelDialog,
     PreferencesDialog,
     RewindDialog,
@@ -144,6 +146,16 @@ class Tui(textual.app.App[None]):
                 self._composer.insert(choice)
 
         self.push_screen(ModelDialog(self._core, above=above, menu=menu), done)
+
+    def ask_key(self, choice: Choice) -> None:
+        service = choice.auth.service
+        assert isinstance(service, KeyService)
+
+        def done(key: str | None) -> None:
+            if key:
+                self._core.connect(choice, key)
+
+        self.push_screen(KeyDialog(service), done)
 
     def show_panel(self, panel: Panel) -> None:
         def done(row: Row | None) -> None:

@@ -1,6 +1,6 @@
 # ferrite
 
-A small, experimental agent harness in Python, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal and as text in any other. It talks to local models, OpenAI and Anthropic.
+A small, experimental agent harness in Python, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal and as text in any other. It talks to local models, OpenAI, Anthropic and DeepSeek.
 
 ![ferrite reading its own source to explain how compaction works](docs/chat.png)
 
@@ -12,6 +12,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 - **Local models** on any server that speaks the Anthropic Messages API. Tested with SGLang and Qwen4 35B.
 - **OpenAI models** on your ChatGPT plan. Ferrite signs in the way Codex does and uses the same service, but says that it is ferrite, as [Hermes Agent](https://github.com/NousResearch/hermes-agent) and [Oh My Pi](https://github.com/can1357/oh-my-pi) do. No Codex installation is needed, and one you have keeps its own sign-in. Usage counts toward your plan, and the composer shows how much is left. OpenAI does not document this service for other apps, so it can change.
 - **Anthropic models** through direct browser OAuth and the Messages API, without a Claude Code installation. Ferrite uses the same native OAuth request format as [Hermes Agent](https://github.com/NousResearch/hermes-agent): Claude Code betas and headers, the Claude Code system marker, and `mcp__` tool names mapped back to Ferrite's tools. This is an unofficial integration. [Anthropic does not allow third-party applications to use Claude subscription credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and may reject requests.
+- **DeepSeek models** with your own [API key](https://platform.deepseek.com/api_keys), billed by use. Flash sees pictures; Pro does not.
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Python**, in a session that stays open for the whole chat, so what the model has loaded or defined is still there for its next step. It sees the charts and pictures its code makes. It uses the project's own Python if there is a `.venv`, and otherwise yours. Esc stops the code but keeps the session.
 - **Background jobs** for servers and long builds. When one ends, the model is told and goes on with its work, unless you had stopped it. `/jobs` lists and stops them; they end when ferrite closes or the chat is left.
@@ -45,6 +46,7 @@ ferrite                          # chat
 ferrite login                    # choose a provider or saved account
 ferrite login chatgpt            # sign in with ChatGPT
 ferrite login anthropic          # sign in with Anthropic
+ferrite login deepseek           # add a DeepSeek API key
 ferrite logout                   # sign out of one account
 ferrite --tui                    # chat drawn as text, even in Tern
 ferrite "What does this do?"     # one answer
@@ -60,6 +62,8 @@ Use `/login` in a chat or `ferrite login` in the shell. If the browser doesn't o
 Choose **Add account** to keep another login, or use `ferrite login chatgpt new` or `ferrite login anthropic new`. Choose a saved account to switch, or the active account to reconnect. Account numbers distinguish workspaces with the same email. Only the selected account for each provider is used; ferrite never rotates accounts. Choose a model with `/model`.
 
 Signing out clears the selected account's tokens locally. For ChatGPT it also requests revocation. Anthropic sign-out is local only.
+
+Ferrite checks a DeepSeek key before saving it to `deepseek.json` in its config folder, which only your user can read. Without a saved key it uses `DEEPSEEK_API_KEY`. `/logout deepseek` removes the saved one.
 
 | Command | |
 |---|---|
@@ -92,6 +96,8 @@ Ferrite keeps completed tool results. It can discard unfinished reasoning and un
 Services charge far less for the part of a request they have seen before. Ferrite only adds to the end of a conversation, so each request can reuse the one before it. On Claude plans it asks Anthropic to cache the system prompt and conversation for an hour after each use. On ChatGPT plans it sends a `session-id` made from the first message, which leads back to the same cache, also after `/resume` or a rewind.
 
 Chats with GPT models keep a connection open, so that each step only sends what is new. That is quicker, and what lets a message through while the model works. If the connection is lost or cannot be made, Ferrite sends the whole chat again, which finds the same cache.
+
+DeepSeek caches by itself, and Ferrite sends its earlier thinking back unchanged so that it can. Each effort level has its own cache there, so the first message after a change of effort, also by Auto, is read anew.
 
 A handoff reuses the same tools, instructions and older messages, even passing test logs, and adds its directions at the end. GPT models and newer Claude models are kept from using tools for it. Ferrite never runs calls from a summary. After compaction, the new note starts a new message prefix.
 
@@ -231,8 +237,8 @@ Everything runs on one asyncio event loop.
 | [`compact.py`](src/ferrite/compact.py), [`handoff.py`](src/ferrite/handoff.py) | writing the note that replaces older turns, folding passing tests and recording facts |
 | [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`python.py`](src/ferrite/python.py), [`jobs.py`](src/ferrite/jobs.py), [`web.py`](src/ferrite/web.py) | what the model can do |
 | [`kernel.py`](src/ferrite/kernel.py), [`browser.py`](src/ferrite/browser.py) | the separate process that runs the model's Python code, and the browser pages it opens |
-| [`backends/`](src/ferrite/backends) | the Anthropic Messages and OpenAI Responses APIs, as one stream of events |
-| [`auth.py`](src/ferrite/auth.py), [`login.py`](src/ferrite/login.py) | browser sign-in and account selection |
+| [`backends/`](src/ferrite/backends) | the Anthropic Messages (also for DeepSeek) and OpenAI Responses APIs, as one stream of events |
+| [`auth.py`](src/ferrite/auth.py), [`keys.py`](src/ferrite/keys.py), [`login.py`](src/ferrite/login.py) | browser sign-in, API keys and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |
 | [`app.py`](src/ferrite/app.py) | commands, and what goes on beside the chat |
 | [`tern/charts.py`](src/ferrite/tern/charts.py) | which tables get a chart, and which |

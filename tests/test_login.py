@@ -15,8 +15,9 @@ from conftest import STOP, events, text, usage
 
 from ferrite import cli, store, tools
 from ferrite.auth import ANTHROPIC, CHATGPT, Account, Auth, Saved, Tokens
-from ferrite.backends import Backends, anthropic, request_body, responses
+from ferrite.backends import Backends, anthropic, deepseek, request_body, responses
 from ferrite.errors import FerriteError
+from ferrite.keys import DEEPSEEK, KeyAuth
 from ferrite.login import Choice, Menu, choices
 from ferrite.models import Effort, Json, Provider, Request, UserText
 
@@ -175,6 +176,7 @@ async def test_anthropic_login_refresh_and_stream(config: Path):
                 http, "http://openai", Auth(http, CHATGPT, config / "chatgpt.json")
             ),
             claude=anthropic.Subscription(http, auth),
+            deepseek=deepseek.Client(http, KeyAuth(http, DEEPSEEK, config / "deepseek.json")),
         )
         assert not (await backends.catalog()).models
 

@@ -231,7 +231,7 @@ ModelDialog {
     max-height: 70vh;
 }
 
-ChatDialog, RewindDialog, PreferencesDialog, UsageDialog {
+ChatDialog, KeyDialog, RewindDialog, PreferencesDialog, UsageDialog {
     align: center middle;
     background: transparent;
 }
@@ -265,6 +265,16 @@ ChatDialog, RewindDialog, PreferencesDialog, UsageDialog {
 
 #models OptionList {
     max-height: 16;
+}
+
+#key {
+    width: 64;
+    max-width: 100%;
+}
+
+#key Input {
+    margin-bottom: 1;
+    background: transparent;
 }
 
 #problems {

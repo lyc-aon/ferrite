@@ -1,4 +1,4 @@
-"""The Anthropic Messages API on a local server or on a Claude plan."""
+"""The Anthropic Messages API on a local server or on a Claude plan. DeepSeek has it too."""
 
 import json
 from collections.abc import AsyncGenerator, Iterable
@@ -309,11 +309,12 @@ def _efforts(id: str) -> tuple[Effort, ...]:
     return tuple(effort for effort in Effort if effort != Effort.AUTO)
 
 
-def body(request: Request, *, subscription: bool = False) -> Json:
+def body(request: Request, *, subscription: bool = False, signed: bool = False) -> Json:
+    """`signed` is for services that want their own thinking back as it was."""
     body: Json = {
         "model": request.model,
         "max_tokens": request.max_tokens,
-        "messages": messages(request.items, subscription=subscription),
+        "messages": messages(request.items, subscription=subscription, signed=signed),
         "tools": [
             {
                 "name": _wire_name(tool.name) if subscription else tool.name,
@@ -337,11 +338,14 @@ def body(request: Request, *, subscription: bool = False) -> Json:
         body["system"] = system
     elif request.system is not None:
         body["system"] = request.system
-    if request.effort == Effort.OFF:
-        body["thinking"] = {"type": "disabled"}
-    else:
-        body["output_config"] = {"effort": request.effort}
-    return body
+    return with_effort(body, request.effort)
+
+
+def with_effort(body: Json, effort: Effort) -> Json:
+    body = {name: x for name, x in body.items() if name not in ("thinking", "output_config")}
+    if effort == Effort.OFF:
+        return body | {"thinking": {"type": "disabled"}}
+    return body | {"output_config": {"effort": effort}}
 
 
 # Models that accept system instructions after a user message. The Models API
@@ -412,7 +416,9 @@ def handoff(request: Request, end: str, instructions: str, effort: Effort) -> Js
     return payload
 
 
-def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]:
+def messages(
+    items: Iterable[Item], *, subscription: bool = False, signed: bool = False
+) -> list[Json]:
     """Roles must alternate, so what one side says in a row becomes one message."""
     messages: list[Json] = []
     for item in items:
@@ -430,8 +436,8 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
                 continue
             case AssistantText(text):
                 role, block = "assistant", {"type": "text", "text": text}
-            case Reasoning(sealed=sealed) if subscription:
-                # An unsigned thinking block is not valid on the hosted API.
+            case Reasoning(sealed=sealed) if subscription or signed:
+                # An unsigned thinking block is not valid on the hosted APIs.
                 blocks = [b for b in sealed if b.get("type") in ("thinking", "redacted_thinking")]
                 if blocks:
                     if messages and messages[-1]["role"] == "assistant":

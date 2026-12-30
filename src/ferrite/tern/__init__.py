@@ -21,11 +21,13 @@ from ferrite.backends.responses import USAGE_URL
 from ferrite.completion import Completions
 from ferrite.errors import FerriteError
 from ferrite.frames import Frames
-from ferrite.login import Menu
+from ferrite.keys import KeyService
+from ferrite.login import Choice, Menu
 from ferrite.preferences import Panel
 from ferrite.rewind import Message
 from ferrite.tern.chats import Chats
 from ferrite.tern.composer import Composer, chord
+from ferrite.tern.key import KeyWindow
 from ferrite.tern.panel import Controls
 from ferrite.tern.rewind import Rewind
 from ferrite.tern.transcript import Transcript
@@ -87,7 +89,7 @@ class Window:
         """The marked row of the open list of models."""
         self._menu: Menu | None = None
         self._chats: Chats | Rewind | None = None
-        self._controls: Controls | UsageWindow | None = None
+        self._controls: Controls | UsageWindow | KeyWindow | None = None
         self._start_folder = Path.cwd()
         self._title: str | None = None
         self._frames = Frames(app, _FRAME)
@@ -138,6 +140,15 @@ class Window:
         self._menu = menu
         self._picker = 0 if menu else self._row_in_use()
 
+    def ask_key(self, choice: Choice) -> None:
+        service = choice.auth.service
+        assert isinstance(service, KeyService)
+        self._controls = KeyWindow(
+            service, lambda key: self._app.connect(choice, key), self._close_panel
+        )
+        # Tern itself draws what is typed into the composer, even behind a window.
+        self._surface.focus(None)
+
     def show_panel(self, panel: Panel) -> None:
         self._controls = Controls(panel, self._close_panel)
 
@@ -146,6 +157,7 @@ class Window:
 
     def _close_panel(self) -> None:
         self._controls = None
+        self._surface.focus(_EDITOR)
 
     def show_chats(self) -> None:
         try:
@@ -430,7 +442,7 @@ class Window:
                 ui.item(
                     "Accounts",
                     key=str(row),
-                    detail="ChatGPT and Anthropic",
+                    detail="ChatGPT, Anthropic, DeepSeek",
                     on_click=lambda _: self._pick(row),
                 )
             )

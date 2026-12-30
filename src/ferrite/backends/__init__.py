@@ -9,8 +9,9 @@ import httpx
 from pydantic import ValidationError
 
 from ferrite.auth import Auth
-from ferrite.backends import anthropic, cache, responses, retry
+from ferrite.backends import anthropic, cache, deepseek, responses, retry
 from ferrite.errors import FerriteError
+from ferrite.keys import KeyAuth
 from ferrite.models import (
     Answer,
     CallMade,
@@ -78,14 +79,15 @@ class Backends:
     server: anthropic.Client
     chatgpt: responses.Client
     claude: anthropic.Subscription
+    deepseek: deepseek.Client
     ratings: dict[tuple[Model, bytes], Effort] = field(
         default_factory=dict[tuple[Model, bytes], Effort]
     )
     """Recent auto decisions for this run. Keys contain digests, not prompts."""
 
     @property
-    def accounts(self) -> tuple[Auth, ...]:
-        return self.chatgpt.auth, self.claude.auth
+    def accounts(self) -> tuple[Auth | KeyAuth, ...]:
+        return self.chatgpt.auth, self.claude.auth, self.deepseek.auth
 
     @property
     def _sources(self) -> dict[Provider, anthropic.Client | responses.Client]:
@@ -93,6 +95,7 @@ class Backends:
             Provider.SERVER: self.server,
             Provider.CHATGPT: self.chatgpt,
             Provider.ANTHROPIC: self.claude,
+            Provider.DEEPSEEK: self.deepseek,
         }
 
     def cached(self) -> Catalog:
@@ -152,6 +155,8 @@ class Backends:
                 events, decoder = self.claude.events(body), anthropic.Decoder(subscription=True)
             case Provider.CHATGPT:
                 events, decoder = self.chatgpt.events(body), responses.Decoder()
+            case Provider.DEEPSEEK:
+                events, decoder = self.deepseek.events(body), anthropic.Decoder()
         async with aclosing(events):
             async for data in events:
                 event = decoder.decode(data)
@@ -172,6 +177,8 @@ class Backends:
                 return self.chatgpt.auth.cache_scope
             case Provider.ANTHROPIC:
                 return self.claude.auth.cache_scope
+            case Provider.DEEPSEEK:
+                return self.deepseek.auth.find
             case Provider.SERVER:
                 return None
 
@@ -217,13 +224,14 @@ def request_body(provider: Provider, request: Request) -> Json:
             return anthropic.body(request, subscription=True)
         case Provider.CHATGPT:
             return responses.body(request)
+        case Provider.DEEPSEEK:
+            return deepseek.body(request)
 
 
 def with_effort(provider: Provider, body: Json, effort: Effort) -> Json:
     """The same request with another effort."""
     match provider:
-        case Provider.SERVER | Provider.ANTHROPIC:
-            changed = {"output_config": {"effort": effort}}
+        case Provider.SERVER | Provider.ANTHROPIC | Provider.DEEPSEEK:
+            return anthropic.with_effort(body, effort)
         case Provider.CHATGPT:
-            changed = {"reasoning": {**body["reasoning"], "effort": effort}}
-    return body | changed
+            return body | {"reasoning": {**body["reasoning"], "effort": effort}}

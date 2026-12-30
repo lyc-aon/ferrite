@@ -6,6 +6,7 @@ from enum import Enum, auto
 
 from ferrite.auth import Auth
 from ferrite.errors import FerriteError
+from ferrite.keys import KeyAuth
 
 
 class Operation(Enum):
@@ -13,18 +14,27 @@ class Operation(Enum):
     RECONNECT = auto()
     SWITCH = auto()
     LOGOUT = auto()
+    KEY = auto()
+    """Needs a key from the user."""
 
 
 @dataclass(frozen=True)
 class Choice:
-    auth: Auth
+    auth: Auth | KeyAuth
     operation: Operation
     label: str
     detail: str
     slot: int | None = None
 
-    async def run(self, launch: Callable[[str], object]) -> str:
+    async def run(self, launch: Callable[[str], object], key: str = "") -> str:
         name = self.auth.service.name
+        if isinstance(self.auth, KeyAuth):
+            if self.operation == Operation.KEY:
+                await self.auth.save(key)
+                return f"{name} key saved. Usage is billed to it."
+            self.auth.remove()
+            left = f" {self.auth.service.variable} still has one." if self.auth.find() else ""
+            return f"{name} key removed from this machine.{left}"
         if self.operation == Operation.LOGOUT:
             if await self.auth.sign_out(self.slot):
                 return f"Signed out of {name}."
@@ -47,7 +57,7 @@ class Menu:
     options: list[Choice]
 
 
-def choices(accounts: Sequence[Auth], command: str, args: Sequence[str]) -> Menu | Choice:
+def choices(accounts: Sequence[Auth | KeyAuth], command: str, args: Sequence[str]) -> Menu | Choice:
     """An explicit provider can go straight to the browser. A bare login
     always offers the picker, including when nothing has been saved yet."""
     logout = command == "logout"
@@ -62,6 +72,14 @@ def choices(accounts: Sequence[Auth], command: str, args: Sequence[str]) -> Menu
     options: list[Choice] = []
     for auth in accounts:
         name = auth.service.name
+        if isinstance(auth, KeyAuth):
+            if logout:
+                if auth.is_saved:
+                    options.append(Choice(auth, Operation.LOGOUT, f"{name} key", "Remove"))
+            else:
+                detail = "Active · Replace" if auth.find() else "Paste a key"
+                options.append(Choice(auth, Operation.KEY, f"{name} API key", detail))
+            continue
         profiles = auth.profiles()
         for slot, email, current, connected in profiles:
             label = f"{name} #{slot} · {email}"

@@ -75,11 +75,15 @@ async def test_summary_has_its_own_role_and_sees_old_results_in_full(
     else:
         assert "cache_control" not in data
         choice = body["tool_choice"]
-        assert (choice if provider == Provider.CHATGPT else choice["type"]) == "none"
+        # DeepSeek would lose what is cached.
+        wanted = "auto" if provider == Provider.DEEPSEEK else "none"
+        assert (choice if provider == Provider.CHATGPT else choice["type"]) == wanted
     if provider == Provider.CHATGPT:
         assert history[-1]["role"] == "developer"
         assert "Write the handoff note" in history[-1]["content"]
         history = history[:-1]
+    if provider == Provider.DEEPSEEK:
+        assert "Do not call tools" in history[-1]["content"].pop()["text"]
     last = history[-1]["content"]
     assert (last if provider == Provider.CHATGPT else last[-1]["text"]) == compact.END_OF_HISTORY
     assert "Write the handoff note" in data and "Write the handoff note" not in str(history)
