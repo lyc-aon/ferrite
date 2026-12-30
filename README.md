@@ -10,7 +10,7 @@ A small, experimental agent harness in Python, drawn natively in the [Tern](http
 ## What it does
 
 - **Local models** on any server that speaks the Anthropic Messages API. Tested with SGLang and Qwen4 35B.
-- **OpenAI models** through [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source). Usage counts toward your plan.
+- **OpenAI models** on your ChatGPT plan. Ferrite signs in the way Codex does and uses the same service, but says that it is ferrite, as [Hermes Agent](https://github.com/NousResearch/hermes-agent) and [Oh My Pi](https://github.com/can1357/oh-my-pi) do. No Codex installation is needed, and one you have keeps its own sign-in. Usage counts toward your plan, and the composer shows how much is left. OpenAI does not document this service for other apps, so it can change.
 - **Anthropic models** through direct browser OAuth and the Messages API, without a Claude Code installation. Ferrite uses the same native OAuth request format as [Hermes Agent](https://github.com/NousResearch/hermes-agent): Claude Code betas and headers, the Claude Code system marker, and `mcp__` tool names mapped back to Ferrite's tools. This is an unofficial integration. [Anthropic does not allow third-party applications to use Claude subscription credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and may reject requests.
 - **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
 - **Python**, in a session that stays open for the whole chat, so what the model has loaded or defined is still there for its next step. It sees the charts and pictures its code makes. It uses the project's own Python if there is a `.venv`, and otherwise yours. Esc stops the code but keeps the session.
@@ -55,7 +55,7 @@ ferrite --url http://HOST:PORT   # another model server
 
 The model server defaults to `http://127.0.0.1:30000`. `FERRITE_API_KEY` is for that server only.
 
-Use `/login` in a chat or `ferrite login` in the shell. If the browser doesn't open, copy the short link into a browser on the same computer. It expires when the attempt ends. Press Esc in chat or Ctrl+C in the shell to cancel.
+Use `/login` in a chat or `ferrite login` in the shell. If the browser doesn't open, copy the short link into a browser on the same computer. ChatGPT only returns to port 1455 or 1457, so finish any other Codex sign-in first. It expires when the attempt ends. Press Esc in chat or Ctrl+C in the shell to cancel.
 
 Choose **Add account** to keep another login, or use `ferrite login chatgpt new` or `ferrite login anthropic new`. Choose a saved account to switch, or the active account to reconnect. Account numbers distinguish workspaces with the same email. Only the selected account for each provider is used; ferrite never rotates accounts. Choose a model with `/model`.
 
@@ -88,7 +88,7 @@ Ferrite keeps completed tool results. It can discard unfinished reasoning and un
 
 ### Prompt caching
 
-Services charge far less for the part of a request they have seen before. Ferrite only adds to the end of a conversation, so each request can reuse the one before it. On Claude plans it asks Anthropic to cache the system prompt and conversation for an hour after each use. On ChatGPT plans it sends a `session_id` made from the first message, which leads back to the same cache, also after `/resume` or a rewind.
+Services charge far less for the part of a request they have seen before. Ferrite only adds to the end of a conversation, so each request can reuse the one before it. On Claude plans it asks Anthropic to cache the system prompt and conversation for an hour after each use. On ChatGPT plans it sends a `session-id` made from the first message, which leads back to the same cache, also after `/resume` or a rewind.
 
 A handoff reuses the same tools, instructions and older messages, even passing test logs, and adds its directions at the end. GPT models and newer Claude models are kept from using tools for it. Ferrite never runs calls from a summary. After compaction, the new note starts a new message prefix.
 

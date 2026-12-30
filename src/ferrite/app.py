@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from enum import Enum, auto
+from math import ceil
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -211,8 +212,20 @@ class App:
         return effort, effort
 
     @property
-    def uses_plan(self) -> bool:
-        return self.chat.model is not None and self.chat.model.provider == Provider.CHATGPT
+    def plan(self) -> tuple[str, str] | None:
+        """What is left of the ChatGPT plan, in short and in full, if it is in use."""
+        if self.chat.model is None or self.chat.model.provider != Provider.CHATGPT:
+            return None
+        limits = self._backends.chatgpt.limits
+        if not limits:
+            return "ChatGPT plan", "Manage usage in ChatGPT"
+        rows = [
+            f"{limit.name}: {limit.left}% left"
+            + (f", resets in {short_wait(limit.resets_at)}" if limit.resets_at else "")
+            for limit in limits
+        ]
+        # The one to run out first.
+        return f"ChatGPT plan · {min(limit.left for limit in limits)}% left", "\n".join(rows)
 
     @property
     def jobs_label(self) -> str:
@@ -1118,6 +1131,15 @@ def short_age(seconds: float) -> str:
     if minutes < 60:
         return f"{minutes}m"
     return f"{minutes // 60}h" if minutes < 1440 else f"{minutes // 1440}d"
+
+
+def short_wait(until: float) -> str:
+    minutes = max(1, ceil((until - time.time()) / 60))
+    if minutes < 60:
+        return f"{minutes}m"
+    if minutes < 1440:
+        return f"{minutes // 60}h {minutes % 60}m"
+    return f"{minutes // 1440}d {minutes % 1440 // 60}h"
 
 
 def short_size(size: int) -> str:

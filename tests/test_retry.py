@@ -276,16 +276,18 @@ async def test_auto_retries_without_repeating_a_decision(serve: Serve, waits: li
 async def test_catalog_and_changed_account(
     serve: Serve, waits: list[float], monkeypatch: pytest.MonkeyPatch
 ):
-    backend = serve(lambda _: httpx.Response(503))
+    account = "one"
+
+    def reply(_: Json) -> httpx.Response:
+        nonlocal account
+        account = "two"
+        return httpx.Response(503)
+
+    backend = serve(reply)
     models = AsyncMock(side_effect=[retry.TransientError("offline"), [make_model()]])
     monkeypatch.setattr(backend.server, "models", models)
     assert (await backend.catalog()).models == [make_model()] and len(waits) == 1
-    scopes = iter(["one", "two"])
-
-    def scope(_: Auth) -> str:
-        return next(scopes)
-
-    monkeypatch.setattr(Auth, "cache_scope", scope)
+    monkeypatch.setattr(Auth, "cache_scope", lambda _: account)  # pyright: ignore
     token = AsyncMock(return_value="test-only")
     monkeypatch.setattr(Auth, "token", token)
     with pytest.raises(FerriteError, match="account changed"):

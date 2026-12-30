@@ -159,9 +159,7 @@ def test_reads_a_reply_with_two_summary_parts():
         (
             {
                 "type": "response.failed",
-                "response": {
-                    "error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "x"}
-                },
+                "response": {"error": {"code": "usage_limit_reached", "message": "x"}},
             },
             responses.USAGE_URL,
         ),

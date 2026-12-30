@@ -145,7 +145,7 @@ async def test_gpt_reuses_the_live_prefix_for_tools_prompts_and_compaction(
 
     def handle(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
-        sessions.append(request.headers.get("session_id"))
+        sessions.append(request.headers.get("session-id"))
         done: Json = {"type": "response.completed", "response": {}}
         return httpx.Response(
             200, text=events({"type": "response.output_text.delta", "delta": "note"}, done)

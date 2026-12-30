@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ferrite import store
 from ferrite.errors import FerriteError, SessionEndedError
@@ -25,12 +25,6 @@ from ferrite.models import Provider
 if TYPE_CHECKING:
     from ferrite.backends.http import LazyClient
 
-REGISTRATION_ID = "dynamic_agent_client"
-"""What a client that has no ID of its own registers with."""
-RESOURCE = "https://api.openai.com/v1"
-PLAN_SCOPE = "chatgpt.tokens.use.direct"
-SCOPES = f"openid profile email offline_access resource.invoke {PLAN_SCOPE}"
-CALLBACK_PATH = "/auth/callback"
 EARLY = 120
 """Renew tokens this many seconds before they expire."""
 _PATIENCE = 600
@@ -46,20 +40,25 @@ class Service:
     scopes: str
     callback: str
     client_id: str
+    localhost_port: int
+    fallback_port: int = 0
+    """If that one is taken. 0 is any."""
     revoke: str | None = None
-    localhost_port: int | None = None
 
 
 OPENAI = "https://auth.openai.com"
 CHATGPT = Service(
     Provider.CHATGPT,
     "ChatGPT",
-    f"{OPENAI}/api/accounts/authorize",
-    f"{OPENAI}/api/accounts/oauth/token",
-    SCOPES,
-    CALLBACK_PATH,
-    REGISTRATION_ID,
-    revoke=f"{OPENAI}/api/accounts/oauth/revoke",
+    f"{OPENAI}/oauth/authorize",
+    f"{OPENAI}/oauth/token",
+    "openid profile email offline_access",
+    "/auth/callback",
+    # Codex's own, as in other harnesses. Only its two ports are allowed.
+    "app_EMoamEEZ73f0CkXaXp7hrann",
+    localhost_port=1455,
+    fallback_port=1457,
+    revoke=f"{OPENAI}/oauth/revoke",
 )
 ANTHROPIC = Service(
     Provider.ANTHROPIC,
@@ -92,7 +91,7 @@ class Tokens(BaseModel):
 
 
 class Account(BaseModel):
-    """A registration outlives its session. Slots stay stable across switches."""
+    """Outlives its session. Slots stay stable across switches."""
 
     client_id: str
     subject: str
@@ -100,7 +99,7 @@ class Account(BaseModel):
     tokens: Tokens | None = None
     slot: int = 1
     organization: str | None = None
-    id_token: str | None = None
+    """For ChatGPT, the workspace whose plan is used."""
     scopes: list[str] = []
     login_id: str = ""
     """Scopes cached model metadata to a login, not a short-lived token."""
@@ -111,8 +110,6 @@ class Account(BaseModel):
 
 
 class Saved(BaseModel):
-    host_id: str | None = None
-    """Names this computer to OpenAI. Kept for good, also when signed out."""
     account: Account | None = None
     others: list[Account] = []
 
@@ -156,38 +153,44 @@ class _Organization(BaseModel):
 
 class _TokenResponse(BaseModel):
     access_token: str
-    refresh_token: str
-    expires_in: int
+    refresh_token: str | None = None
+    expires_in: int | None = None
     id_token: str | None = None
     scope: str = ""
     account: _User | None = None
     organization: _Organization | None = None
 
-    def tokens(self) -> Tokens:
-        return Tokens(
-            access=self.access_token,
-            refresh=self.refresh_token,
-            expires_at=int(time.time()) + self.expires_in,
+    def tokens(self, before: Tokens | None = None) -> Tokens:
+        """A refresh may leave out what stays the same."""
+        refresh = self.refresh_token or (before.refresh if before else None)
+        expires_at = (
+            int(time.time()) + self.expires_in
+            if self.expires_in is not None
+            else _claims(self.access_token).exp
         )
+        if not refresh or not expires_at:
+            raise FerriteError("the sign-in answer is incomplete")
+        return Tokens(access=self.access_token, refresh=refresh, expires_at=expires_at)
+
+
+class _Plan(BaseModel):
+    chatgpt_account_id: str | None = None
 
 
 class _Claims(BaseModel):
-    iss: str
-    aud: str | list[str]
-    exp: int
-    sub: str
-    nonce: str | None = None
+    sub: str = ""
+    exp: int | None = None
     email: str | None = None
+    plan: _Plan = Field(default=_Plan(), alias="https://api.openai.com/auth")
 
 
-class _Key(BaseModel):
-    kid: str
-    n: str = ""
-    e: str = ""
-
-
-class _Keys(BaseModel):
-    keys: list[_Key]
+def _claims(token: str) -> _Claims:
+    """What a token says. It came straight from the service over TLS, so its
+    signature has nothing to add."""
+    try:
+        return _Claims.model_validate_json(_decode(token.split(".")[1]))
+    except (ValueError, LookupError):
+        raise FerriteError("malformed identity") from None
 
 
 @dataclass(frozen=True)
@@ -210,6 +213,10 @@ class Auth:
         """The signed-in account."""
         account = self._read().account
         return account.email if account and account.tokens else None
+
+    def organization(self) -> str | None:
+        account = self._read().account
+        return account.organization if account else None
 
     def cache_scope(self) -> str | None:
         account = self._read().account
@@ -241,17 +248,14 @@ class Auth:
         service = self.service
         async with self._locked():
             saved = self._read()
-            if service.provider == Provider.CHATGPT and saved.host_id is None:
-                saved.host_id = f"urn:uuid:{uuid.uuid4()}"
-                store.write(self._path, saved)
             known = saved.get(slot) if slot is not None else saved.account
             if other:
                 known = None
 
-        state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+        state, verifier = (secrets.token_urlsafe(32) for _ in range(2))
         async with _Callbacks.listen(state, service) as callbacks:
             query = {
-                "client_id": known.client_id if known else service.client_id,
+                "client_id": service.client_id,
                 "response_type": "code",
                 "redirect_uri": callbacks.address,
                 "scope": service.scopes,
@@ -260,33 +264,26 @@ class Auth:
                 "code_challenge": _encode(sha256(verifier.encode()).digest()),
             }
             if service.provider == Provider.CHATGPT:
-                assert saved.host_id is not None
-                query.update(resource=RESOURCE, nonce=nonce, ext_agent_host_id=saved.host_id)
-                if known:
-                    query["login_hint"] = known.email
-                    if known.id_token:
-                        query["id_token_hint"] = known.id_token
-                else:
-                    query["agent_name_hint"] = "ferrite"
+                query.update(
+                    id_token_add_organizations="true",
+                    codex_cli_simplified_flow="true",
+                    originator="ferrite",
+                )
             else:
                 query["code"] = "true"
-            # Never put an ID token in terminal output, history or opener arguments.
+            # Keep the attempt's secrets out of terminal output, history and arguments.
             open_page(callbacks.launch(f"{service.authorize}?{urlencode(query)}"))
             async with callbacks.answer() as answer:
-                client_id = service.client_id
-                extra = {"state": state}
-                if service.provider == Provider.CHATGPT:
-                    client_id = _registered(answer, known)
-                    extra = {"resource": RESOURCE}
+                extra = {"state": state} if service.provider == Provider.ANTHROPIC else {}
                 response = await self._ask_for_tokens(
                     grant_type="authorization_code",
-                    client_id=client_id,
+                    client_id=service.client_id,
                     code=answer["code"],
                     code_verifier=verifier,
                     redirect_uri=callbacks.address,
                     **extra,
                 )
-                account = await self._identity(response, client_id, nonce)
+                account = self._identity(response)
                 account.login_id = uuid.uuid4().hex
                 if known and account.identity != known.identity:
                     command = "new" if service.provider == Provider.CHATGPT else "anthropic new"
@@ -300,19 +297,19 @@ class Auth:
                     store.write(self._path, saved)
         return SignedIn(account.email, first=known is None)
 
-    async def _identity(self, result: _TokenResponse, client_id: str, nonce: str) -> Account:
-        scopes = result.scope.split()
+    def _identity(self, result: _TokenResponse) -> Account:
+        client_id, scopes = self.service.client_id, result.scope.split()
         if self.service.provider == Provider.CHATGPT:
             if not result.id_token:
                 raise FerriteError("OpenAI sent no identity")
-            claims = await self.verify(result.id_token, client_id, nonce)
-            if PLAN_SCOPE not in scopes:
-                raise FerriteError("ferrite was not allowed to use your ChatGPT plan")
+            claims = _claims(result.id_token)
+            if not claims.sub or not claims.plan.chatgpt_account_id:
+                raise FerriteError("this account has no ChatGPT plan to use")
             return Account(
                 client_id=client_id,
                 subject=claims.sub,
+                organization=claims.plan.chatgpt_account_id,
                 email=claims.email or "ChatGPT",
-                id_token=result.id_token,
                 scopes=scopes,
                 tokens=result.tokens(),
             )
@@ -352,7 +349,6 @@ class Auth:
                     grant_type="refresh_token",
                     client_id=account.client_id,
                     refresh_token=tokens.refresh,
-                    **({"resource": RESOURCE} if self.service.provider == Provider.CHATGPT else {}),
                 )
             except SessionEndedError:
                 account.tokens = None
@@ -360,7 +356,7 @@ class Auth:
                 raise
             if response.scope:
                 account.scopes = response.scope.split()
-            account.tokens = response.tokens()
+            account.tokens = response.tokens(tokens)
             store.write(self._path, saved)
             return account.tokens.access
 
@@ -379,12 +375,11 @@ class Auth:
                     "client_id": account.client_id,
                 }
                 try:
-                    response = await self._http.post(self.service.revoke, data=form, timeout=10)
+                    response = await self._http.post(self.service.revoke, json=form, timeout=10)
                     confirmed = response.is_success
                 except httpx.TransportError:
                     pass
             account.tokens = None
-            account.id_token = None
             store.write(self._path, saved)
             return confirmed
 
@@ -429,60 +424,6 @@ class Auth:
         # Error descriptions can echo secrets or contain markup.
         raise FerriteError(f"{self.service.name} refused sign-in ({response.status_code})")
 
-    async def verify(self, token: str, client_id: str, nonce: str) -> _Claims:
-        """Checks that OpenAI issued `token` to `client_id` for this attempt."""
-        try:
-            signed, signature = token.rsplit(".", 1)
-            header, claims = (json.loads(_decode(part)) for part in signed.split("."))
-            claims = _Claims.model_validate(claims)
-            algorithm, key_id = header["alg"], header["kid"]
-        except (ValueError, LookupError, TypeError):
-            raise FerriteError("malformed identity") from None
-        if algorithm != "RS256":
-            raise FerriteError("unexpected identity signature")
-        await self._check_signature(signed, signature, key_id)
-        audience = [claims.aud] if isinstance(claims.aud, str) else claims.aud
-        if (
-            claims.iss != OPENAI
-            or client_id not in audience
-            or claims.exp <= time.time()
-            or claims.nonce != nonce
-        ):
-            raise FerriteError("the identity is not for this sign-in")
-        return claims
-
-    async def _check_signature(self, signed: str, signature: str, key_id: str) -> None:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
-        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
-        from cryptography.hazmat.primitives.hashes import SHA256
-
-        try:
-            response = await self._http.get(f"{OPENAI}/.well-known/jwks.json", timeout=30)
-            keys = _Keys.model_validate_json(response.content).keys
-        except (httpx.TransportError, ValidationError) as error:
-            raise FerriteError("could not get OpenAI's keys") from error
-        key = next((key for key in keys if key.kid == key_id), None)
-        if key is None:
-            raise FerriteError("identity signed with an unknown key")
-        try:
-            public = RSAPublicNumbers(_number(key.e), _number(key.n)).public_key()
-            public.verify(_decode(signature), signed.encode(), PKCS1v15(), SHA256())
-        except (InvalidSignature, ValueError):
-            raise FerriteError("the identity's signature is wrong") from None
-
-
-def _registered(answer: dict[str, str], known: Account | None) -> str:
-    """The client ID to go on with."""
-    client_id = answer.get("client_id")
-    if known:
-        if client_id not in (None, known.client_id):
-            raise FerriteError("OpenAI answered for a different registration")
-        return known.client_id
-    if client_id in (None, REGISTRATION_ID):
-        raise FerriteError("OpenAI did not finish registering ferrite")
-    return client_id
-
 
 class _Callbacks:
     """Serves the redirect address until the browser arrives with an answer to
@@ -503,36 +444,44 @@ class _Callbacks:
     async def listen(cls, state: str, service: Service) -> AsyncGenerator["_Callbacks"]:
         callbacks = cls(state, service.callback)
         async with AsyncExitStack() as listeners:
-            preferred = service.localhost_port
             try:
-                port = await callbacks._bind(listeners, preferred)
+                port = await callbacks._bind(listeners, service.localhost_port)
             except OSError as error:
-                if preferred is None or error.errno != errno.EADDRINUSE:
+                if error.errno != errno.EADDRINUSE:
                     raise
                 await listeners.aclose()
-                port = await callbacks._bind(listeners, 0)
-            host = "localhost" if preferred is not None else "127.0.0.1"
-            callbacks.address = f"http://{host}:{port}{service.callback}"
+                port = await callbacks._second(listeners, service)
+            callbacks.address = f"http://localhost:{port}{service.callback}"
             callbacks._origin = f"http://127.0.0.1:{port}"
             try:
                 yield callbacks
             finally:
                 callbacks._destination = ""
 
-    async def _bind(self, listeners: AsyncExitStack, localhost_port: int | None) -> int:
-        primary = await asyncio.start_server(self._serve, "127.0.0.1", localhost_port or 0)
+    async def _second(self, listeners: AsyncExitStack, service: Service) -> int:
+        try:
+            return await self._bind(listeners, service.fallback_port)
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            raise FerriteError(
+                f"ports {service.localhost_port} and {service.fallback_port} are in use; "
+                "finish or close any other sign-in first"
+            ) from None
+
+    async def _bind(self, listeners: AsyncExitStack, wanted: int) -> int:
+        primary = await asyncio.start_server(self._serve, "127.0.0.1", wanted)
         await listeners.enter_async_context(primary)
         port = primary.sockets[0].getsockname()[1]
-        if localhost_port is not None:
-            # Browsers may prefer ::1 for localhost. Never share the callback
-            # port with another process listening on the other address family.
-            try:
-                companion = await asyncio.start_server(self._serve, "::1", port)
-            except OSError as error:
-                if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
-                    raise
-            else:
-                await listeners.enter_async_context(companion)
+        # Browsers may prefer ::1 for localhost. Never share the callback
+        # port with another process listening on the other address family.
+        try:
+            companion = await asyncio.start_server(self._serve, "::1", port)
+        except OSError as error:
+            if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                raise
+        else:
+            await listeners.enter_async_context(companion)
         return port
 
     def launch(self, destination: str) -> str:
@@ -620,7 +569,3 @@ def _encode(data: bytes) -> str:
 
 def _decode(text: str) -> bytes:
     return urlsafe_b64decode(text + "=" * (-len(text) % 4))
-
-
-def _number(text: str) -> int:
-    return int.from_bytes(_decode(text))

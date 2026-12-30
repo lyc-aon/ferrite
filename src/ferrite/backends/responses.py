@@ -1,17 +1,22 @@
-"""The OpenAI Responses API, on the user's ChatGPT plan.
+"""The OpenAI Responses API, on the user's ChatGPT plan, where Codex uses it.
 
-https://developers.openai.com/siwc/token-sharing-open-source
+OpenAI welcomes other harnesses there, and wants them to say who they are.
+https://github.com/openai/codex/tree/main/codex-rs/codex-api
 """
 
+import asyncio
+import time
 from collections.abc import AsyncGenerator, Iterable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from ferrite import tools
+from ferrite import __version__, tools
 from ferrite.auth import Auth
 from ferrite.backends import cache
 from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check, transport_error
@@ -37,26 +42,62 @@ from ferrite.models import (
     UserText,
 )
 
+CHATGPT_URL = "https://chatgpt.com/backend-api"
 USAGE_URL = "https://chatgpt.com/settings/usage"
-"""Where users see and limit what ferrite uses of their plan."""
+"""Where users see what is left of their plan."""
+_CODEX_VERSION = "0.172.0"
+"""The Codex whose requests these are like. Models that need a newer one are
+not listed."""
 
 _EXPLANATIONS = {
-    "subscription_sharing_usage_limit_exceeded": (
-        "ChatGPT usage limit reached. It may be your plan's, or the one set for ferrite: "
-        + USAGE_URL
-    ),
-    "subscription_sharing_user_not_eligible": (
-        "this ChatGPT account or workspace does not allow using its plan in other apps"
-    ),
-    "subscription_sharing_usage_unavailable": (
-        "OpenAI could not check your ChatGPT plan just now; try again in a moment"
-    ),
-    "subscription_sharing_user_unavailable": (
-        "OpenAI could not check your ChatGPT plan just now; try again in a moment"
-    ),
-    "subscription_sharing_invalid_user": "OpenAI rejected the sign-in; run /login again",
+    "usage_limit_reached": f"ChatGPT usage limit reached. See when it resets: {USAGE_URL}",
+    "usage_not_included": "this ChatGPT plan does not include Codex, which ferrite uses",
 }
 """What to do about errors whose own message does not say."""
+
+
+@dataclass(frozen=True)
+class Limit:
+    """How much of the plan is used in one of its time windows."""
+
+    used: float
+    """In percent."""
+    minutes: int | None = None
+    """How long the window is."""
+    resets_at: int | None = None
+    """Unix seconds."""
+
+    @property
+    def left(self) -> int:
+        """In percent, never 0 while there is some."""
+        return 100 - int(min(self.used, 100))
+
+    @property
+    def name(self) -> str:
+        match self.minutes:
+            case None:
+                return "Limit"
+            case 10_080:
+                return "Weekly"
+            case minutes if minutes % 1440 == 0:
+                return f"{minutes // 1440}-day"
+            case minutes:
+                return f"{max(1, round(minutes / 60))}-hour"
+
+
+class _Window(BaseModel):
+    used_percent: float
+    limit_window_seconds: int | None = None
+    reset_at: int | None = None
+
+
+class _RateLimit(BaseModel):
+    primary_window: _Window | None = None
+    secondary_window: _Window | None = None
+
+
+class _Usage(BaseModel):
+    rate_limit: _RateLimit | None = None
 
 
 class _Level(BaseModel):
@@ -80,6 +121,16 @@ class Client:
         self._http = http
         self._base_url = base_url
         self.auth = auth
+        self._limits: tuple[str | None, tuple[Limit, ...]] = (None, ())
+        """And the account they are for."""
+
+    @property
+    def limits(self) -> tuple[Limit, ...]:
+        """What the service last said of the plan, without what has reset since."""
+        account, limits = self._limits
+        if not limits or account != self.auth.cache_scope():
+            return ()
+        return tuple(x for x in limits if x.resets_at is None or x.resets_at > time.time())
 
     def cache_path(self) -> Path | None:
         scope = self.auth.cache_scope()
@@ -89,8 +140,12 @@ class Client:
         """The account's models; none when signed out."""
         if self.auth.email() is None:
             return []
-        async with self._send("GET", "/models", timeout=MODELS_TIMEOUT) as response:
-            listed = _Models.model_validate_json(await response.aread())
+        limits = asyncio.create_task(self._ask_for_limits())
+        try:
+            listed = await self._list()
+            await limits
+        finally:
+            limits.cancel()
         return [
             Model(
                 provider=Provider.CHATGPT,
@@ -103,23 +158,71 @@ class Client:
             if entry.visibility == "list"
         ]
 
+    async def _list(self) -> _Models:
+        path = f"/codex/models?client_version={_CODEX_VERSION}"
+        async with self._send("GET", path, timeout=MODELS_TIMEOUT) as response:
+            return _Models.model_validate_json(await response.aread())
+
+    async def _ask_for_limits(self) -> None:
+        """Later, every reply brings them."""
+        account = self.auth.cache_scope()
+        # Only for show, so the models do not depend on it.
+        with suppress(FerriteError, ValidationError):
+            async with self._send("GET", "/wham/usage", timeout=MODELS_TIMEOUT) as response:
+                usage = _Usage.model_validate_json(await response.aread())
+            windows = usage.rate_limit or _RateLimit()
+            self._limits = (
+                account,
+                tuple(
+                    Limit(x.used_percent, (x.limit_window_seconds or 0) // 60 or None, x.reset_at)
+                    for x in (windows.primary_window, windows.secondary_window)
+                    if x
+                ),
+            )
+
+    def _note_limits(self, account: str | None, headers: httpx.Headers) -> None:
+        def number(name: str) -> float | None:
+            with suppress(KeyError, ValueError):
+                value = float(headers[name])
+                return value if isfinite(value) else None
+            return None
+
+        limits: list[Limit] = []
+        for window in ("primary", "secondary"):
+            name = f"x-codex-{window}-"
+            used = number(name + "used-percent")
+            minutes, reset = number(name + "window-minutes"), number(name + "reset-at")
+            # Unused windows can come as zeros.
+            if used is not None and (used or minutes):
+                limits.append(Limit(used, int(minutes or 0) or None, int(reset or 0) or None))
+        if limits:
+            self._limits = (account, tuple(limits))
+
     @asynccontextmanager
     async def reply(self, body: Json) -> AsyncGenerator[httpx.Response]:
-        async with self._send("POST", "/responses", json=body) as response:
+        async with self._send("POST", "/codex/responses", json=body) as response:
             yield response
 
     @asynccontextmanager
     async def _send(self, method: str, path: str, **options: Any) -> AsyncGenerator[httpx.Response]:
-        headers = {"authorization": f"Bearer {await self.auth.token()}"}
+        headers = {
+            "authorization": f"Bearer {await self.auth.token()}",
+            "originator": "ferrite",
+            "user-agent": f"ferrite/{__version__}",
+        }
+        if workspace := self.auth.organization():
+            headers["chatgpt-account-id"] = workspace
         if key := options.get("json", {}).get("prompt_cache_key"):
             # On a ChatGPT plan only this leads back to the machine with the
             # cache. The key in the body does not, whatever the API docs say.
-            headers["session_id"] = key
+            headers["session-id"] = key
+        account = self.auth.cache_scope()
         request = self._http.stream(method, self._base_url + path, headers=headers, **options)
         connected = False
         try:
             async with request as response:
                 connected = True
+                self._note_limits(account, response.headers)
                 await check(response, _EXPLANATIONS.get)
                 yield response
         except httpx.TransportError as error:

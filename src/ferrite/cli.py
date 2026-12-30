@@ -18,7 +18,6 @@ from ferrite.login import Menu, choices
 from ferrite.models import Answer, Event
 
 DEFAULT_URL = "http://127.0.0.1:30000"
-OPENAI_API = "https://api.openai.com/v1"
 
 DESCRIPTION = """\
 ferrite: chat with a model, in Tern or any other terminal
@@ -189,11 +188,11 @@ async def _run(options: argparse.Namespace) -> int:
 @asynccontextmanager
 async def _backends(url: str) -> AsyncGenerator[Backends]:
     async with aclosing(http.LazyClient()) as client:
-        auth = Auth(client, CHATGPT, store.path("chatgpt.json"))
+        auth = Auth(client, CHATGPT, store.path("codex.json"))
         claude = Auth(client, ANTHROPIC, store.path("anthropic.json"))
         yield Backends(
             server=anthropic.Client(client, url, os.environ.get("FERRITE_API_KEY")),
-            chatgpt=responses.Client(client, OPENAI_API, auth),
+            chatgpt=responses.Client(client, responses.CHATGPT_URL, auth),
             claude=anthropic.Subscription(client, claude),
         )
 

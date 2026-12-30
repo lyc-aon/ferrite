@@ -316,8 +316,9 @@ class Tui(textual.app.App[None]):
         _update(page.query_one("#model", Chip), Content(app.model_label))
         _update(page.query_one("#effort", Chip), Content(app.effort[0]))
         plan = page.query_one("#plan", Chip)
-        _update(plan, "Using ChatGPT plan")
-        plan.display = app.uses_plan
+        _update(plan, app.plan[0] if app.plan else "")
+        plan.tooltip = app.plan[1] if app.plan else None
+        plan.display = app.plan is not None
         jobs = page.query_one("#jobs", Chip)
         _update(jobs, app.jobs_label)
         jobs.display = bool(app.jobs_label)

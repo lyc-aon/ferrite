@@ -5,43 +5,35 @@ import json
 import time
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
-from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
-from cryptography.hazmat.primitives.hashes import SHA256
 
 from ferrite import store
-from ferrite.auth import (
-    CALLBACK_PATH,
-    CHATGPT,
-    EARLY,
-    OPENAI,
-    REGISTRATION_ID,
-    RESOURCE,
-    SCOPES,
-    Auth,
-    SignedIn,
-)
+from ferrite.auth import CHATGPT, EARLY, Auth, SignedIn
 from ferrite.auth import Saved as SavedSignIn
 from ferrite.errors import FerriteError
 from ferrite.models import Json
 
-ISSUER = OPENAI
-APPROVED = "code=c&client_id=oaiapp_1"
+APPROVED = "code=c"
+# Codex itself may be waiting for a sign-in on the real port.
+SERVICE = replace(CHATGPT, localhost_port=0)
 
 
 def encode(data: bytes) -> str:
     return urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def token(claims: Json) -> str:
+    return ".".join(encode(json.dumps(part).encode()) for part in ({"alg": "RS256"}, claims, {}))
+
+
 class OpenAi:
     def __init__(self) -> None:
-        self.key = generate_private_key(65537, 2048)
         self.asked: dict[str, str] = {}
         """What the browser was last sent to sign in with."""
         self.claims: Json = {}
@@ -49,19 +41,18 @@ class OpenAi:
         self.refusal: str | None = None
         """Answers refreshes with this error."""
         self.refreshes: list[str] = []
-        self.scope = SCOPES
+        self.short = False
+        """Refreshes only say what is new."""
         self._visits: set[asyncio.Task[None]] = set()
 
     async def answer(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/.well-known/jwks.json":
-            public = self.key.public_key().public_numbers()
-            n, e = (encode(part.to_bytes(256)) for part in (public.n, public.e))
-            return httpx.Response(200, json={"keys": [{"kid": "k", "n": n, "e": e}]})
-        form = dict(parse_qsl(request.content.decode()))
-        if request.url.path.endswith("/revoke"):
+        assert request.url.host == "auth.openai.com"
+        if request.url.path == "/oauth/revoke":
+            assert json.loads(request.content)["client_id"] == CHATGPT.client_id
             return httpx.Response(200, json={})
-        assert form["client_id"] == "oaiapp_1"
-        assert form["resource"] == RESOURCE
+        assert request.url.path == "/oauth/token"
+        form = dict(parse_qsl(request.content.decode()))
+        assert form["client_id"] == CHATGPT.client_id
         answer: Json = {
             "access_token": "access",
             "refresh_token": "refresh-1",
@@ -72,6 +63,9 @@ class OpenAi:
             if self.refusal:
                 return httpx.Response(400, json={"error": {"code": self.refusal, "message": "no"}})
             self.refreshes.append(form["refresh_token"])
+            if self.short:
+                exp = int(time.time()) + 900
+                return httpx.Response(200, json={"access_token": token({"exp": exp})})
             return httpx.Response(
                 200, json=answer | {"access_token": "renewed", "refresh_token": "refresh-2"}
             )
@@ -79,22 +73,11 @@ class OpenAi:
         assert self.asked["code_challenge"] == challenge
         assert self.asked["redirect_uri"] == form["redirect_uri"]
         claims = {
-            "iss": ISSUER,
-            "aud": ["oaiapp_1"],
-            "exp": int(time.time()) + 60,
-            "nonce": self.asked["nonce"],
             "sub": "user",
             "email": "me@example.com",
+            "https://api.openai.com/auth": {"chatgpt_account_id": "workspace"},
         }
-        return httpx.Response(
-            200,
-            json=answer | {"id_token": self.sign(claims | self.claims), "scope": self.scope},
-        )
-
-    def sign(self, claims: Json) -> str:
-        header = {"alg": "RS256", "kid": "k"}
-        signed = ".".join(encode(json.dumps(part).encode()) for part in (header, claims))
-        return f"{signed}.{encode(self.key.sign(signed.encode(), PKCS1v15(), SHA256()))}"
+        return httpx.Response(200, json=answer | {"id_token": token(claims | self.claims)})
 
     async def sign_in(self, auth: Auth, answer: str, *, other: bool = False) -> SignedIn:
         """Signs in, with `answer` as the query the browser returns with."""
@@ -105,12 +88,12 @@ class OpenAi:
                 assert launch.status_code == 302
                 assert "no-store" in launch.headers["cache-control"]
                 self.asked = dict(parse_qsl(urlsplit(launch.headers["location"]).query))
-                origin = self.asked["redirect_uri"].removesuffix(CALLBACK_PATH)
+                origin = self.asked["redirect_uri"].removesuffix(CHATGPT.callback)
                 # Neither of these may count as the answer.
-                for stray in ("/favicon.ico", f"{CALLBACK_PATH}?state=forged&code=c"):
+                for stray in ("/favicon.ico", f"{CHATGPT.callback}?state=forged&code=c"):
                     assert (await browser.get(origin + stray)).status_code == 404
                 state = self.asked["state"]
-                page = await browser.get(f"{origin}{CALLBACK_PATH}?state={state}&{answer}")
+                page = await browser.get(f"{origin}{CHATGPT.callback}?state={state}&{answer}")
                 assert "ferrite" in page.text
 
         def open_page(url: str) -> None:
@@ -138,7 +121,7 @@ def path(tmp_path: Path) -> Path:
 @pytest.fixture
 async def auth(openai: OpenAi, path: Path) -> AsyncIterator[Auth]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(openai.answer)) as http:
-        yield Auth(http, CHATGPT, path)
+        yield Auth(http, SERVICE, path)
 
 
 def expire(path: Path) -> None:
@@ -152,8 +135,10 @@ async def test_signs_in_refreshes_once_and_signs_out(openai: OpenAi, auth: Auth,
     assert (await openai.sign_in(auth, APPROVED)).first
     assert auth.email() == "me@example.com"
     assert await auth.token() == "access"
-    assert openai.asked["client_id"] == REGISTRATION_ID
-    host = openai.asked["ext_agent_host_id"]
+    assert auth.organization() == "workspace"
+    assert openai.asked["client_id"] == CHATGPT.client_id
+    assert openai.asked["originator"] == "ferrite"
+    assert openai.asked["redirect_uri"].startswith("http://localhost:")
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
 
@@ -171,22 +156,33 @@ async def test_signs_in_refreshes_once_and_signs_out(openai: OpenAi, auth: Auth,
     with pytest.raises(FerriteError, match="/login"):
         await auth.token()
 
-    # Signing in again reuses the registration.
-    assert not (await openai.sign_in(auth, "code=c")).first
-    assert openai.asked["client_id"] == "oaiapp_1"
-    assert openai.asked["ext_agent_host_id"] == host
-    assert "id_token_hint" not in openai.asked
+    assert not (await openai.sign_in(auth, APPROVED)).first
 
 
-async def test_reauthorization_skips_the_account_prompt(openai: OpenAi, auth: Auth, path: Path):
+async def test_a_refresh_can_leave_out_what_stays(openai: OpenAi, auth: Auth, path: Path):
     await openai.sign_in(auth, APPROVED)
-    account = store.read(path, SavedSignIn).account
-    assert account and account.id_token
-    await openai.sign_in(auth, "code=c")
-    assert openai.asked["id_token_hint"] == account.id_token
-    assert openai.asked["login_hint"] == account.email
-    assert openai.asked["client_id"] == account.client_id
-    assert "agent_name_hint" not in openai.asked
+    openai.short = True
+    for _ in range(2):
+        expire(path)
+        await auth.token()
+        _, tokens = store.read(path, SavedSignIn).signed_in()
+        assert 800 < tokens.expires_at - time.time() <= 900
+    assert openai.refreshes == ["refresh-1", "refresh-1"]
+
+
+async def test_only_the_two_ports_of_codex_will_do(path: Path):
+    def close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.close()
+
+    async with (
+        await asyncio.start_server(close, "127.0.0.1", 0) as one,
+        await asyncio.start_server(close, "127.0.0.1", 0) as two,
+        httpx.AsyncClient() as http,
+    ):
+        ports = [server.sockets[0].getsockname()[1] for server in (one, two)]
+        service = replace(CHATGPT, localhost_port=ports[0], fallback_port=ports[1])
+        with pytest.raises(FerriteError, match="are in use"):
+            await Auth(http, service, path).sign_in(lambda _: pytest.fail("no way back"))
 
 
 async def test_only_a_refused_refresh_ends_the_session(openai: OpenAi, auth: Auth, path: Path):
@@ -206,11 +202,9 @@ async def test_only_a_refused_refresh_ends_the_session(openai: OpenAi, auth: Aut
     ("answer", "claims", "error"),
     [
         ("error=access_denied", {}, "declined"),
-        ("code=c", {}, "registering"),
-        (APPROVED, {"nonce": "old"}, "not for this sign-in"),
-        (APPROVED, {"aud": "other"}, "not for this sign-in"),
-        (APPROVED, {"iss": "other"}, "not for this sign-in"),
-        (APPROVED, {"exp": 1}, "not for this sign-in"),
+        ("other=1", {}, "no sign-in code"),
+        (APPROVED, {"sub": ""}, "no ChatGPT plan"),
+        (APPROVED, {"https://api.openai.com/auth": {}}, "no ChatGPT plan"),
     ],
 )
 async def test_rejects_bad_answers(
@@ -222,27 +216,10 @@ async def test_rejects_bad_answers(
     assert auth.email() is None
 
 
-async def test_needs_the_plan(openai: OpenAi, auth: Auth):
-    openai.scope = "openid email"
-    with pytest.raises(FerriteError, match="not allowed"):
-        await openai.sign_in(auth, APPROVED)
-
-
-async def test_rejects_forged_identities(openai: OpenAi, auth: Auth):
-    claims = {"iss": ISSUER, "aud": "a", "exp": time.time() // 1 + 60, "nonce": "n", "sub": "s"}
-    good = openai.sign(claims)
-    assert (await auth.verify(good, "a", "n")).sub == "s"
-    forged = openai.sign(claims | {"sub": "someone else"})
-    mixed = forged.rpartition(".")[0] + "." + good.rpartition(".")[2]
-    with pytest.raises(FerriteError, match="signature"):
-        await auth.verify(mixed, "a", "n")
-    with pytest.raises(FerriteError, match="malformed"):
-        await auth.verify("nonsense", "a", "n")
-
-
 async def test_a_second_account_does_not_slip_in_as_the_first(openai: OpenAi, auth: Auth):
     await openai.sign_in(auth, APPROVED)
-    openai.claims = {"sub": "other"}
+    # The same person can have several workspaces, each with its own plan.
+    openai.claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "other"}}
     with pytest.raises(FerriteError, match="/login new"):
         await openai.sign_in(auth, APPROVED)
     assert (await openai.sign_in(auth, APPROVED, other=True)).first

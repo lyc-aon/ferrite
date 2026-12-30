@@ -539,12 +539,6 @@ class Window:
             title="How hard to think  ⇧⇥",
             on_click=lambda _: app.chat.cycle_effort(),
         )
-        plan = ui.text(
-            [span("Using ChatGPT plan", "muted")],
-            key="plan",
-            title="Manage usage in ChatGPT",
-            href=USAGE_URL,
-        )
         if app.is_busy:
             submit = ui.text(
                 "Stop",
@@ -573,7 +567,9 @@ class Window:
             else None,
             model,
             effort,
-            plan if app.uses_plan else None,
+            ui.text([span(plan[0], "muted")], key="plan", title=plan[1], href=USAGE_URL)
+            if (plan := app.plan)
+            else None,
             ui.text(
                 [span(app.jobs_label, "muted")],
                 key="jobs",

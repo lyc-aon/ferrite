@@ -35,7 +35,7 @@ def account(slot: int) -> Account:
 
 async def test_switching_between_workspaces_with_the_same_email(config: Path):
     path = config / "chatgpt.json"
-    store.write(path, Saved(account=account(1), others=[account(2)], host_id="host"))
+    store.write(path, Saved(account=account(1), others=[account(2)]))
     async with httpx.AsyncClient() as http:
         auth = Auth(http, CHATGPT, path)
         picker = choices([auth], "login", [])
@@ -44,7 +44,6 @@ async def test_switching_between_workspaces_with_the_same_email(config: Path):
         assert "Active" in picker.options[0].detail
         await picker.options[1].run(lambda _: pytest.fail("should not need a browser"))
         assert await auth.token() == "access-2"
-        assert store.read(path, Saved).host_id == "host"
         await auth.select(1)
         assert await auth.token() == "access-1"
 
