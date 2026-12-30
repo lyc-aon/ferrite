@@ -4,7 +4,7 @@ import asyncio
 import io
 import json
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ValidationError
 
-from ferrite import attachments, edits, shell, todo, web
+from ferrite import attachments, edits, questions, shell, todo, web
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
@@ -239,6 +239,63 @@ ALL = (
             "required": ["op"],
         },
     ),
+    Tool(
+        name="ask",
+        description=(
+            "Asks the user questions in a form, and waits for the answers. Only for a choice "
+            "that is theirs to make and changes what you do. What you can find out from code, "
+            "files or the web, find out. If several ways are fine, take the usual one and say "
+            "so. Put all you need to know now in one call: a few short questions with 2 to 5 "
+            "options each. Options are short labels; what speaks for or against one goes in its "
+            "description. Each option has to be a full answer by itself. The user can always type "
+            "an answer instead, so add no option for that: neither `Other` nor `I will write it`. "
+            "If you need words from the user, such as a name or an exact text, leave out "
+            "`options`, and they type it. Never ask for passwords or keys."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string"},
+                            "options": {
+                                "type": "array",
+                                "description": "2 to 5 full answers; left out, the user types one",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string"},
+                                        "preview": {
+                                            "type": "string",
+                                            "description": (
+                                                "Markdown to show with it, such as some code; "
+                                                "rarely needed"
+                                            ),
+                                        },
+                                        "recommended": {
+                                            "type": "boolean",
+                                            "description": "The one you would take, if any",
+                                        },
+                                    },
+                                    "required": ["label"],
+                                },
+                            },
+                            "multi": {
+                                "type": "boolean",
+                                "description": "Several options can be taken; false if left out",
+                            },
+                        },
+                        "required": ["question"],
+                    },
+                }
+            },
+            "required": ["questions"],
+        },
+    ),
 )
 
 
@@ -293,6 +350,10 @@ class Result:
     files: tuple[Attachment, ...] = ()
     full_read: str | None = None
     todo: todo.List | None = None
+    answers: tuple[questions.Answer, ...] = ()
+
+
+type Asker = Callable[[list[questions.Question]], Awaitable[list[questions.Answer]]]
 
 
 async def run(
@@ -306,6 +367,7 @@ async def run(
     mcp: Hub | None = None,
     history: Sequence["Turn"] = (),
     todos: Callable[[], todo.List] = lambda: (),
+    ask: Asker | None = None,
 ) -> AsyncGenerator[tuple[int, Output]]:
     """Yield results as they finish, indexed by the model's original call order.
     Only consecutive reads and searches may overlap. `on_output` hears what a
@@ -333,6 +395,7 @@ async def run(
                     policy,
                     history,
                     todos,
+                    ask,
                     lambda text: on_output(index, text),
                 )
         except (FerriteError, OSError) as error:
@@ -346,6 +409,7 @@ async def run(
             files=result.files,
             full_read=result.full_read,
             todo=result.todo,
+            answers=result.answers,
         )
 
     reads: set[asyncio.Task[tuple[int, Output]]] = set()
@@ -410,6 +474,7 @@ async def _run(
     policy: Settings,
     history: Sequence["Turn"],
     todos: Callable[[], todo.List],
+    ask: Asker | None,
     on_output: Callable[[str], object],
 ) -> Result:
     match call.name:
@@ -480,6 +545,15 @@ async def _run(
             stages = todo.apply(todos(), change)
             changed = None if change.op == "view" else stages
             return Result(todo.written(stages), todo.progress(stages), todo=changed)
+        case "ask":
+            asked = _arguments(call, questions.Ask).questions
+            if ask is None:
+                raise FerriteError(
+                    "nobody is there to answer. Take the option you would recommend and say which, "
+                    "or end with your question if you cannot go on without an answer"
+                )
+            answers = await ask(asked)
+            return Result(questions.written(answers), answers=tuple(answers))
         case name:
             raise FerriteError(f"there is no tool called {name}")
 
@@ -514,6 +588,7 @@ _TITLES = {
     "python": ("Python", "code"),
     "job": ("Job", "id"),
     "todo": ("To-do", "op"),
+    "ask": ("Ask", "questions"),
 }
 """What the user sees of a call: a verb, and the argument it is about."""
 
@@ -536,8 +611,19 @@ def describe(call: Call) -> tuple[str, str]:
         target = _gist(target)
     if call.name == "todo":
         return title, _todo_gist(call)
+    if call.name == "ask":
+        return title, _first_question(call)
     # Shown as written if it is not what it should be.
     return title, target if isinstance(target, str) else call.arguments
+
+
+def _first_question(call: Call) -> str:
+    try:
+        asked = questions.Ask.model_validate_json(call.arguments).questions
+    except ValidationError:
+        return ""
+    more = f" and {len(asked) - 1} more" if len(asked) > 1 else ""
+    return " ".join(asked[0].question.split()) + more
 
 
 NEW_LIST = "new list"

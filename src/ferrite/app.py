@@ -24,6 +24,7 @@ from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu, Operation, choices
 from ferrite.models import Answer, Effort, Event, Json, Model, Provider, Thinking
 from ferrite.preferences import Panel, Row
+from ferrite.questions import Form
 from ferrite.usage import Usage, resets
 
 SETTINGS = "settings.json"
@@ -135,6 +136,7 @@ class App:
             on_problem=self._tell,
             on_job_end=self._job_ended,
             on_mcp_change=lambda: self.view.changed(),
+            attended=True,
         )
         self.view: View
         self._backends = backends
@@ -232,6 +234,13 @@ class App:
         )
 
     @property
+    def hint(self) -> str:
+        """What the empty message field says."""
+        if self.form:
+            return "Type an answer of your own, or pick one with ↑↓ and Enter"
+        return "Enter to steer · Ctrl+Enter to follow up" if self.is_busy else "Message"
+
+    @property
     def jobs_label(self) -> str:
         """How many commands run in the background."""
         count = len(self.agent.jobs.running)
@@ -249,6 +258,50 @@ class App:
         if self.agent.compacting and isinstance(waiting, Prompt):
             return waiting
         return None
+
+    # Questions from the model
+
+    @property
+    def form(self) -> Form | None:
+        return self.agent.form
+
+    def answer(self, text: str) -> bool:
+        """What the user wrote answers the open question; nothing takes the marked
+        option. Returns whether there was a question."""
+        form = self.form
+        if form is None or self.preparing:
+            return False
+        if self.attachments:
+            # Files only go with a message, which is sent right after the answers.
+            form.current.own = "See my next message."
+            form.submit()
+            return False
+        if text.strip():
+            form.write(text)
+        else:
+            form.enter()
+        self.view.changed()
+        return True
+
+    def form_key(self, key: str) -> bool:
+        """Moves around the form while the message field is empty. Returns whether
+        the key was for that."""
+        form = self.form
+        if form is None or self.view.draft:
+            return False
+        match key:
+            case "up" | "down":
+                form.move(1 if key == "down" else -1)
+            case "tab" | "right":
+                form.switch(1)
+            case "shift+tab" | "left":
+                form.switch(-1)
+            case "space":
+                form.choose(form.current.marked)
+            case _:
+                return False
+        self.view.changed()
+        return True
 
     # Messages and commands
 

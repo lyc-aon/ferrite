@@ -14,6 +14,7 @@ from ferrite.jobs import Jobs
 from ferrite.mcp_client import Hub
 from ferrite.models import Event, Output, Provider, Tool, UserText
 from ferrite.python import Python
+from ferrite.questions import Answer, Form, Question
 
 _CHANGES = {"edit", "write", "bash", "python"}
 _LEFT = "left on the to-do list"
@@ -54,6 +55,7 @@ class Agent:
         on_problem: Callable[[str], object] = _ignore,
         on_job_end: Callable[[], object] = lambda: None,
         on_mcp_change: Callable[[], object] = lambda: None,
+        attended: bool = False,
     ) -> None:
         self.chat = chat
         self.jobs = Jobs(on_job_end)
@@ -65,6 +67,10 @@ class Agent:
         """In submission order, so the last one is always the one to edit."""
         self.compacting = False
         self.retrying: str | None = None
+        self.form: Form | None = None
+        """Questions the model waits for the user to answer."""
+        self._attended = attended
+        """Someone is there who can answer them."""
         self._backends = backends
         self._on_event = on_event
         """Hears of every event of a reply, and with `None` of other changes."""
@@ -289,6 +295,7 @@ class Agent:
             mcp=self.mcp,
             history=self.chat.turns[:until],
             todos=lambda: self.chat.todo,
+            ask=self._ask if self._attended else None,
         )
         async with aclosing(running):
             async for index, output in running:
@@ -301,6 +308,15 @@ class Agent:
                 self._nudge(calls[index].name, output)
                 self.chat.called(index, output)
                 self._on_event(None)
+
+    async def _ask(self, questions: list[Question]) -> list[Answer]:
+        self.form = Form(questions)
+        self._on_event(None)
+        try:
+            return await self.form.answers()
+        finally:
+            self.form = None
+            self._on_event(None)
 
     def _nudge(self, name: str, output: Output) -> None:
         """Reminds the model of its to-do list when it has done a lot without it."""

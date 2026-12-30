@@ -14,6 +14,7 @@ from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
 from ferrite.preferences import Settings
 from ferrite.tern import charts
+from ferrite.tern.ask import replies
 from ferrite.tern.todo import checklist
 
 
@@ -203,6 +204,12 @@ def _turn(
         _call(f"call{index}-{number}", call, pictures, stopped=stopped, expand=settings.expand)
         for number, call in enumerate(turn.calls)
     ]
+    # Not in the call, as Tern folds those away with the rest of the work.
+    nodes += [
+        replies(call.output.answers, f"answers{index}-{number}")
+        for number, call in enumerate(turn.calls)
+        if call.output and call.output.answers
+    ]
     if ending and turn.calls:
         nodes.append(reply(f"ended{index}", ending))
     return nodes
@@ -253,6 +260,7 @@ def _call(
         "python": ("text", "execute"),
         "job": ("text", "execute"),
         "todo": ("text", "read"),
+        "ask": ("text", "read"),
     }
     kind, access = kinds.get(call.name, ("text", "execute"))
     done = call.output

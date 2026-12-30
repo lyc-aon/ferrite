@@ -25,6 +25,7 @@ from ferrite.keys import KeyService
 from ferrite.login import Choice, Menu
 from ferrite.preferences import Panel
 from ferrite.rewind import Message
+from ferrite.tern.ask import card
 from ferrite.tern.chats import Chats
 from ferrite.tern.composer import Composer, chord
 from ferrite.tern.key import KeyWindow
@@ -235,9 +236,14 @@ class Window:
         if self._completions.key(chord(key)):
             return True
         match chord(key):
+            case name if app.form_key(name):
+                pass
             case "tab" | "right" if app.suggestion:
                 # Into the composer, to be sent or changed.
                 composer.insert(app.suggestion)
+            case "enter" if app.answer(composer.text):
+                if composer.text:
+                    composer.take()
             case "enter" if not composer.text and not app.attachments:
                 app.steer_now()
             case "enter":
@@ -303,6 +309,8 @@ class Window:
             self._composer.caret = len(text)
             if self._completions.key("enter"):
                 return
+        if self._app.answer(text):
+            return
         if not text and not self._app.attachments:
             self._app.steer_now()
             return
@@ -492,8 +500,9 @@ class Window:
             )
         if app.agent.queued:
             above.append(_queue(app))
-        stages = app.chat.shown_todo
-        if app.is_busy or stages:
+        stages, form = app.chat.shown_todo, app.form
+        busy = app.is_busy and not form
+        if busy or stages:
             key = (
                 f"compacting{len(app.chat.compactions)}"
                 if app.agent.compacting
@@ -501,7 +510,7 @@ class Window:
             )
             above.append(
                 ui.row(
-                    _working(key, app.agent.working_label) if app.is_busy else None,
+                    _working(key, app.agent.working_label) if busy else None,
                     checklist(stages, hud=True) if stages else None,
                     key="activity",
                     role="omp.hud.activity",
@@ -509,6 +518,8 @@ class Window:
                     gap="sm",
                 )
             )
+        if form:
+            above.append(card(form, "dock.stack", app.interrupt))
         if app.notice:
             above.append(ui.md(app.notice, key="notice"))
         if app.preparing:
@@ -524,7 +535,7 @@ class Window:
             self._composer.text,
             key="editor",
             cursor=self._composer.cursor,
-            placeholder="Enter to steer · Ctrl+Enter to follow up" if app.is_busy else "Message",
+            placeholder=app.hint,
             ghost=f"{app.suggestion}  ⇥" if app.suggestion else "",
             max_lines=12,
             sendable=not app.preparing,

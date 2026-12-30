@@ -27,8 +27,7 @@ class Settings(BaseModel):
     def allows(self, name: str) -> bool:
         if name == "search" and not self.web:
             return False
-        # A to-do list changes nothing but itself.
-        harmless = ("read", "search", "todo")
+        harmless = ("read", "search", "todo", "ask")
         return self.access == "Full" or (self.access == "Read only" and name in harmless)
 
 

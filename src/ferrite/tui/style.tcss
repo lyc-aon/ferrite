@@ -104,6 +104,23 @@ Markdown MarkdownHeader, Markdown MarkdownFence, Markdown MarkdownTable {
     text-overflow: ellipsis;
 }
 
+#ask {
+    display: none;
+    height: auto;
+    max-height: 60vh;
+    border: round $secondary;
+    padding: 0 1;
+    margin: 0 1 1 1;
+}
+
+#ask _Row {
+    height: auto;
+}
+
+#ask _Row:hover {
+    background: $foreground 10%;
+}
+
 #status {
     height: 1;
     padding: 0 2;

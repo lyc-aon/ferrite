@@ -8,6 +8,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer
 
 from ferrite.attachments import Attachment
+from ferrite.questions import Answer as Reply
 from ferrite.todo import Stage
 
 type Json = dict[str, Any]
@@ -135,6 +136,8 @@ class Output(BaseModel, defer_build=True):
     """The path if this is just the complete text of a local file."""
     todo: tuple[Stage, ...] | None = None
     """All of the to-do list, if the call changed it."""
+    answers: tuple[Reply, ...] = ()
+    """What the user said to questions."""
 
 
 class Call(BaseModel, defer_build=True):

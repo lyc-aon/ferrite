@@ -19,6 +19,7 @@ from ferrite import tools
 from ferrite.app import App, tokens
 from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
 from ferrite.models import Call
+from ferrite.tui.ask import replies
 from ferrite.tui.attachments import preview
 from ferrite.tui.todo import full
 
@@ -296,6 +297,8 @@ class CallView(Fold):
         done = self.call.output
         if done and done.todo is not None:
             return full(done.todo) if self._open else None
+        if done and done.answers:
+            return replies(done.answers)
         if done and done.diff:
             return _diff(done.diff, None if self._open else self.content_size.width - 4)
         code = tools.code(self.call)

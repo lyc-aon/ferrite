@@ -29,6 +29,7 @@ from ferrite.models import Model
 from ferrite.naming import without_icon
 from ferrite.preferences import Panel, Row
 from ferrite.rewind import Message
+from ferrite.tui.ask import AskCard
 from ferrite.tui.attachments import Tile
 from ferrite.tui.composer import Composer
 from ferrite.tui.dialogs import (
@@ -87,6 +88,7 @@ class Tui(textual.app.App[None]):
             with Vertical(id="dock"):
                 yield Static(id="queue")
                 yield Static(id="todo")
+                yield AskCard(self.changed)
                 yield Static(id="status")
                 yield Markdown(id="notice", open_links=False)
                 yield Static(id="completions")
@@ -198,6 +200,10 @@ class Tui(textual.app.App[None]):
 
     @on(Composer.Sent)
     def _send(self) -> None:
+        if self._core.answer(self.draft):
+            if self.draft:
+                self._composer.take()
+            return
         if not self.draft and not self._core.attachments:
             self._core.steer_now()
             return
@@ -311,6 +317,7 @@ class Tui(textual.app.App[None]):
         listed.display = bool(stages)
         if stages:
             _update(listed, brief(stages))
+        await page.query_one(AskCard).show(app.form)
         if app.notice != self._notice:
             self._notice = app.notice
             notice = page.query_one("#notice", Markdown)
@@ -389,7 +396,7 @@ class Tui(textual.app.App[None]):
     def _show_status(self, line: Static) -> None:
         """What is going on, and for how long."""
         app = self._core
-        if not app.is_busy:
+        if not app.is_busy or app.form:
             self._working = None
             _update(line, "", layout=False)
             return
