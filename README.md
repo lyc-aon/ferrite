@@ -92,7 +92,7 @@ Services charge far less for the part of a request they have seen before. Ferrit
 
 A handoff reuses the same tools, instructions and older messages, even passing test logs, and adds its directions at the end. GPT models and newer Claude models are kept from using tools for it. Ferrite never runs calls from a summary. After compaction, the new note starts a new message prefix.
 
-Cache hits depend on the provider, prompt size, timing and an exact prefix match. Changing models, tools, instructions or effort can cause a miss. When pictures and documents from tools exceed 16 MiB (64 MiB on Claude models with a 1M context), Ferrite leaves out the oldest, about a quarter of that at a time, so that not every new one costs a miss. Ferrite doesn't request cache writes for suggestions, effort ratings or the separate text pieces of an oversized chat.
+Cache hits depend on the provider, prompt size, timing and an exact prefix match. Changing models, tools or instructions can cause a miss. So can another effort, except on newer Claude models: there Ferrite adds the change after your next message and leaves the rest as it was, so it does not affect a task already running. When pictures and documents from tools exceed 16 MiB (64 MiB on Claude models with a 1M context), Ferrite leaves out the oldest, about a quarter of that at a time, so that not every new one costs a miss. Ferrite doesn't request cache writes for suggestions, effort ratings or the separate text pieces of an oversized chat.
 
 ### Startup
 

@@ -122,6 +122,8 @@ class Call(BaseModel, defer_build=True):
 class UserText:
     text: str
     attachments: tuple[Attachment, ...] = ()
+    effort: Effort | None = None
+    """Set where the effort changes, for models that take this in between."""
 
 
 @dataclass(frozen=True)

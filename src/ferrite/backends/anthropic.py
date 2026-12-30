@@ -158,11 +158,11 @@ class Subscription(Client):
 
     async def _request_headers(self, body: Json | None) -> dict[str, str]:
         betas: list[str] = list(_CLAUDE_BETAS)
-        if body and body.get("messages") and (last := body["messages"][-1])["role"] == "system":
-            if body["tools"]:
-                betas.append("inline-tools-2026-09-15")
-            if "output_config" in last:
-                betas.append("mid-conversation-output-config-2026-07-01")
+        notes = [m for m in (body or {}).get("messages", ()) if m["role"] == "system"]
+        if any(block["type"] == "tool_removal" for note in notes for block in note["content"]):
+            betas.append("inline-tools-2026-09-15")
+        if any("output_config" in note for note in notes):
+            betas.append("mid-conversation-output-config-2026-07-01")
         return {
             **self._headers,
             "anthropic-beta": ",".join(betas),
@@ -312,6 +312,21 @@ _INLINE_EFFORT = {
 _INLINE = _INLINE_EFFORT | {"claude-opus-4-8", "claude-fable-5", "claude-mythos-5"}
 
 
+def takes_effort_notes(model: str) -> bool:
+    """Whether the effort can change with a note in the conversation. A change
+    of the one for the whole request loses all that is cached of the messages."""
+    return model in _INLINE_EFFORT
+
+
+def _effort_note(effort: Effort) -> Json:
+    return {"role": "system", "content": [], "output_config": {"effort": effort}}
+
+
+def with_effort_note(body: Json, effort: Effort) -> Json:
+    """The same request, with another effort from its last message on."""
+    return body | {"messages": [*body["messages"], _effort_note(effort)]}
+
+
 def handoff(request: Request, end: str, instructions: str, effort: Effort) -> Json:
     """Branch from the live cache, not from a new system prompt. Changing even
     tool_choice or the top-level effort can invalidate every cached message."""
@@ -338,7 +353,11 @@ def handoff(request: Request, end: str, instructions: str, effort: Effort) -> Js
     ]
     blocks.append({"type": "text", "text": instructions})
     directive: Json = {"role": "system", "content": blocks}
-    if request.model in _INLINE_EFFORT and effort not in (request.effort, Effort.OFF):
+    levels = (m["output_config"]["effort"] for m in reversed(history) if "output_config" in m)
+    if request.model in _INLINE_EFFORT and effort not in (
+        next(levels, request.effort),
+        Effort.OFF,
+    ):
         directive["output_config"] = {"effort": effort}
     history.append(directive)
     return payload
@@ -357,6 +376,8 @@ def messages(items: Iterable[Item], *, subscription: bool = False) -> list[Json]
                     content += _blocks(file.parts(documents=subscription))
                 if text:
                     content.append({"type": "text", "text": text})
+                if item.effort:
+                    messages.append(_effort_note(item.effort))
                 continue
             case AssistantText(text):
                 role, block = "assistant", {"type": "text", "text": text}

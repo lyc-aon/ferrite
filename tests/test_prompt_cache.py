@@ -1,6 +1,7 @@
 """Verify the request prefixes on the wire, not a simulated cache hit count."""
 
 import json
+from itertools import pairwise
 from unittest.mock import AsyncMock
 
 import httpx
@@ -198,3 +199,111 @@ async def test_gpt_reuses_the_live_prefix_for_tools_prompts_and_compaction(
     assert after["prompt_cache_key"] == original["prompt_cache_key"]
     assert after["input"][0] == before[0]
     assert "unseen" in str(after) and "encrypted_content" not in str(after["input"])
+
+
+def opus(**options: object) -> Chat:
+    efforts = (Effort.LOW, Effort.MEDIUM, Effort.HIGH, Effort.MAX)
+    model = make_model("claude-opus-5-6", provider=Provider.ANTHROPIC, efforts=efforts)
+    return Chat(model=model, **options)  # pyright: ignore[reportArgumentType]
+
+
+def use_tool(chat: Chat) -> Json:
+    """Finishes the reply with a call, and returns the request with its result."""
+    chat.receive(CallMade(Call(id=f"t{len(chat.turns)}", name="bash", arguments="{}")))
+    chat.receive(Done(1000, 50))
+    chat.called(0, Output(text="out " * 900, summary="", failed=False, took=0))
+    return chat.ask(RESULTS).body
+
+
+def answer(chat: Chat) -> None:
+    chat.receive(Answer("done"))
+    chat.receive(Done(1000, 50))
+
+
+def note(effort: str) -> Json:
+    return {"role": "system", "content": [], "output_config": {"effort": effort}}
+
+
+def test_another_effort_leaves_the_conversation_before_it_alone():
+    chat = opus()
+    sent = [chat.ask(Prompt(prompt="one")).body]
+    sent.append(use_tool(chat))
+    # Changed while a task runs: Claude only takes it with something new.
+    chat.wanted = Effort.LOW
+    sent.append(use_tool(chat))
+    assert "output_config" not in str(sent[-1]["messages"])
+    answer(chat)
+    sent.append(chat.ask(Prompt(prompt="two")).body)
+    assert sent[-1]["messages"][-1] == note("low")
+    sent.append(use_tool(chat))
+    answer(chat)
+    stopped = chat.ask(Prompt(prompt="three")).body
+    assert stopped["messages"][-1]["role"] == "user", "still the same"
+    # A new attempt and a steer keep it in place.
+    chat.wanted = Effort.MAX
+    chat.stop()
+    sent.append(chat.ask(Prompt(prompt="four")).body)
+    chat.retry()
+    sent.append(use_tool(chat))
+    answer(chat)
+    for before, after in pairwise(sent):
+        assert after["messages"][: len(before["messages"])] == before["messages"]
+    for body in sent:
+        assert body["output_config"] == {"effort": "high"}
+    notes = [m for m in sent[-1]["messages"] if m["role"] == "system"]
+    assert notes == [note("low"), note("max")]
+
+    # The same from the saved chat, and the note is written at a low effort.
+    turns = [type(t).model_validate(t.model_dump(mode="json")) for t in chat.turns]
+    resumed = opus(turns=turns, used=chat.used, wanted=Effort.MAX)
+    body = resumed.ask(Prompt(prompt="five")).body
+    assert body["messages"][: len(sent[-1]["messages"])] == sent[-1]["messages"]
+    assert body["output_config"] == {"effort": "high"}
+    answer(resumed)
+    plan = resumed.plan_compaction()
+    assert plan.handoff and plan.handoff["output_config"] == {"effort": "high"}
+    assert plan.handoff["messages"][-1]["output_config"] == {"effort": "low"}
+    # What follows a note starts over.
+    resumed.compacted("the note", len(resumed.turns))
+    body = resumed.ask(Prompt(prompt="six")).body
+    assert body["output_config"] == {"effort": "max"} and "low" not in str(body["messages"])
+
+
+async def test_auto_effort_adds_what_it_picked_at_the_end(
+    monkeypatch: pytest.MonkeyPatch, serve: Serve
+):
+    monkeypatch.setattr(Auth, "token", AsyncMock(return_value="test-only"))
+    ratings = iter(["medium", "medium", "high"])
+    backends = serve(lambda _: events(text(next(ratings)), STOP))
+    chat = opus(wanted=Effort.AUTO)
+    assert chat.model
+    backends.claude.restore([chat.model])
+    sent: list[Json] = []
+    for prompt in ("first", "second", "third"):
+        body, picked = await chat.ask(Prompt(prompt=prompt)).prepare(backends)
+        assert picked
+        chat.receive(picked)
+        sent.append(body)
+        # The next request says the same again.
+        after = use_tool(chat)
+        assert after["output_config"] == body["output_config"] == {"effort": "medium"}
+        assert after["messages"][: len(body["messages"])] == body["messages"]
+        answer(chat)
+    assert [m for m in sent[1]["messages"] if m["role"] == "system"] == []
+    assert sent[2]["messages"][-1] == note("high")
+
+
+def test_other_models_change_the_effort_of_the_whole_request():
+    for provider, id in (
+        (Provider.ANTHROPIC, "claude-sonnet-4-6"),
+        (Provider.CHATGPT, "gpt-6.3-astra"),
+        (Provider.SERVER, "m"),
+    ):
+        chat = Chat(model=make_model(id, provider=provider, efforts=(Effort.LOW, Effort.HIGH)))
+        chat.ask(Prompt(prompt="one"))
+        chat.wanted = Effort.LOW
+        body = use_tool(chat)
+        config: Json = body["reasoning"] if provider == Provider.CHATGPT else body["output_config"]
+        assert config["effort"] == "low"
+        history: list[Json] = body["input" if provider == Provider.CHATGPT else "messages"]
+        assert "system" not in [message.get("role") for message in history]
