@@ -170,14 +170,12 @@ def body(request: Request) -> Json:
     return body
 
 
-def handoff(request: Request, end: str, instructions: str, effort: Effort) -> Json:
+def handoff(request: Request, end: str, instructions: str) -> Json:
     """Asks for a note at the end of the conversation, leaving what is cached of
-    it as it was. `tool_choice` is not part of that, but the effort is."""
+    it as it was. `tool_choice` is not part of that, but the effort is, and
+    ChatGPT plans refuse the `configuration_update` that would lower it."""
     payload = body(request)
     payload["tool_choice"] = "none"
-    if effort != request.effort and request.model.startswith("gpt-6"):
-        update = {"type": "configuration_update", "reasoning": {"effort": effort}}
-        payload["input"].append(update)
     payload["input"] += [
         {"role": "user", "content": end},
         {"role": "developer", "content": instructions},

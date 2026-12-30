@@ -186,8 +186,8 @@ async def test_gpt_reuses_the_live_prefix_for_tools_prompts_and_compaction(
     for key in ("model", "tools", "reasoning", "prompt_cache_key"):
         assert original[key] == next_task[key] == summary[key]
     assert not any("instructions" in body for body in sent)
-    update, end, directions = summary["input"][len(before) :]
-    assert update == {"type": "configuration_update", "reasoning": {"effort": "low"}}
+    # Nothing else: ChatGPT plans refuse a `configuration_update`.
+    end, directions = summary["input"][len(before) :]
     assert (end["role"], directions["role"]) == ("user", "developer")
     assert summary["tool_choice"] == "none" and "unseen" not in str(summary)
     # The session is what finds the cache, and it outlives a note or a new process.

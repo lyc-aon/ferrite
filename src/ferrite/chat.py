@@ -806,8 +806,11 @@ class Chat:
             if model.provider != Provider.SERVER:
                 # Even folding passing tests would invalidate the rest of the prefix.
                 request = self._conversation(model, items, extra, turns[end - 1].picked, room)
-                service = anthropic if model.provider == Provider.ANTHROPIC else responses
-                body = service.handoff(request, compact.END_OF_HISTORY, instructions, effort)
+                end_of_history = compact.END_OF_HISTORY
+                if model.provider == Provider.ANTHROPIC:
+                    body = anthropic.handoff(request, end_of_history, instructions, effort)
+                else:
+                    body = responses.handoff(request, end_of_history, instructions)
             else:
                 rules = self.system if self.system is not None else self.guidance.prompt
                 request = Request(
