@@ -4,6 +4,7 @@ import asyncio
 import re
 import signal
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import ClassVar
 
@@ -29,8 +30,17 @@ from ferrite.preferences import Panel, Row
 from ferrite.rewind import Message
 from ferrite.tui.attachments import Tile
 from ferrite.tui.composer import Composer
-from ferrite.tui.dialogs import SIGN_IN, ChatDialog, ModelDialog, PreferencesDialog, RewindDialog
+from ferrite.tui.dialogs import (
+    SIGN_IN,
+    ChatDialog,
+    Dialog,
+    ModelDialog,
+    PreferencesDialog,
+    RewindDialog,
+    UsageDialog,
+)
 from ferrite.tui.transcript import Transcript, elapsed, spinner
+from ferrite.usage import Usage
 
 _FRAME = 1 / 30
 """The least time between two updates, in seconds."""
@@ -142,6 +152,9 @@ class Tui(textual.app.App[None]):
 
         self.push_screen(PreferencesDialog(panel), done)
 
+    def show_usage(self, usage: Usage, refresh: Callable[[], object]) -> None:
+        self.push_screen(UsageDialog(usage, refresh))
+
     def show_chats(self) -> None:
         try:
             dialog = ChatDialog(self._core.session.path)
@@ -215,7 +228,7 @@ class Tui(textual.app.App[None]):
         if selected := self.screen.get_selected_text() or self._composer.selected_text:
             self.copy_to_clipboard(selected)
             self.screen.clear_selection()
-        elif isinstance(self.screen, ModelDialog | ChatDialog | RewindDialog | PreferencesDialog):
+        elif isinstance(self.screen, Dialog):
             self.screen.action_close()
         elif self._core.interrupt():
             pass
@@ -330,8 +343,9 @@ class Tui(textual.app.App[None]):
         submit.set_class(app.is_busy, "stop")
         submit.display = app.is_busy or app.can_send(self.draft)
 
-        if isinstance(self.screen, ModelDialog | PreferencesDialog) and self.screen.is_mounted:
-            self.screen.show()
+        dialog = self.screen
+        if isinstance(dialog, ModelDialog | PreferencesDialog | UsageDialog) and dialog.is_mounted:
+            dialog.show()
         self._set_title(without_icon(app.title))
 
     def _show_queue(self, queue: Static) -> None:

@@ -7,6 +7,7 @@ omp's and follows the user's chat settings (style, width, folding).
 
 import asyncio
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Self
 
@@ -28,6 +29,8 @@ from ferrite.tern.composer import Composer, chord
 from ferrite.tern.panel import Controls
 from ferrite.tern.rewind import Rewind
 from ferrite.tern.transcript import Transcript
+from ferrite.tern.usage import UsageWindow
+from ferrite.usage import Usage
 
 _EDITOR = "dock.stack.composer.line.editor"
 _PICKER_LIST = "layer.picker.list"
@@ -84,7 +87,7 @@ class Window:
         """The marked row of the open list of models."""
         self._menu: Menu | None = None
         self._chats: Chats | Rewind | None = None
-        self._controls: Controls | None = None
+        self._controls: Controls | UsageWindow | None = None
         self._start_folder = Path.cwd()
         self._title: str | None = None
         self._frames = Frames(app, _FRAME)
@@ -137,6 +140,9 @@ class Window:
 
     def show_panel(self, panel: Panel) -> None:
         self._controls = Controls(panel, self._close_panel)
+
+    def show_usage(self, usage: Usage, refresh: Callable[[], object]) -> None:
+        self._controls = UsageWindow(usage, refresh, self._close_panel)
 
     def _close_panel(self) -> None:
         self._controls = None

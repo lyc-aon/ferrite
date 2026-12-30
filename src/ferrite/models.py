@@ -81,6 +81,38 @@ class Model:
     """Claude plan limits needed even for a reply before discovery finishes."""
 
 
+@dataclass(frozen=True)
+class Limit:
+    """How much of the plan is used in one of its time windows."""
+
+    used: float
+    """In percent."""
+    minutes: int | None = None
+    """How long the window is."""
+    resets_at: int | None = None
+    """Unix seconds."""
+    scope: str = ""
+    """The model it is for, if not for all."""
+
+    @property
+    def left(self) -> int:
+        """In percent, never 0 while there is some."""
+        return 100 - int(min(self.used, 100))
+
+    @property
+    def name(self) -> str:
+        match self.minutes:
+            case None:
+                name = "Limit"
+            case 10_080:
+                name = "Weekly"
+            case minutes if minutes % 1440 == 0:
+                name = f"{minutes // 1440}-day"
+            case minutes:
+                name = f"{max(1, round(minutes / 60))}-hour"
+        return f"{name}, {self.scope}" if self.scope else name
+
+
 class Output(BaseModel, defer_build=True):
     """What came of a tool call."""
 

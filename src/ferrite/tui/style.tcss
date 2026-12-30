@@ -216,11 +216,22 @@ ModelDialog {
     max-width: 96%;
 }
 
+#usage {
+    width: auto;
+    max-width: 96%;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+#usage Static {
+    width: auto;
+}
+
 #preferences OptionList {
     max-height: 70vh;
 }
 
-ChatDialog, RewindDialog, PreferencesDialog {
+ChatDialog, RewindDialog, PreferencesDialog, UsageDialog {
     align: center middle;
     background: transparent;
 }

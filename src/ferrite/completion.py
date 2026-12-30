@@ -32,6 +32,7 @@ _COMMANDS = {
     "/suggest": "Toggle suggested messages",
     "/settings": "Change preferences",
     "/mcp": "Manage tool servers and permissions",
+    "/usage": "Show what is left of your plans",
     "/login": "Sign in or switch accounts",
     "/logout": "Sign out",
     "/quit": "Quit Ferrite",

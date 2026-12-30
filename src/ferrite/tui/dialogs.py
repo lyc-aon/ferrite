@@ -1,6 +1,8 @@
 """What opens over the chat: the models, and the earlier chats."""
 
 import time
+from collections.abc import Callable
+from math import ceil
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -21,6 +23,7 @@ from ferrite.login import Choice, Menu
 from ferrite.models import Model
 from ferrite.naming import without_icon
 from ferrite.preferences import Panel, Row
+from ferrite.usage import Level, Usage, level, resets
 
 SIGN_IN = "sign-in"
 
@@ -176,6 +179,78 @@ class PreferencesDialog(Dialog[Row]):
             self.show()
         elif row.open:
             self.dismiss(row)
+
+
+_BAR = 24
+_COLORS: dict[Level | None, str] = {
+    "ok": "$success",
+    "low": "$warning",
+    "out": "$error",
+    None: "dim",
+}
+
+
+class UsageDialog(Dialog[None]):
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("r", "refresh"),
+        Binding("enter", "close"),
+    ]
+
+    def __init__(self, usage: Usage, refresh: Callable[[], object]) -> None:
+        super().__init__()
+        self._usage = usage
+        self._again = refresh
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="usage", classes="dialog") as box:
+            box.border_title = "Usage"
+            box.border_subtitle = "r refresh · esc close"
+            yield Static()
+
+    def on_mount(self) -> None:
+        self.show()
+        self.set_interval(30, self.show)
+
+    def action_refresh(self) -> None:
+        self._again()
+
+    def show(self) -> None:
+        usage = self._usage
+        names = [limit.name for plan in usage.plans for limit in plan.limits]
+        width = max(map(len, names), default=0)
+        lines: list[Content] = []
+        for plan in usage.plans:
+            lines += [
+                Content(""),
+                Content.assemble(("● ", _COLORS[plan.level]), (plan.name, "bold")),
+            ]
+            for limit in plan.limits:
+                color = _COLORS[level(limit)]
+                # Only full once it is used up.
+                full = min(ceil(limit.used / 100 * _BAR), _BAR - (limit.left > 0))
+                lines.append(
+                    Content.assemble(
+                        f"  {limit.name:<{width}}  ",
+                        ("━" * full, color),
+                        ("─" * (_BAR - full), "dim"),
+                        (f" {limit.left:>3}% left", "" if color == "$success" else color),
+                        (f"  {resets(limit)}", "dim"),
+                    )
+                )
+            if plan.problem:
+                lines.append(Content.assemble((f"  {plan.problem}", "$warning")))
+            elif not plan.limits:
+                lines.append(Content.assemble(("  No limits", "dim")))
+        if usage.busy:
+            state = "Checking…"
+        elif usage.checked and not usage.plans:
+            state = "No plan signed in. Use /login."
+        else:
+            age = short_age(time.time() - usage.checked) if usage.checked else "now"
+            state = "Updated just now" if age == "now" else f"Updated {age} ago"
+        self.query_one(Static).update(
+            Content("\n").join([Content.assemble((state, "dim")), *lines])
+        )
 
 
 class RewindDialog(Dialog[rewind.Message]):

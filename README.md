@@ -77,6 +77,7 @@ Signing out clears the selected account's tokens locally. For ChatGPT it also re
 | `/resume` | go on with an earlier chat |
 | `/rewind` | edit an earlier message in a separate chat |
 | `/rename NAME` | name this chat yourself |
+| `/usage` | what is left of your Claude and ChatGPT plans, and when it resets |
 | `/login`, `/logout` | add, switch, reconnect or sign out of an account |
 | `/help`, `/quit` | |
 

@@ -3,6 +3,7 @@
 import json
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from ferrite.models import (
     Event,
     Item,
     Json,
+    Limit,
     Model,
     Provider,
     Reasoning,
@@ -53,6 +55,27 @@ class _Models(BaseModel):
     last_id: str | None = None
 
 
+class _LimitModel(BaseModel):
+    display_name: str | None = None
+
+
+class _LimitScope(BaseModel):
+    model: _LimitModel | None = None
+
+
+class _Limit(BaseModel):
+    kind: str
+    percent: float
+    percent_precise: float | None = None
+    resets_at: datetime | None = None
+    scope: _LimitScope | None = None
+
+
+class _Usage(BaseModel):
+    limits: list[_Limit]
+
+
+USAGE_URL = "https://claude.ai/settings/usage"
 _CLAUDE_CODE_VERSION = "2.1.358"
 _CLAUDE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude."
 _MCP_TOOL_PREFIX = "mcp__"
@@ -170,6 +193,19 @@ class Subscription(Client):
             "x-app": "cli",
             "authorization": f"Bearer {await self.auth.token()}",
         }
+
+    async def usage(self) -> tuple[Limit, ...]:
+        """Asks what is left of the plan."""
+        async with self._send("GET", "/api/oauth/usage", timeout=MODELS_TIMEOUT) as response:
+            usage = _Usage.model_validate_json(await response.aread())
+        limits: list[Limit] = []
+        for x in usage.limits:
+            minutes = 300 if x.kind == "session" else 10_080 if x.kind[:6] == "weekly" else None
+            model = x.scope.model.display_name if x.scope and x.scope.model else None
+            used = x.percent if x.percent_precise is None else x.percent_precise
+            reset = int(x.resets_at.timestamp()) if x.resets_at else None
+            limits.append(Limit(used, minutes, reset, model or ""))
+        return tuple(limits)
 
     async def _check(self, response: httpx.Response) -> None:
         if response.status_code == 429 and response.request.url.path == "/v1/messages":

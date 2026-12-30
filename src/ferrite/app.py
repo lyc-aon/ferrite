@@ -11,7 +11,6 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from enum import Enum, auto
-from math import ceil
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -25,12 +24,13 @@ from ferrite.errors import FerriteError
 from ferrite.login import Choice, Menu, Operation, choices
 from ferrite.models import Answer, Effort, Event, Json, Model, Provider, Thinking
 from ferrite.preferences import Panel, Row
+from ferrite.usage import Usage, resets
 
 SETTINGS = "settings.json"
 
 HELP = """\
 **/settings** preferences · **/mcp** tool servers · **/model** or **^L** model · \
-**/login** accounts · **/logout** sign out
+**/login** accounts · **/logout** sign out · **/usage** what is left of your plans
 
 **/** find a command · **@** find a file · **Tab** complete a path · **↑/↓** select · \
 **Tab** or **Enter** insert · **Esc** dismiss
@@ -81,6 +81,8 @@ class View(Protocol):
         ...
 
     def show_panel(self, panel: Panel) -> None: ...
+
+    def show_usage(self, usage: Usage, refresh: Callable[[], object]) -> None: ...
 
     def show_models(self, menu: Menu | None = None) -> None: ...
 
@@ -219,13 +221,11 @@ class App:
         limits = self._backends.chatgpt.limits
         if not limits:
             return "ChatGPT plan", "Manage usage in ChatGPT"
-        rows = [
-            f"{limit.name}: {limit.left}% left"
-            + (f", resets in {short_wait(limit.resets_at)}" if limit.resets_at else "")
-            for limit in limits
-        ]
         # The one to run out first.
-        return f"ChatGPT plan · {min(limit.left for limit in limits)}% left", "\n".join(rows)
+        left = min(limit.left for limit in limits)
+        return f"ChatGPT plan · {left}% left", "\n".join(
+            ", ".join(filter(None, (f"{x.name}: {x.left}% left", resets(x)))) for x in limits
+        )
 
     @property
     def jobs_label(self) -> str:
@@ -385,6 +385,10 @@ class App:
                 self._compact()
             case "/jobs", what:
                 self.show_jobs(what)
+            case "/usage", "":
+                usage = Usage(self._backends, lambda: self.view.changed())
+                self.view.show_usage(usage, lambda: self._spawn(usage.check()))
+                self._spawn(usage.check())
             case "/suggest", "":
                 self._toggle_suggestions()
             case "/model", "":
@@ -1131,15 +1135,6 @@ def short_age(seconds: float) -> str:
     if minutes < 60:
         return f"{minutes}m"
     return f"{minutes // 60}h" if minutes < 1440 else f"{minutes // 1440}d"
-
-
-def short_wait(until: float) -> str:
-    minutes = max(1, ceil((until - time.time()) / 60))
-    if minutes < 60:
-        return f"{minutes}m"
-    if minutes < 1440:
-        return f"{minutes // 60}h {minutes % 60}m"
-    return f"{minutes // 1440}d {minutes % 1440 // 60}h"
 
 
 def short_size(size: int) -> str:

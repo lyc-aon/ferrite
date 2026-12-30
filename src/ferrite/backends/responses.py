@@ -8,7 +8,6 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -31,6 +30,7 @@ from ferrite.models import (
     Event,
     Item,
     Json,
+    Limit,
     Model,
     Provider,
     Reasoning,
@@ -54,35 +54,6 @@ _EXPLANATIONS = {
     "usage_not_included": "this ChatGPT plan does not include Codex, which ferrite uses",
 }
 """What to do about errors whose own message does not say."""
-
-
-@dataclass(frozen=True)
-class Limit:
-    """How much of the plan is used in one of its time windows."""
-
-    used: float
-    """In percent."""
-    minutes: int | None = None
-    """How long the window is."""
-    resets_at: int | None = None
-    """Unix seconds."""
-
-    @property
-    def left(self) -> int:
-        """In percent, never 0 while there is some."""
-        return 100 - int(min(self.used, 100))
-
-    @property
-    def name(self) -> str:
-        match self.minutes:
-            case None:
-                return "Limit"
-            case 10_080:
-                return "Weekly"
-            case minutes if minutes % 1440 == 0:
-                return f"{minutes // 1440}-day"
-            case minutes:
-                return f"{max(1, round(minutes / 60))}-hour"
 
 
 class _Window(BaseModel):
@@ -163,22 +134,24 @@ class Client:
         async with self._send("GET", path, timeout=MODELS_TIMEOUT) as response:
             return _Models.model_validate_json(await response.aread())
 
-    async def _ask_for_limits(self) -> None:
-        """Later, every reply brings them."""
+    async def usage(self) -> tuple[Limit, ...]:
+        """Asks what is left of the plan. Later, every reply says so."""
         account = self.auth.cache_scope()
+        async with self._send("GET", "/wham/usage", timeout=MODELS_TIMEOUT) as response:
+            usage = _Usage.model_validate_json(await response.aread())
+        windows = usage.rate_limit or _RateLimit()
+        limits = tuple(
+            Limit(x.used_percent, (x.limit_window_seconds or 0) // 60 or None, x.reset_at)
+            for x in (windows.primary_window, windows.secondary_window)
+            if x
+        )
+        self._limits = (account, limits)
+        return limits
+
+    async def _ask_for_limits(self) -> None:
         # Only for show, so the models do not depend on it.
         with suppress(FerriteError, ValidationError):
-            async with self._send("GET", "/wham/usage", timeout=MODELS_TIMEOUT) as response:
-                usage = _Usage.model_validate_json(await response.aread())
-            windows = usage.rate_limit or _RateLimit()
-            self._limits = (
-                account,
-                tuple(
-                    Limit(x.used_percent, (x.limit_window_seconds or 0) // 60 or None, x.reset_at)
-                    for x in (windows.primary_window, windows.secondary_window)
-                    if x
-                ),
-            )
+            await self.usage()
 
     def _note_limits(self, account: str | None, headers: httpx.Headers) -> None:
         def number(name: str) -> float | None:

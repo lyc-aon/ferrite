@@ -2,23 +2,29 @@
 
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
 from conftest import Serve, events, make_model
-from test_tui import running, until
+from tern_sdk import Key
+from test_tui import running, until, write
+from textual.widgets import Static
 
 from ferrite import store
-from ferrite.app import App, short_wait
-from ferrite.auth import CHATGPT, Account, Auth, Saved, Tokens
-from ferrite.backends import responses
-from ferrite.backends.responses import CHATGPT_URL, Limit
+from ferrite.app import App
+from ferrite.auth import ANTHROPIC, CHATGPT, Account, Auth, Saved, Tokens
+from ferrite.backends import anthropic, responses
+from ferrite.backends.responses import CHATGPT_URL
 from ferrite.chat import Chat, Prompt
 from ferrite.errors import FerriteError
-from ferrite.models import Json, Provider
+from ferrite.models import Json, Limit, Provider
 from ferrite.preferences import Settings
+from ferrite.tern.usage import UsageWindow
 from ferrite.tui import Chip
+from ferrite.tui.dialogs import UsageDialog
+from ferrite.usage import Usage, short_wait
 
 SOON = int(time.time()) + 2 * 3600 + 30
 LATER = int(time.time()) + 6 * 86_400 + 3600
@@ -176,6 +182,98 @@ async def test_the_composer_shows_the_window_that_runs_out_first(codex: Codex, s
         app.pick_model(next(m for m in app.catalog.models if m.provider == Provider.CHATGPT))
         await until(user, lambda: bool(chip.display))
         assert "3% left" in str(chip.render())
+
+
+def claude(config: Path, answer: httpx.Response) -> anthropic.Subscription:
+    """A signed-in Claude plan whose usage request gets `answer`."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer token"
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": []})
+        assert request.url == "https://api.anthropic.com/api/oauth/usage"
+        return answer
+
+    path = config / "claude.json"
+    tokens = Tokens(access="token", refresh="r", expires_at=2**40)
+    account = Account(client_id="c", subject="me", email="me@example.com", tokens=tokens)
+    store.write(path, Saved(account=account))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    return anthropic.Subscription(http, Auth(http, ANTHROPIC, path))
+
+
+async def test_usage_lists_every_plan_signed_in_to(codex: Codex, serve: Serve, config: Path):
+    def limit(kind: str, percent: float, reset: int | None, model: str | None = None) -> Json:
+        return {
+            "kind": kind,
+            "percent": round(percent),
+            "percent_precise": percent,
+            "resets_at": reset and datetime.fromtimestamp(reset, UTC).isoformat(),
+            "scope": model and {"model": {"display_name": model}},
+        }
+
+    limits = [
+        limit("session", 2.3, SOON),
+        limit("weekly_all", 99.6, LATER),
+        limit("weekly_scoped", 0, None, "Fable"),
+    ]
+    backends = serve(lambda _: events())
+    async with running(backends) as (user, _, tui):
+
+        async def shown() -> list[str]:
+            dialog = tui.screen
+            assert isinstance(dialog, UsageDialog)
+            text = dialog.query_one(Static)
+            await until(user, lambda: "Checking" not in str(text.render()))
+            return [line.rstrip() for line in str(text.render()).splitlines()]
+
+        await write(user, tui, "/usage")
+        await until(user, lambda: isinstance(tui.screen, UsageDialog))
+        assert await shown() == ["No plan signed in. Use /login."]
+        backends.chatgpt = codex.client
+        backends.claude = claude(config, httpx.Response(200, json={"limits": limits}))
+        await user.press("r")
+        assert await shown() == [
+            "Updated just now",
+            "",
+            "● Anthropic",
+            "  5-hour         ━───────────────────────  98% left  resets in 2h 1m",
+            "  Weekly         ━━━━━━━━━━━━━━━━━━━━━━━─   1% left  resets in 6d 1h",
+            "  Weekly, Fable  ──────────────────────── 100% left",
+            "",
+            "● ChatGPT",
+            "  5-hour         ━━━━━━━━━━──────────────  60% left  resets in 2h 1m",
+            "  Weekly         ━━━━━━━━━━━━━━━━━━━━━━━─   3% left  resets in 6d 1h",
+        ]
+        await user.press("escape")
+        assert not isinstance(tui.screen, UsageDialog)
+
+
+async def test_a_failed_check_keeps_what_was_known(codex: Codex, serve: Serve, config: Path):
+    backends = serve(lambda _: events())
+    seen: list[bool] = []
+    usage = Usage(backends, lambda: seen.append(usage.busy))
+    closed: list[bool] = []
+    popup = UsageWindow(usage, lambda: None, lambda: closed.append(True))
+    popup.view()
+    await usage.check()
+    assert not usage.plans and seen == [True, False]
+    popup.view()
+
+    backends.chatgpt = codex.client
+    error = {"error": {"type": "rate_limit_error", "message": "slow down"}}
+    backends.claude = claude(config, httpx.Response(429, json=error))
+    await usage.check()
+    failed, chatgpt = usage.plans
+    assert "slow down" in failed.problem and failed.level is None
+    assert chatgpt.level == "low" and not chatgpt.problem
+    codex.usage = httpx.Response(200, json=[1])
+    await usage.check()
+    _, after = usage.plans
+    assert after.limits == chatgpt.limits and after.problem == "Unexpected answer"
+    popup.view()
+    popup.key(Key("escape"))
+    assert closed
 
 
 def test_waits_are_short_to_read():
