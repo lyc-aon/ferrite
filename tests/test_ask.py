@@ -18,6 +18,7 @@ from ferrite.questions import Answer, Form, Question, written
 from ferrite.tern.ask import card, replies
 from ferrite.tui import Tui
 from ferrite.tui.ask import AskCard
+from ferrite.tui.dialogs import UsageDialog
 
 ASKED: list[Json] = [
     {
@@ -137,6 +138,12 @@ async def test_the_text_interface_asks_and_goes_on(serve: Serve):
         await user.pause(0.05)
         await user.press("space", "down", "space", "enter")
         assert tui.draft == "" and app.form and app.form.open == 2
+        # A command is no answer. The question is still there after it.
+        await user.press(*"/usage", "enter")
+        await until(lambda: isinstance(tui.screen, UsageDialog))
+        await user.press("escape")
+        await until(lambda: not isinstance(tui.screen, UsageDialog))
+        assert tui.draft == "" and app.form and app.form.open == 2 and not app.agent.queued
         await user.press(*"/tmp is ok", "enter")
         await until(lambda: not app.is_busy)
         await user.pause(0.05)
