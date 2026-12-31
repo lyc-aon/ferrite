@@ -2,10 +2,11 @@
 Lines are only ever added, so a crash costs at most the last one."""
 
 import fcntl
+import io
 import json
 import os
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -27,6 +28,10 @@ _NAME_EVERY = 5
 # - `compaction`
 # - `title`: the name a model gave the chat.
 # - `renamed`: the name the user gave it.
+
+
+_NO_PROMPT = b'{"turn":{"turn":{"input":"'
+"""How most lines begin: with what is not from the user, so the list can skip them."""
 
 
 class Session:
@@ -185,22 +190,32 @@ class Loaded:
 def load(path: Path) -> Loaded:
     file = _open_locked(path)
     try:
-        data = file.read()
-        # A crash can leave half a line at the end.
-        whole = data.rfind(b"\n") + 1
-        if whole < len(data):
-            file.truncate(whole)
-        return _parse(path, file, data[:whole])
+        return _parse(path, file)
     except BaseException:
         file.close()
         raise
 
 
-def _parse(path: Path, file: BinaryIO, data: bytes) -> Loaded:
+def _lines(file: BinaryIO) -> Iterator[bytes]:
+    """One at a time, as copies of a whole long chat would take a lot of memory."""
+    reader = io.BufferedReader(cast(io.RawIOBase, file), 1 << 20)
+    try:
+        for line in reader:
+            if not line.endswith(b"\n"):
+                # A crash can leave half a line at the end.
+                file.truncate(os.fstat(file.fileno()).st_size - len(line))
+                return
+            yield line
+    finally:
+        # It would close the file, and with that give up the lock.
+        reader.detach()
+
+
+def _parse(path: Path, file: BinaryIO) -> Loaded:
     session = Session()
     loaded = Loaded(session)
     try:
-        for line in data.splitlines():
+        for line in _lines(file):
             match json.loads(line):
                 case {"folder": str(folder)}:
                     loaded.folder = Path(folder)
@@ -302,6 +317,8 @@ def _summarize(path: Path, current: Path | None) -> Summary | None:
     folder = title = None
     asked: list[str] = []
     for line in data.splitlines():
+        if line.startswith(_NO_PROMPT):
+            continue
         try:
             entry: Any = json.loads(line)
         except ValueError:
