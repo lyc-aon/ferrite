@@ -88,6 +88,10 @@ Then try it with a real account, and say in the pull request which of these you 
 
 **Never put a key, token or private chat into code, tests, screenshots or a pull request.**
 
+## Speed and memory
+
+`uv run python scripts/bench.py` measures ferrite itself, without a network or a model: starting, opening a very long chat, typing, streaming, a step of the agent and memory. If you change one of those, run it with `--save before.json` first and with `--against before.json` afterwards. Differences of up to 15% are noise.
+
 ## Style
 
 Look at the code around yours. In short: simple code over options nobody asked for, types everywhere, and comments that say why. Commit messages say what changes for the user.
