@@ -96,6 +96,8 @@ class Window:
         self._title: str | None = None
         self._frames = Frames(app, _FRAME)
         self._deferred = False
+        self._used = ""
+        """What the user typed, and ferrite took for something else than text."""
         self._ended = asyncio.Event()
         self._tray: Node | None = None
         self._files: tuple[Attachment, ...] = ()
@@ -237,7 +239,7 @@ class Window:
             return True
         match chord(key):
             case name if app.form_key(name):
-                pass
+                self._used = key.text or ""
             case "tab" | "right" if app.suggestion:
                 # Into the composer, to be sent or changed.
                 composer.insert(app.suggestion)
@@ -405,6 +407,10 @@ class Window:
         if app.title != self._title:
             self._title = app.title
             self._session.write(f"\x1b]0;{app.title}\x07".encode())
+        if self._used:
+            # Tern draws typing at once, and only takes it back after a frame has it.
+            self._used = ""
+            self.changed()
 
     def _completion_view(self) -> Node:
         menu = self._completions
@@ -532,7 +538,7 @@ class Window:
             above.append(ui.spacer("lg", key="gap"))
 
         editor = ui.editor(
-            self._composer.text,
+            self._composer.text or self._used,
             key="editor",
             cursor=self._composer.cursor,
             placeholder=app.hint,

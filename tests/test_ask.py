@@ -3,9 +3,11 @@
 import asyncio
 import json
 from collections.abc import Callable
+from unittest.mock import Mock
 
 import pytest
 from conftest import STOP, Serve, call, events, make_model, text, usage
+from tern_sdk import Key, Session
 
 from ferrite import tools
 from ferrite.agent import Agent
@@ -15,6 +17,7 @@ from ferrite.chat import Chat, Phase, Prompt
 from ferrite.models import Call, Json, Output
 from ferrite.preferences import Settings
 from ferrite.questions import Answer, Form, Question, written
+from ferrite.tern import Window
 from ferrite.tern.ask import card, replies
 from ferrite.tui import Tui
 from ferrite.tui.ask import AskCard
@@ -194,6 +197,24 @@ async def test_the_card_in_tern(lines: int, monkeypatch: pytest.MonkeyPatch):
     # Only what does not fit scrolls.
     assert (body.kind == "scroll") == (lines < 80)
     assert len(replies((Answer(question="A?", chosen=("x",)),), "answers").children) == 1
+
+
+async def test_tern_takes_back_the_space_that_ticks(serve: Serve):
+    app = asking(serve, [])
+    session = Mock(spec=Session, closed=False)
+    surface = session.open.return_value
+    surface.id, surface.blocked = "sf", False
+    app.view = window = Window(app, session)
+    app.agent.form = form = make_form()
+    form.switch(1)
+    drawing = asyncio.create_task(window._keep_drawing())  # pyright: ignore[reportPrivateUsage]
+    window._key(Key("space", text=" "))  # pyright: ignore[reportPrivateUsage]
+    await until(lambda: surface.render.call_count == 2)
+    drawing.cancel()
+    assert form.current.chosen == {0} and window.draft == ""
+    # It draws typing by itself until a frame has it, and would hide the hint.
+    dock = [str(call.kwargs["dock"]) for call in surface.render.call_args_list]
+    assert ["'text': ' '" in frame for frame in dock] == [True, False]
 
 
 def test_how_it_reads_in_the_chat():
