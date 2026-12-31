@@ -462,7 +462,7 @@ class TurnView(Vertical):
             self._calls.append(CallView(call, stopped=False, unfolded=unfolded or _is_plan(call)))
             await self.mount(self._calls[-1])
         for view in self._calls:
-            view.stopped = turn.phase in (Phase.STOPPED, Phase.STEERED)
+            view.stopped = turn.was_stopped
             view.refold()
         if (ending := _ending(turn)) and not self._ended:
             self._ended = True

@@ -14,7 +14,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Protocol
 
-from ferrite import clipboard, guidance, mcp_panel, naming, rewind, sessions, store, suggest
+from ferrite import clipboard, guidance, mcp_panel, naming, preferences, rewind, sessions, suggest
 from ferrite.agent import Agent, Queued
 from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
@@ -28,8 +28,6 @@ from ferrite.models import Answer, Effort, Event, Json, Model, Provider, Thinkin
 from ferrite.preferences import Panel, Row
 from ferrite.questions import Form
 from ferrite.usage import Usage, resets
-
-SETTINGS = "settings.json"
 
 HELP = """\
 **/settings** preferences · **/mcp** tool servers · **/model** or **^L** model · \
@@ -1103,12 +1101,8 @@ class App:
         ]
 
     def _remember(self, **changes: object) -> None:
-        """Saves changed settings for the next time. This run may have started
-        with others than those saved, so only the changes go in."""
-        path = store.path(SETTINGS)
         try:
-            with store.locked(path):
-                store.write(path, store.read(path, Settings).model_copy(update=changes))
+            preferences.remember(**changes)
         except (FerriteError, OSError) as error:
             self.notice = f"Could not save the settings: {error}"
 

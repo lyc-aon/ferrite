@@ -10,7 +10,6 @@ from test_tui import answer, running, until, write
 
 from ferrite import store
 from ferrite.agent import Agent
-from ferrite.app import SETTINGS
 from ferrite.backends import Settings
 from ferrite.chat import Chat, Prompt
 from ferrite.models import Effort, Json, Provider
@@ -19,7 +18,7 @@ from ferrite.tui.transcript import ThoughtsView
 
 
 async def test_live_preferences_and_writes_from_another_window(serve: Serve, config: Path):
-    path = config / SETTINGS
+    path = config / "settings.json"
     async with running(serve(answer)) as (user, app, tui):
         await write(user, tui, "/settings")
         await until(user, lambda: isinstance(tui.screen, PreferencesDialog))

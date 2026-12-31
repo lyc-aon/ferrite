@@ -85,6 +85,7 @@ git diff | ferrite "Review this" # the same, with the output of another command
 ferrite -a photo.jpg -a notes.txt "Compare these"
 ferrite -c                       # go on with the last chat in this folder
 ferrite -c "And the tests?"      # the same for one answer
+ferrite --profile tester         # with a role, settings and chats of its own
 ferrite --url http://HOST:PORT   # another model server
 ```
 
@@ -254,6 +255,23 @@ The model gets the local path for its tools and, where possible, a snapshot:
 
 Install FFmpeg 7+ and Poppler for local video, audio and PDF previews (`brew install ffmpeg poppler` on macOS). A model must accept the image or document inputs sent to it. Up to eight files and 16 MiB of encoded media fit in one message. Saved chats keep these inputs. Tern can play or browse the original while it remains in place; replay to a model uses the saved snapshot.
 
+### Profiles
+
+A profile is ferrite in a certain role. Make a folder for it and say what it is for:
+
+```sh
+mkdir -p ~/.config/ferrite/profiles/tester
+echo "You test what others build. You report problems and do not fix them." \
+  > ~/.config/ferrite/profiles/tester/AGENTS.md
+ferrite --profile tester
+```
+
+It reads that after your own `AGENTS.md`. Model, effort and other settings start out as yours, and changing them in a profile only changes them there. Chats and MCP servers are separate too; sign-ins are shared.
+
+### From another program
+
+`ferrite --json` has no window. It takes orders as lines of JSON, such as `{"do": "send", "text": "hello"}`, and reports what it does the same way. [`pipe.py`](src/ferrite/pipe.py) lists them. With `FERRITE_BROWSER=http://127.0.0.1:9222`, its Python session opens pages in a Chromium that already runs with that debugging port.
+
 ## Good to know
 
 - What the model reads, and what its commands print, goes to whichever model you picked. What it searches for goes to Exa.
@@ -276,6 +294,7 @@ Everything runs on one asyncio event loop.
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |
 | [`app.py`](src/ferrite/app.py), [`mcp_panel.py`](src/ferrite/mcp_panel.py) | commands, and what goes on beside the chat; the same for both interfaces |
 | [`tern/`](src/ferrite/tern), [`tui/`](src/ferrite/tui) | the two ways to show it |
+| [`pipe.py`](src/ferrite/pipe.py) | the same for other programs, without a window |
 
 ## Tests
 

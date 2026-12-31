@@ -138,7 +138,8 @@ def _headless_requests() -> Iterator[str]:
 def _open(show: bool) -> Generator[Tern | Headless]:
     path = os.environ.get("TERN_PANE_SOCKET")
     owner = os.environ.get("TERN_PANE")
-    if path and owner:
+    running = os.environ.get("FERRITE_BROWSER")
+    if path and owner and not running:
         tab = Tern(path, int(owner), show)
         try:
             yield tab
@@ -153,8 +154,17 @@ def _open(show: bool) -> Generator[Tern | Headless]:
                 "Outside Tern, install playwright>=1.49 in the project's Python and run "
                 "python -m playwright install chromium --only-shell"
             ) from None
-        with playwright.sync_playwright() as driver, driver.chromium.launch() as chrome:
-            yield Headless(chrome.new_page())
+        with playwright.sync_playwright() as driver:
+            if running:
+                # Someone may be watching this one. Only the tab is ours to close.
+                chrome = driver.chromium.connect_over_cdp(running)
+                page = chrome.contexts[0].new_page()
+                page.bring_to_front()
+                yield Headless(page)
+                page.close()
+                return
+            with driver.chromium.launch() as chrome:
+                yield Headless(chrome.new_page())
 
 
 def main() -> None:

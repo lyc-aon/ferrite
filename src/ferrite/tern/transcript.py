@@ -2,7 +2,6 @@
 
 import base64
 from collections.abc import Callable
-from typing import Literal
 
 from tern_sdk import Node, Session, View, span, ui
 from tern_sdk.wire import Op
@@ -184,7 +183,7 @@ def _turn(
             ending = ui.text([span(error, "error")], key="ending")
         case _:
             ending = None
-    stopped = turn.phase in (Phase.STOPPED, Phase.STEERED)
+    stopped = turn.was_stopped
 
     def reply(key: str, *parts: Node | None) -> Node:
         return ui.col(
@@ -254,13 +253,6 @@ def _call(
     title, target = tools.describe(call)
     action = tools.ACTIONS.get(call.name)
     done = call.output
-    status: Literal["running", "cancelled", "error", "done"]
-    if done is None:
-        status = "running"
-    elif done.failed:
-        status = "cancelled" if stopped or done.summary == "interrupted" else "error"
-    else:
-        status = "done"
     output = done.text if done else call.live
     body = ui.ansi(output, key="output") if output or done else None
     files = done.files if done else ()
@@ -294,7 +286,7 @@ def _call(
         title=title,
         target=target,
         target_kind=action.kind if action else "text",
-        status=status,
+        status=tools.status(call, stopped=stopped),
         age=None if done else 0,
         meta=[done.summary] if done else None,
         took=round(done.took * 1000) if done else None,

@@ -10,11 +10,11 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
 from getpass import getpass
 
-from ferrite import __version__, attachments, guidance, naming, sessions, store
+from ferrite import __version__, attachments, guidance, naming, preferences, sessions, store
 from ferrite.agent import Agent
-from ferrite.app import SETTINGS, App, Start, open_browser
+from ferrite.app import App, Start, open_browser
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
-from ferrite.backends import KEYED, Backends, Settings, anthropic, http, keyed, responses
+from ferrite.backends import KEYED, Backends, anthropic, http, keyed, responses
 from ferrite.chat import Chat, Failed, Phase, Prompt
 from ferrite.errors import FerriteError
 from ferrite.login import Menu, Operation, choices
@@ -100,6 +100,16 @@ def _parser() -> argparse.ArgumentParser:
         help="how hard to think: auto, off, low, medium, high (default), xhigh or max, as far as "
         "the model has them",
     )
+    add(
+        "--profile",
+        metavar="NAME",
+        help="a role with settings and chats of its own, from ~/.config/ferrite/profiles",
+    )
+    add(
+        "--json",
+        action="store_true",
+        help="no window: take orders and report as lines of JSON, for another program",
+    )
     add("--tui", action="store_true", help="draw the chat as text, even in Tern")
     add("--version", action="version", version=f"ferrite {__version__}")
     return parser
@@ -113,7 +123,7 @@ def main(args: Sequence[str] | None = None) -> int:
         options = _parser().parse_args(argv)
         question = " ".join(options.prompt)
         # Here, as Ctrl+C does not get through to a wait inside of the event loop.
-        if piped := _piped():
+        if not options.json and (piped := _piped()):
             question = f"<stdin>\n{piped}\n</stdin>\n\n{question}" if question else piped
         if question and options.start == Start.RESUME:
             raise FerriteError("--resume opens the chat; use -c to add a message to the last one")
@@ -191,7 +201,9 @@ async def _account_command(command: str, args: list[str]) -> int:
 
 
 async def _run(options: argparse.Namespace, question: str) -> int:
-    settings = store.read(store.path(SETTINGS), Settings)
+    if options.profile:
+        store.use_profile(options.profile)
+    settings = preferences.load()
     if options.url:
         # Naming a server means wanting its models, not the last one used.
         settings.model = None
@@ -230,12 +242,19 @@ async def _run(options: argparse.Namespace, question: str) -> int:
             return 0
         if options.effort:
             chat.set_effort(options.effort)
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if options.json:
+            settings.suggest = False
+        elif not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise FerriteError('the chat needs a terminal; `ferrite "a question"` works anywhere')
         app = App(backends, chat, settings, options.model, explicit_server=bool(options.url))
         app.attachments = files
         try:
-            await _show(app, options.start, tui=options.tui)
+            if options.json:
+                from ferrite.pipe import Pipe
+
+                await Pipe(app).run(options.start)
+            else:
+                await _show(app, options.start, tui=options.tui)
         finally:
             await app.agent.mcp.finish()
     return 0

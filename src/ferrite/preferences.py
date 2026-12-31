@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from ferrite import store
 from ferrite.models import Effort, Provider
 
 
@@ -23,6 +24,23 @@ class Settings(BaseModel):
     @property
     def suggests(self) -> bool:
         return self.suggest is not False
+
+
+_FILE = "settings.json"
+
+
+def load() -> Settings:
+    """A profile starts out with the user's settings, until one is changed in it."""
+    own = store.own(_FILE)
+    return store.read(own if own.exists() else store.path(_FILE), Settings)
+
+
+def remember(**changes: object) -> None:
+    """Saves changed settings for the next time. This run may have started with others
+    than those saved, so only the changes go in."""
+    path = store.own(_FILE)
+    with store.locked(path):
+        store.write(path, load().model_copy(update=changes))
 
 
 @dataclass(frozen=True)

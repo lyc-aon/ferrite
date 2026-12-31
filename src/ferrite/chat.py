@@ -159,6 +159,10 @@ class Turn(BaseModel, defer_build=True):
         return self.phase in _LIVE
 
     @property
+    def was_stopped(self) -> bool:
+        return self.phase in (Phase.STOPPED, Phase.STEERED)
+
+    @property
     def prompt(self) -> str | None:
         return self.input.prompt if isinstance(self.input, Prompt) else None
 

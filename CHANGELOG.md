@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- **Profiles.** `ferrite --profile tester` starts it in a role you wrote, with settings, tools and chats of its own.
+- **For other programs:** `ferrite --json` works without a window, and `FERRITE_BROWSER` lets it use a browser that is already running.
+
 ## 0.3.0 · 2026-12-30
 
 - **Versions.** The install command now gets the last release instead of whatever was pushed last. If you installed ferrite before this, run the command in the [README](README.md#install) once more to switch.

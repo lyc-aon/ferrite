@@ -507,6 +507,15 @@ def describe(call: Call) -> tuple[str, str]:
     return "Jobs" if action is Look and not target else action.title, target
 
 
+def status(call: Call, *, stopped: bool) -> Literal["running", "cancelled", "error", "done"]:
+    """How a call went. `stopped` is whether its turn was."""
+    if call.output is None:
+        return "running"
+    if call.output.failed:
+        return "cancelled" if stopped or call.output.summary == "interrupted" else "error"
+    return "done"
+
+
 def code(call: Call) -> str:
     """All of the Python code in a call, for the user."""
     if call.name == "python":

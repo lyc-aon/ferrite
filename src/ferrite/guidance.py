@@ -53,9 +53,10 @@ class Guidance:
 
 
 def discover() -> Guidance:
-    """Personal instructions first, then ancestors from the root down. No subtree scan."""
+    """Personal instructions first, then those of the profile, then ancestors from the root
+    down. No subtree scan."""
     result = Guidance()
-    paths = [store.path(_NAME).absolute()]
+    paths = [store.path(_NAME).absolute(), store.own(_NAME).absolute()]
     try:
         here = Path.cwd()
     except OSError:

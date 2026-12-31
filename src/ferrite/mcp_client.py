@@ -219,7 +219,7 @@ class Hub:
         self.close()
         self.problem = ""
         try:
-            self.servers = store.read(store.path(_FILE), Config).mcpServers
+            self.servers = store.read(store.own(_FILE), Config).mcpServers
         except FerriteError as error:
             self.servers = {}
             self.problem = str(error)
@@ -322,7 +322,7 @@ class Hub:
             ) from None
 
     def _save(self, name: str, server: Server | None) -> None:
-        path = store.path(_FILE)
+        path = store.own(_FILE)
         with store.locked(path):
             config = store.read(path, Config)
             if config.mcpServers != self.servers:

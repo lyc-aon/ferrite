@@ -136,7 +136,7 @@ class Session:
 
 
 def _folder() -> Path:
-    return store.make_folder(store.path("sessions"))
+    return store.make_folder(store.own("sessions"))
 
 
 def _create() -> tuple[Path, BinaryIO]:
