@@ -82,6 +82,7 @@ ferrite "What does this do?"     # one answer
 git diff | ferrite "Review this" # the same, with the output of another command
 ferrite -a photo.jpg -a notes.txt "Compare these"
 ferrite -c                       # go on with the last chat in this folder
+ferrite -c "And the tests?"      # the same for one answer
 ferrite --url http://HOST:PORT   # another model server
 ```
 

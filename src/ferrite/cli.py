@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
 from getpass import getpass
 
-from ferrite import attachments, guidance, store
+from ferrite import attachments, guidance, naming, sessions, store
 from ferrite.agent import Agent
 from ferrite.app import SETTINGS, App, Start, open_browser
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
@@ -64,7 +64,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_const",
         const=Start.CONTINUE,
         default=Start.NEW,
-        help="go on with the last chat in this folder",
+        help="go on with the last chat in this folder, also with a prompt",
     )
     add(
         "-r",
@@ -114,6 +114,8 @@ def main(args: Sequence[str] | None = None) -> int:
         # Here, as Ctrl+C does not get through to a wait inside of the event loop.
         if piped := _piped():
             question = f"<stdin>\n{piped}\n</stdin>\n\n{question}" if question else piped
+        if question and options.start == Start.RESUME:
+            raise FerriteError("--resume opens the chat; use -c to add a message to the last one")
         return asyncio.run(_run(options, question))
     except FerriteError as error:
         print(f"Error: {error}", file=sys.stderr)
@@ -196,6 +198,15 @@ async def _run(options: argparse.Namespace, question: str) -> int:
     files = attachments.prepare(options.attach)
     async with _backends(options.url or DEFAULT_URL) as backends:
         if question:
+            session = sessions.Session()
+            if options.start == Start.CONTINUE:
+                session = _pick_up(chat)
+                if not options.url:
+                    settings.model = chat.turns[-1].model
+            elif question != " ".join(options.prompt):
+                # Rather than after what was piped in.
+                name = naming.clean(" ".join(options.prompt) or question)
+                session.set_name(name or "Piped in", own=False)
             if chat.system is None:
                 chat.guidance = guidance.discover()
                 if notice := chat.guidance.report(brief=True):
@@ -211,6 +222,7 @@ async def _run(options: argparse.Namespace, question: str) -> int:
                     chat.set_effort(options.effort)
                 await _print_reply(backends, chat, Prompt(prompt=question, attachments=files))
             finally:
+                _save(session, chat)
                 refresh.cancel()
                 with suppress(asyncio.CancelledError):
                     await refresh
@@ -245,6 +257,23 @@ async def _backends(url: str) -> AsyncGenerator[Backends]:
             chatgpt.hang_up()
 
 
+def _pick_up(chat: Chat) -> sessions.Session:
+    """Makes `chat` the last one in this folder."""
+    if not (path := sessions.last()):
+        raise FerriteError("there is no earlier chat in this folder")
+    loaded = sessions.load(path)
+    chat.turns, chat.compactions, chat.used = loaded.turns, loaded.compactions, loaded.used
+    return loaded.session
+
+
+def _save(session: sessions.Session, chat: Chat) -> None:
+    try:
+        session.save(chat)
+    except (FerriteError, OSError) as error:
+        print(f"This chat is not saved: {error}", file=sys.stderr)
+    session.close()
+
+
 async def _show(app: App, start: Start, *, tui: bool) -> None:
     # Only what is used gets loaded, as each takes a while.
     if not tui:
@@ -276,6 +305,7 @@ async def _print_reply(backends: Backends, chat: Chat, prompt: Prompt) -> None:
     try:
         await agent.run(prompt)
     finally:
+        agent.stop()
         agent.end()
         await agent.mcp.finish()
     if not ends_line:

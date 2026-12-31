@@ -264,6 +264,12 @@ def summaries(*, current: Path | None = None) -> list[Summary]:
     return sorted(found, key=lambda chat: (chat.folder != here, -chat.changed))
 
 
+def last() -> Path | None:
+    """The chat in this folder that changed last."""
+    here = Path.cwd()
+    return next((chat.path for chat in summaries() if chat.folder == here), None)
+
+
 def search(chats: Sequence[Summary], query: str, folder: Path | None) -> list[Summary]:
     """The chats that match every word of the query, in `folder` if given."""
     words = query.lower().split()

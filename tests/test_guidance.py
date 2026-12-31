@@ -1,5 +1,6 @@
 """Project instructions load automatically and never become part of a saved turn."""
 
+import json
 import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -10,7 +11,7 @@ import pytest
 from conftest import STOP, Serve, events, make_model, text
 from test_tui import running, until, write
 
-from ferrite import cli, guidance
+from ferrite import cli, guidance, sessions
 from ferrite.backends import Backends
 from ferrite.chat import Chat, Prompt
 from ferrite.models import Json, Provider
@@ -171,6 +172,49 @@ def test_what_is_piped_in_goes_with_the_question(
     assert run(b"\x89PNG\0", "What is it?") == run(b"a" * 4_000_001, "Sum it up") == 1
     errors = capsys.readouterr().err
     assert "not text" in errors and "over 4 MB" in errors and len(asked) == 3
+
+
+def test_a_question_can_go_on_with_the_last_chat(
+    serve: Serve,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    bodies: list[Json] = []
+
+    def reply(body: Json) -> str:
+        bodies.append(body)
+        return events(text(f"answer {len(bodies)}"), STOP)
+
+    @asynccontextmanager
+    async def backends(url: str) -> AsyncGenerator[Backends]:
+        yield serve(reply)
+
+    monkeypatch.setattr(cli, "_backends", backends)
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["-c", "hello"]) == 1
+    assert "no earlier chat" in capsys.readouterr().err and not bodies
+
+    assert cli.main(["first"]) == 0
+    assert cli.main(["-c", "second"]) == 0
+    sent = json.dumps(bodies[1]["messages"])
+    assert "first" in sent and "answer 1" in sent and "second" in sent
+    (chat,) = sessions.summaries()
+    assert [turn.prompt for turn in sessions.load(chat.path).turns] == ["first", "second"]
+
+    # Another question is another chat, and the window finds both.
+    assert cli.main(["third"]) == 0
+    assert "first" not in json.dumps(bodies[2]["messages"])
+    assert len(sessions.summaries()) == 2
+    assert cli.main(["-r", "hello"]) == 1 and len(bodies) == 3
+
+    # Not while it is open elsewhere.
+    path = sessions.last()
+    assert path
+    held = sessions.load(path)
+    assert cli.main(["-c", "more"]) == 1
+    assert "open in another ferrite" in capsys.readouterr().err and len(bodies) == 3
+    held.session.close()
 
 
 async def test_commands_new_chat_and_resume(serve: Serve, project: Path):

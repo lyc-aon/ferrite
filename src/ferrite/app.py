@@ -1004,10 +1004,8 @@ class App:
         self.chats += 1
 
     def _continue_last(self) -> None:
-        here = Path.cwd()
-        last = next((chat for chat in sessions.summaries() if chat.folder == here), None)
-        if last:
-            self.open_chat(last.path)
+        if last := sessions.last():
+            self.open_chat(last)
         else:
             self.notice = "There is no earlier chat in this folder."
 
