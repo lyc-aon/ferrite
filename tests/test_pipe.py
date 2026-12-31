@@ -74,6 +74,7 @@ async def test_a_task_and_going_on_with_it(serve: Serve, monkeypatch: pytest.Mon
         ran = first["calls"][0]
         assert ran["status"] == "done" and ran["output"] == "one\ntwo\n"
         assert last["answer"] == "All **done**." and last["phase"] == "done"
+        assert last["prompt"] is None
         assert program.state["used"] > 200 and program.state["context"] == 32_768
         program.tell(do="send", text="/effort off")
         await until(lambda: program.state["effort"] == "off")
@@ -134,6 +135,18 @@ async def test_orders_that_make_no_sense(serve: Serve, monkeypatch: pytest.Monke
         await until(lambda: len(program.heard("problem")) == 4)
         program.tell(do="send", text="still there?")
         await until(lambda: program.turns and program.turns[0]["answer"] == "ok")
+
+
+async def test_what_ferrite_says_itself_has_a_label(serve: Serve, monkeypatch: pytest.MonkeyPatch):
+    job = call("c", "bash", {"command": "sleep 0.7", "background": True})
+
+    def reply(body: Json) -> str:
+        return events(*((text("ok"),) if len(body["messages"]) > 1 else job), STOP)
+
+    async with driven(App(serve(reply), Chat(), Settings()), monkeypatch) as program:
+        program.tell(do="send", text="go")
+        await until(lambda: len(program.turns) == 3)
+        assert program.turns[2]["prompt"] is None and "job" in program.turns[2]["label"].lower()
 
 
 async def test_long_output_is_cut(serve: Serve, monkeypatch: pytest.MonkeyPatch):

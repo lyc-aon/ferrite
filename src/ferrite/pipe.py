@@ -283,7 +283,9 @@ def turn_as_json(number: int, turn: Turn) -> Json:
     return {
         "is": "turn",
         "number": number,
-        "prompt": (prompt.label or prompt.prompt) if prompt else None,
+        # What ferrite itself wrote only has a label, such as for a job that ended.
+        "prompt": prompt.prompt if prompt and not prompt.label else None,
+        "label": prompt.label if prompt else "",
         "files": [file.name for file in prompt.attachments] if prompt else [],
         "phase": "failed" if isinstance(phase, Failed) else phase,
         "error": phase.failed if isinstance(phase, Failed) else "",
