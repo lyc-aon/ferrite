@@ -31,7 +31,7 @@ class Choice:
         if isinstance(self.auth, KeyAuth):
             if self.operation == Operation.KEY:
                 await self.auth.save(key)
-                return f"{name} key saved. Usage is billed to it."
+                return f"{name} key saved. What you use counts toward that account."
             self.auth.remove()
             left = f" {self.auth.service.variable} still has one." if self.auth.find() else ""
             return f"{name} key removed from this machine.{left}"

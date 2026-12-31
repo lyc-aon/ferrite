@@ -1,4 +1,4 @@
-"""The services models can come from."""
+"""The services models can come from. CONTRIBUTING.md says how to add one."""
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
@@ -8,8 +8,11 @@ from dataclasses import dataclass, field
 import httpx
 from pydantic import ValidationError
 
+from ferrite import store
 from ferrite.auth import Auth
-from ferrite.backends import anthropic, cache, deepseek, responses, retry
+from ferrite.backends import anthropic, cache, completions, deepseek, opencode, responses, retry
+from ferrite.backends.http import LazyClient
+from ferrite.backends.service import Source, Traits
 from ferrite.errors import FerriteError
 from ferrite.keys import KeyAuth
 from ferrite.models import (
@@ -25,6 +28,29 @@ from ferrite.models import (
     UserText,
 )
 from ferrite.preferences import Settings as Settings
+
+KEYED = (deepseek.Client, opencode.Client)
+"""Those that need no more than an API key."""
+
+TRAITS: dict[Provider, Traits] = {
+    Provider.SERVER: anthropic.SERVER,
+    Provider.CHATGPT: responses.TRAITS,
+    Provider.ANTHROPIC: anthropic.PLAN,
+    Provider.DEEPSEEK: deepseek.TRAITS,
+    Provider.OPENCODE: opencode.TRAITS,
+}
+
+type Keyed = deepseek.Client | completions.Client
+
+
+def keyed(http: httpx.AsyncClient | LazyClient) -> dict[Provider, Keyed]:
+    """Clients with the keys that are saved here."""
+    clients: dict[Provider, Keyed] = {}
+    for client in KEYED:
+        provider = client.service.provider
+        auth = KeyAuth(http, client.service, store.path(f"{provider}.json"))
+        clients[provider] = client(http, auth)
+    return clients
 
 
 @dataclass
@@ -79,7 +105,7 @@ class Backends:
     server: anthropic.Client
     chatgpt: responses.Client
     claude: anthropic.Subscription
-    deepseek: deepseek.Client
+    keyed: dict[Provider, Keyed]
     ratings: dict[tuple[Model, bytes], Effort] = field(
         default_factory=dict[tuple[Model, bytes], Effort]
     )
@@ -87,15 +113,16 @@ class Backends:
 
     @property
     def accounts(self) -> tuple[Auth | KeyAuth, ...]:
-        return self.chatgpt.auth, self.claude.auth, self.deepseek.auth
+        keys = (client.auth for client in self.keyed.values())
+        return self.chatgpt.auth, self.claude.auth, *keys
 
     @property
-    def _sources(self) -> dict[Provider, anthropic.Client | responses.Client]:
+    def _sources(self) -> dict[Provider, Source]:
         return {
             Provider.SERVER: self.server,
             Provider.CHATGPT: self.chatgpt,
             Provider.ANTHROPIC: self.claude,
-            Provider.DEEPSEEK: self.deepseek,
+            **self.keyed,
         }
 
     def cached(self) -> Catalog:
@@ -107,8 +134,7 @@ class Backends:
             except FerriteError:
                 continue  # Report the broken account during discovery.
             models = cache.read(file, provider) if file else []
-            if provider == Provider.ANTHROPIC:
-                self.claude.restore(models)
+            source.restore(models)
             catalog.models.extend(models)
         return catalog
 
@@ -148,22 +174,13 @@ class Backends:
         """Asks for a reply. It is complete only once `Done` arrives, so a
         connection that closes before then is an error. Closing the generator
         closes the connection, which makes the server stop generating."""
-        match provider:
-            case Provider.SERVER:
-                events, decoder = self.server.events(body), anthropic.Decoder()
-            case Provider.ANTHROPIC:
-                events, decoder = self.claude.events(body), anthropic.Decoder(subscription=True)
-            case Provider.CHATGPT:
-                events, decoder = self.chatgpt.events(body), responses.Decoder()
-            case Provider.DEEPSEEK:
-                events, decoder = self.deepseek.events(body), anthropic.Decoder()
-        async with aclosing(events):
+        decode = TRAITS[provider].decoder()
+        async with aclosing(self._sources[provider].events(body)) as events:
             async for data in events:
-                event = decoder.decode(data)
-                if event is not None:
+                for event in decode(data):
                     yield event
-                if isinstance(event, Done):
-                    return
+                    if isinstance(event, Done):
+                        return
         raise retry.TransientError("server closed the connection mid-reply")
 
     async def steer(self, provider: Provider, message: UserText) -> bool:
@@ -172,15 +189,9 @@ class Backends:
         return provider == Provider.CHATGPT and await self.chatgpt.steer(message)
 
     def scope(self, provider: Provider) -> Callable[[], str | None] | None:
-        match provider:
-            case Provider.CHATGPT:
-                return self.chatgpt.auth.cache_scope
-            case Provider.ANTHROPIC:
-                return self.claude.auth.cache_scope
-            case Provider.DEEPSEEK:
-                return self.deepseek.auth.find
-            case Provider.SERVER:
-                return None
+        """What changes when the user signs in as someone else."""
+        accounts = (auth for auth in self.accounts if auth.service.provider == provider)
+        return next((auth.cache_scope for auth in accounts), None)
 
     async def text(
         self,
@@ -217,21 +228,9 @@ class Backends:
 
 def request_body(provider: Provider, request: Request) -> Json:
     """The request in the service's format."""
-    match provider:
-        case Provider.SERVER:
-            return anthropic.body(request)
-        case Provider.ANTHROPIC:
-            return anthropic.body(request, subscription=True)
-        case Provider.CHATGPT:
-            return responses.body(request)
-        case Provider.DEEPSEEK:
-            return deepseek.body(request)
+    return TRAITS[provider].body(request)
 
 
 def with_effort(provider: Provider, body: Json, effort: Effort) -> Json:
     """The same request with another effort."""
-    match provider:
-        case Provider.SERVER | Provider.ANTHROPIC | Provider.DEEPSEEK:
-            return anthropic.with_effort(body, effort)
-        case Provider.CHATGPT:
-            return body | {"reasoning": {**body["reasoning"], "effort": effort}}
+    return TRAITS[provider].with_effort(body, effort)

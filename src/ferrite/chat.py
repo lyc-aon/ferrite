@@ -19,15 +19,7 @@ from pydantic import BaseModel, PrivateAttr
 
 from ferrite import compact, handoff, todo, tools
 from ferrite.attachments import Attachment
-from ferrite.backends import (
-    Backends,
-    Settings,
-    anthropic,
-    deepseek,
-    request_body,
-    responses,
-    with_effort,
-)
+from ferrite.backends import TRAITS, Backends, Settings, anthropic, request_body, with_effort
 from ferrite.errors import FerriteError
 from ferrite.guidance import Guidance
 from ferrite.models import (
@@ -61,11 +53,6 @@ _MAX_REPLY_TOKENS = 16_384
 _MIN_REPLY_TOKENS = 1024
 _KEEP_TOKENS = 20_000
 """Compaction keeps up to this many tokens of the latest turns as they are."""
-_MAX_SHOWN = 16 * 1024 * 1024
-"""The most that pictures and documents the model looked up may add to a request,
-in bytes. Services refuse requests that are too large."""
-_MAX_SHOWN_CLAUDE = 64 * 1024 * 1024
-"""Of the 128 MB Claude takes, which has to hold attachments and text as well."""
 _MIN_COMPACT = 3_000
 """Less than this, in bytes, is not worth compacting."""
 
@@ -195,8 +182,8 @@ class Turn(BaseModel, defer_build=True):
 
     @property
     def verbatim(self) -> Verbatim | None:
-        """The reply just as ChatGPT gave it, if all of that is known."""
-        if self.model[0] != Provider.CHATGPT or not self.usage or self.usage.cut_off:
+        """The reply just as the service gave it, if it wants that and all is known."""
+        if not TRAITS[self.model[0]].verbatim or not self.usage or self.usage.cut_off:
             return None
         kinds = [item.get("type") for item in self.sealed]
         if bool(self.answer) != ("message" in kinds):
@@ -532,11 +519,7 @@ class Chat:
         first, and the others go in after those prompts, so that no change loses
         what is cached. Nothing for models that cannot do this."""
         model, changes = self.model, dict[int, Effort]()
-        if (
-            model is None
-            or model.provider != Provider.ANTHROPIC
-            or not anthropic.takes_effort_notes(model.id)
-        ):
+        if model is None or not TRAITS[model.provider].effort_notes(model.id):
             return None, changes, None
         turns = self._context(self.compactions[-1].until if self.compactions else 0)
         first = level = next((turn.effort.on(model) for turn in turns if turn.effort), None)
@@ -694,7 +677,7 @@ class Chat:
             if last.request is not None:
                 items.append(UserText(last.request))
         turns = self._context(first, end)
-        if self.model and self.model.provider != Provider.SERVER:
+        if self.model and TRAITS[self.model.provider].handoff:
             # Dropping reasoning on a new prompt changes the cached prefix. A
             # note, however, makes the services refuse all reasoning before it.
             reasoning_from = self.compactions[-1].at - first if self.compactions else 0
@@ -721,9 +704,8 @@ class Chat:
                     verbatim = replace(verbatim, sealed=rest)
                 items.append(verbatim)
             else:
-                # Other models cannot read it, and finished turns do without,
-                # except that DeepSeek caches it with the answer.
-                needed = turn.calls or (turn.sealed and turn.model[0] == Provider.DEEPSEEK)
+                # Other models cannot read it, and most do without in finished turns.
+                needed = turn.calls or (turn.thoughts and TRAITS[turn.model[0]].keeps_thinking)
                 if index >= reasoning_from and needed and self._wrote(turn):
                     items.append(Reasoning(turn.thoughts, turn.sealed))
                 if turn.answer:
@@ -739,7 +721,9 @@ class Chat:
         """The calls whose pictures and documents the model still gets, by id:
         the latest ones. Leaving one out changes the cached prefix, so once there
         are too many, a quarter of the room is cleared at a time."""
-        limit, most = self._picture_room
+        if self.model is None:
+            return set()
+        limit, most = TRAITS[self.model.provider].pictures(self.model)
         found: list[tuple[int, str, int]] = []
         for index, turn in enumerate(turns):
             for call in turn.calls:
@@ -763,18 +747,6 @@ class Chat:
             if index + 1 == len(turns) or not isinstance(turns[index + 1].phase, Failed):
                 shown.add(id)
         return shown
-
-    @property
-    def _picture_room(self) -> tuple[int, int]:
-        """How much pictures may take, in bytes, and how many there may be."""
-        if self.model and self.model.provider == Provider.DEEPSEEK:
-            return _MAX_SHOWN, 600
-        if self.model is None or self.model.provider != Provider.ANTHROPIC:
-            return _MAX_SHOWN, 1000
-        # Claude takes 600, but only 100 on models with a smaller context.
-        if (self.model.context_len or 0) >= 1_000_000:
-            return _MAX_SHOWN_CLAUDE, 500
-        return _MAX_SHOWN, 90
 
     def aside(self, question: str) -> tuple[Provider, Json] | None:
         """A request that asks something about the chat without becoming part
@@ -908,18 +880,14 @@ class Chat:
             instructions = compact.SYSTEM + "\n\n" + compact.handoff_prompt(model)
             items = self.items(cut)
             effort = Effort.OFF.on(model)
-            if model.provider != Provider.SERVER:
+            if write_handoff := TRAITS[model.provider].handoff:
                 # Even folding passing tests would invalidate the rest of the prefix.
                 picked = turns[end - 1].picked if self.wanted == Effort.AUTO else None
                 now = (picked or self.wanted).on(model)
                 request = self._conversation(model, items, extra, now, room)
-                end_of_history = compact.END_OF_HISTORY
-                if model.provider == Provider.ANTHROPIC:
-                    body = anthropic.handoff(request, end_of_history, instructions, effort)
-                elif model.provider == Provider.DEEPSEEK:
-                    body = deepseek.handoff(request, end_of_history, instructions)
-                else:
-                    body = responses.handoff(request, end_of_history, instructions)
+                if model.context_len is not None:
+                    request = replace(request, spare=model.context_len - needed)
+                body = write_handoff(request, compact.END_OF_HISTORY, instructions, effort)
             else:
                 rules = self.system if self.system is not None else self.guidance.prompt
                 request = Request(
@@ -1046,10 +1014,11 @@ def _excerpt(text: str, limit: int) -> str:
 
 
 def _forgotten(turn: Turn, done: Done) -> int:
-    """How much of a reply is not sent back: its reasoning, unless the task
-    goes on. Where the service does not count it, its share of the text has to
-    do."""
-    if turn.phase == Phase.CALLING or turn.verbatim:
+    """How much of a reply is not sent back: its reasoning, unless the task goes
+    on or the service wants it. Where that is not counted, its share of the text
+    has to do."""
+    kept = turn.verbatim or TRAITS[turn.model[0]].keeps_thinking
+    if turn.phase == Phase.CALLING or kept:
         return 0
     if done.reasoning_tokens is not None:
         return min(done.reasoning_tokens, done.output_tokens)

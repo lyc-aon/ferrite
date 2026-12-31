@@ -13,10 +13,10 @@ from conftest import STOP, call, events, text, thinking, usage
 from ferrite import cli
 from ferrite.app import App, Start
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
-from ferrite.backends import Backends, anthropic, deepseek, responses, with_effort
+from ferrite.backends import Backends, anthropic, keyed, responses, with_effort
 from ferrite.chat import RESULTS, Chat, Prompt
 from ferrite.errors import FerriteError
-from ferrite.keys import DEEPSEEK, KeyAuth
+from ferrite.keys import KeyAuth
 from ferrite.login import Choice, Operation, choices
 from ferrite.models import Effort, Json, Model, Output, Provider
 from ferrite.preferences import Settings
@@ -38,12 +38,13 @@ class DeepSeek:
         self.replies: list[str] = []
         http = httpx.AsyncClient(transport=httpx.MockTransport(self._answer))
         self.http = http
-        self.auth = KeyAuth(http, DEEPSEEK, folder / "deepseek.json")
+        clients = keyed(http)
+        self.auth = clients[Provider.DEEPSEEK].auth
         self.backends = Backends(
             server=anthropic.Client(http, "http://local"),
             chatgpt=responses.Client(http, "http://openai", Auth(http, CHATGPT, folder / "c")),
             claude=anthropic.Subscription(http, Auth(http, ANTHROPIC, folder / "a")),
-            deepseek=deepseek.Client(http, self.auth),
+            keyed=clients,
         )
 
     def _answer(self, request: httpx.Request) -> httpx.Response:
@@ -119,7 +120,7 @@ async def test_a_key_is_checked_before_it_is_saved(
     assert "DEEPSEEK_API_KEY" in await logout.run(print)
     assert service.auth.key() == "sk-other"
     with pytest.raises(FerriteError, match="use /login"):
-        await service.backends.deepseek.models()
+        await service.backends.keyed[Provider.DEEPSEEK].models()
     monkeypatch.delenv("DEEPSEEK_API_KEY")
     assert not service.backends.cached().models
 

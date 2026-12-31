@@ -8,8 +8,7 @@ import httpx
 import pytest
 
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
-from ferrite.backends import Backends, anthropic, deepseek, responses
-from ferrite.keys import DEEPSEEK, KeyAuth
+from ferrite.backends import KEYED, Backends, anthropic, keyed, responses
 from ferrite.models import Effort, Json, Model, Provider
 
 
@@ -17,7 +16,8 @@ from ferrite.models import Effort, Json, Model, Provider
 def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Keeps the user's own files out of it."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    for client in KEYED:
+        monkeypatch.delenv(client.service.variable, raising=False)
     return tmp_path / "config" / "ferrite"
 
 
@@ -69,6 +69,27 @@ def usage(input_tokens: int, output_tokens: int = 0) -> tuple[Json, Json]:
 
 
 STOP: Json = {"type": "message_stop"}
+
+
+def offered(body: Json) -> list[str]:
+    """The names of the tools in a request, in any format."""
+    tools = (tool.get("function", tool) for tool in body.get("tools", ()))
+    return [tool["name"].removeprefix("mcp__") for tool in tools]
+
+
+def said(body: Json, answer: str) -> str:
+    """A whole reply, in the format of the request."""
+    if "input" in body:
+        return events(
+            {"type": "response.output_text.delta", "delta": answer},
+            {"type": "response.completed", "response": {}},
+        )
+    if "stream_options" in body:
+        choice = {"delta": {"content": answer}, "finish_reason": "stop"}
+        return events({"choices": [choice]}) + "data: [DONE]\n\n"
+    return events(text(answer), STOP)
+
+
 TOO_LONG = "This model's maximum context length is 32768 tokens on this server."
 
 type Serve = Callable[[Callable[[Json], httpx.Response | str]], Backends]
@@ -98,7 +119,7 @@ async def serve(config: Path) -> AsyncIterator[Serve]:
             claude=anthropic.Subscription(
                 client, Auth(client, ANTHROPIC, config / "anthropic.json")
             ),
-            deepseek=deepseek.Client(client, KeyAuth(client, DEEPSEEK, config / "deepseek.json")),
+            keyed=keyed(client),
         )
 
     yield serve

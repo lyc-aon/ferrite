@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from conftest import STOP, Serve, call, events, make_model, text
+from conftest import STOP, Serve, call, events, make_model, offered, text
 from pydantic import ValidationError
 from test_tui import answer, running, until, write
 
@@ -46,11 +46,10 @@ def test_only_enabled_tools_are_offered(provider: Provider):
     settings = Settings(access="Read only", web=False)
     chat = Chat(model=make_model(provider=provider), settings=settings)
     body = chat.ask(Prompt(prompt="go")).body
-    names = [tool["name"].removeprefix("mcp__") for tool in body["tools"]]
-    assert names == ["read", "todo", "ask"]
+    assert offered(body) == ["read", "todo", "ask"]
     chat.clear()
     settings.access = "Off"
-    assert not chat.ask(Prompt(prompt="go")).body["tools"]
+    assert not offered(chat.ask(Prompt(prompt="go")).body)
 
 
 async def test_disabled_tools_cannot_be_called_even_by_name(serve: Serve, tmp_path: Path):

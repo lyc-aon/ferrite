@@ -30,25 +30,23 @@ type Seconds = Annotated[float, BeforeValidator(_from_parts), PlainSerializer(_t
 
 
 class Provider(StrEnum):
-    SERVER = "server"
-    """The server at `--url`."""
-    CHATGPT = "chatgpt"
-    """OpenAI, on the user's ChatGPT plan."""
-    ANTHROPIC = "anthropic"
-    DEEPSEEK = "deepseek"
-    """With an API key."""
+    """Each has a name for files and commands, and one for the user."""
 
-    @property
-    def source(self) -> str:
-        match self:
-            case Provider.SERVER:
-                return "local server"
-            case Provider.CHATGPT:
-                return "ChatGPT plan"
-            case Provider.ANTHROPIC:
-                return "Anthropic"
-            case Provider.DEEPSEEK:
-                return "DeepSeek"
+    source: str
+
+    def __new__(cls, value: str, source: str) -> "Provider":
+        provider = str.__new__(cls, value)
+        provider._value_ = value
+        provider.source = source
+        return provider
+
+    SERVER = "server", "local server"
+    """The server at `--url`."""
+    CHATGPT = "chatgpt", "ChatGPT plan"
+    ANTHROPIC = "anthropic", "Anthropic"
+    # With an API key.
+    DEEPSEEK = "deepseek", "DeepSeek"
+    OPENCODE = "opencode", "OpenCode Go"
 
 
 class Effort(StrEnum):
@@ -251,6 +249,8 @@ class Request:
     """Whether the model may use tools. It is told about them regardless, as
     services want to know the tools a conversation used."""
     definitions: tuple[Tool, ...] | None = None
+    spare: int | None = None
+    """How much of the context is left for thinking, if that is known to be tight."""
     cache: str | None = None
     """What to call a growing conversation, always the same, so that the service
     finds what it has cached of it. `None` for a one-off prompt."""

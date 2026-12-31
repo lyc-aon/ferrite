@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from conftest import STOP, Serve, call, events, make_model, text, thinking
+from conftest import STOP, Serve, call, events, make_model, said, text, thinking
 from tern_sdk import Key
 from test_tui import running, until, write
 
@@ -15,6 +15,7 @@ from ferrite import sessions
 from ferrite.agent import Agent
 from ferrite.attachments import prepare
 from ferrite.auth import Auth
+from ferrite.backends import KEYED
 from ferrite.chat import CONTINUE, RESULTS, Chat, Failed, Phase, Prompt
 from ferrite.models import (
     Answer,
@@ -35,17 +36,13 @@ async def test_a_one_request_cue_not_a_prompt(
     provider: Provider, serve: Serve, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(Auth, "token", AsyncMock(return_value="test-only"))
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    for client in KEYED:
+        monkeypatch.setenv(client.service.variable, "test-only")
     bodies: list[Json] = []
 
     def reply(body: Json) -> str:
         bodies.append(body)
-        if provider == Provider.CHATGPT:
-            return events(
-                {"type": "response.output_text.delta", "delta": "second"},
-                {"type": "response.completed", "response": {}},
-            )
-        return events(text("second"), STOP)
+        return said(body, "second")
 
     model = make_model(provider=provider)
     backend = serve(reply)

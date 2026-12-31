@@ -100,7 +100,7 @@ class ModelDialog(Dialog[Model | Choice | Literal["sign-in"] | str]):
         if app.is_loading and not options:
             options.append(Option("Looking for models…", disabled=True))
         elif not app.is_loading:
-            options.append(Option("Accounts · ChatGPT, Anthropic, DeepSeek", id=SIGN_IN))
+            options.append(Option("Accounts · sign in or add an API key", id=SIGN_IN))
         rows.clear_options()
         rows.add_options(options)
         ids = [option.id for option in options]

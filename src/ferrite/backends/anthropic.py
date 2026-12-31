@@ -4,23 +4,17 @@ import json
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
 
 import httpx
 from pydantic import AliasChoices, BaseModel, Field
 
 from ferrite import tools
 from ferrite.auth import OAUTH_BETA, Auth
-from ferrite.backends import cache, sse
-from ferrite.backends.http import (
-    MODELS_TIMEOUT,
-    LazyClient,
-    api_error,
-    check,
-    parse,
-    transport_error,
-)
+from ferrite.backends import cache, service
+from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, api_error, check
+from ferrite.backends.service import MAX_SHOWN, Traits, single
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -98,6 +92,10 @@ _CLAUDE_BETAS = (
 )
 
 
+_MAX_SHOWN = 64 * 1024 * 1024
+"""Of the 128 MB Claude takes, which has to hold attachments and text as well."""
+
+
 def _wire_name(name: str) -> str:
     """OAuth tool names match Hermes Agent's double-underscore wire format."""
     if name.startswith(_MCP_TOOL_PREFIX):
@@ -109,12 +107,11 @@ def _local_name(name: str) -> str:
     return name.removeprefix(_MCP_TOOL_PREFIX)
 
 
-class Client:
+class Client(service.Client):
     def __init__(
         self, http: httpx.AsyncClient | LazyClient, base_url: str, api_key: str | None = None
     ) -> None:
-        self._http = http
-        self._base_url = base_url.rstrip("/")
+        super().__init__(http, base_url)
         self._headers = {"anthropic-version": "2023-06-01"}
         if api_key:
             self._headers["x-api-key"] = api_key
@@ -136,11 +133,6 @@ class Client:
             for entry in listed.data
         ]
 
-    async def events(self, body: Json) -> AsyncGenerator[Json]:
-        async with self.reply(body) as response:
-            async for data in sse.events(response.aiter_bytes()):
-                yield parse(data)
-
     @asynccontextmanager
     async def reply(self, body: Json) -> AsyncGenerator[httpx.Response]:
         async with self._send("POST", "/v1/messages", json=body) as response:
@@ -148,33 +140,6 @@ class Client:
 
     async def _request_headers(self, body: Json | None) -> dict[str, str]:
         return self._headers
-
-    async def _check(self, response: httpx.Response) -> None:
-        await check(response)
-
-    @asynccontextmanager
-    async def _send(self, method: str, path: str, **options: Any) -> AsyncGenerator[httpx.Response]:
-        headers = await self._request_headers(options.get("json"))
-        request = self._http.stream(method, self._base_url + path, headers=headers, **options)
-        connected = False
-        try:
-            async with request as response:
-                connected = True
-                await self._check(response)
-                yield response
-        except httpx.InvalidURL as error:
-            raise FerriteError(f"{self._base_url} is not an address") from error
-        except httpx.TransportError as error:
-            if connected:
-                raise transport_error("reply interrupted", error) from error
-            match error:
-                case httpx.TimeoutException():
-                    reason = "it did not answer"
-                case httpx.ConnectError():
-                    reason = "nothing answers there"
-                case _:
-                    reason = "the connection broke"
-            raise transport_error(f"cannot reach {self._base_url}: {reason}", error) from error
 
 
 class Subscription(Client):
@@ -579,3 +544,25 @@ class Decoder:
             case _:
                 pass
         return None
+
+
+def _claude_room(model: Model) -> tuple[int, int]:
+    # Claude takes 600, but only 100 on models with a smaller context.
+    if (model.context_len or 0) >= 1_000_000:
+        return _MAX_SHOWN, 500
+    return MAX_SHOWN, 90
+
+
+SERVER = Traits(
+    body=body,
+    with_effort=with_effort,
+    decoder=lambda: single(Decoder().decode),
+)
+PLAN = Traits(
+    body=partial(body, subscription=True),
+    with_effort=with_effort,
+    decoder=lambda: single(Decoder(subscription=True).decode),
+    handoff=handoff,
+    pictures=_claude_room,
+    effort_notes=takes_effort_notes,
+)

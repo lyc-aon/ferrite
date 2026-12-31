@@ -8,6 +8,7 @@ from conftest import STOP, Serve, events, make_model, text
 from test_edits import use
 
 from ferrite import compact, handoff, sessions
+from ferrite.backends import KEYED
 from ferrite.chat import RESULTS, Chat, Input, Prompt
 from ferrite.models import Answer, Call, CallMade, Done, Json, Output, Provider, ToolResult
 
@@ -74,18 +75,21 @@ async def test_summary_has_its_own_role_and_sees_old_results_in_full(
         history = history[:-1]
     else:
         assert "cache_control" not in data
-        choice = body["tool_choice"]
-        # DeepSeek would lose what is cached.
-        wanted = "auto" if provider == Provider.DEEPSEEK else "none"
-        assert (choice if provider == Provider.CHATGPT else choice["type"]) == wanted
+        # The services in KEYED would lose what is cached.
+        keyed = provider in [client.service.provider for client in KEYED]
+        wanted = (None, {"type": "auto"}) if keyed else ("none", {"type": "none"})
+        assert body.get("tool_choice") in wanted
     if provider == Provider.CHATGPT:
         assert history[-1]["role"] == "developer"
         assert "Write the handoff note" in history[-1]["content"]
         history = history[:-1]
     if provider == Provider.DEEPSEEK:
         assert "Do not call tools" in history[-1]["content"].pop()["text"]
+    elif "stream_options" in body:
+        assert "Do not call tools" in history[-1]["content"]
+        history = history[:-1]
     last = history[-1]["content"]
-    assert (last if provider == Provider.CHATGPT else last[-1]["text"]) == compact.END_OF_HISTORY
+    assert (last if isinstance(last, str) else last[-1]["text"]) == compact.END_OF_HISTORY
     assert "Write the handoff note" in data and "Write the handoff note" not in str(history)
     assert "new result" not in data
     assert all(json.dumps(c.result)[1:-1] in data for c in chat.turns[0].calls)

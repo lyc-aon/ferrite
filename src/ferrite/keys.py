@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class KeyService:
     provider: Provider
-    name: str
     page: str
     """Where to get a key."""
     check: str
@@ -28,14 +27,9 @@ class KeyService:
     variable: str
     """The environment variable that can hold it."""
 
-
-DEEPSEEK = KeyService(
-    Provider.DEEPSEEK,
-    "DeepSeek",
-    "https://platform.deepseek.com/api_keys",
-    "https://api.deepseek.com/v1/models",
-    "DEEPSEEK_API_KEY",
-)
+    @property
+    def name(self) -> str:
+        return self.provider.source
 
 
 class _Saved(BaseModel):
@@ -58,6 +52,9 @@ class KeyAuth:
         """The key: the one saved here, else the one in the environment."""
         saved = store.read(self._path, _Saved).key
         return saved or os.environ.get(self.service.variable, "").strip() or None
+
+    # A chat goes on after an error only if this has not changed.
+    cache_scope = find
 
     def key(self) -> str:
         if key := self.find():

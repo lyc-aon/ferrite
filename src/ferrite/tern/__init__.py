@@ -451,7 +451,7 @@ class Window:
                 ui.item(
                     "Accounts",
                     key=str(row),
-                    detail="ChatGPT, Anthropic, DeepSeek",
+                    detail="Sign in or add an API key",
                     on_click=lambda _: self._pick(row),
                 )
             )

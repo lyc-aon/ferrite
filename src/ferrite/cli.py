@@ -12,26 +12,32 @@ from ferrite import attachments, guidance, store
 from ferrite.agent import Agent
 from ferrite.app import SETTINGS, App, Start, open_browser
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
-from ferrite.backends import Backends, Settings, anthropic, deepseek, http, responses
+from ferrite.backends import KEYED, Backends, Settings, anthropic, http, keyed, responses
 from ferrite.chat import Chat, Failed, Phase, Prompt
 from ferrite.errors import FerriteError
-from ferrite.keys import DEEPSEEK, KeyAuth
 from ferrite.login import Menu, Operation, choices
 from ferrite.models import Answer, Event
 
 DEFAULT_URL = "http://127.0.0.1:30000"
 
-DESCRIPTION = """\
+_KEYS = [client.service for client in KEYED]
+_LOGINS = "|".join(["chatgpt", "anthropic", *(key.provider for key in _KEYS)])
+_VARIABLES = "\n".join(
+    f"{key.variable} is used for {key.name} unless ferrite login saved a key." for key in _KEYS
+)
+
+DESCRIPTION = f"""\
 ferrite: chat with a model, in Tern or any other terminal
 
-Uses an Anthropic-compatible server, ChatGPT, Anthropic or DeepSeek.
-Run ferrite login [chatgpt|anthropic|deepseek] or ferrite logout, or type /login in chat.
+Uses an Anthropic-compatible server, a ChatGPT or Claude plan, or a service with an API key.
+Run ferrite login [{_LOGINS}]
+or ferrite logout, or type /login in chat.
 
 Without a prompt, opens a chat. With one, prints the reply and exits."""
 
-EPILOG = """\
+EPILOG = f"""\
 FERRITE_API_KEY is sent to that server as x-api-key when set.
-DEEPSEEK_API_KEY is used for DeepSeek unless ferrite login saved a key.
+{_VARIABLES}
 
 To reach a model server on another machine:
   ssh -fN -L 30000:127.0.0.1:30000 HOST"""
@@ -126,7 +132,8 @@ def _pick(menu: Menu) -> int | None:
 async def _account_command(command: str, args: list[str]) -> int:
     if args in (["-h"], ["--help"]):
         slot = "NUMBER" if command == "logout" else "NUMBER|new"
-        print(f"usage: ferrite {command} [chatgpt|anthropic [{slot}] | deepseek]")
+        print(f"usage: ferrite {command} [{_LOGINS}] [{slot}]")
+        print(f"{slot} chooses among several ChatGPT or Anthropic accounts.")
         return 0
 
     def launch(url: str) -> None:
@@ -206,9 +213,7 @@ async def _backends(url: str) -> AsyncGenerator[Backends]:
                 server=anthropic.Client(client, url, os.environ.get("FERRITE_API_KEY")),
                 chatgpt=chatgpt,
                 claude=anthropic.Subscription(client, claude),
-                deepseek=deepseek.Client(
-                    client, KeyAuth(client, DEEPSEEK, store.path("deepseek.json"))
-                ),
+                keyed=keyed(client),
             )
         finally:
             chatgpt.hang_up()

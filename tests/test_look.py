@@ -11,10 +11,9 @@ from test_edits import use
 from test_tui import running, until, write
 from textual.widgets import Static
 
-from ferrite import chat as chats
 from ferrite import sessions
 from ferrite.attachments import Attachment
-from ferrite.backends import anthropic, responses
+from ferrite.backends import anthropic, responses, service
 from ferrite.chat import RESULTS, Chat, Failed, Phase, Prompt
 from ferrite.models import (
     Answer,
@@ -126,7 +125,7 @@ async def test_only_the_latest_pictures_go_out(tmp_path: Path, monkeypatch: pyte
     chat = await looked(picture)
     output = chat.turns[0].calls[0].output
     assert output
-    monkeypatch.setattr(chats, "_MAX_SHOWN", output.files[0].encoded * 2)
+    monkeypatch.setattr(service, "MAX_SHOWN", output.files[0].encoded * 2)
     for id in ("2", "3"):
         chat.ask(RESULTS)
         await look(chat, picture, id)
@@ -166,7 +165,7 @@ def test_pictures_leave_in_steps_and_never_come_back(monkeypatch: pytest.MonkeyP
         items = (item for item in chat.items() if isinstance(item, ToolResult))
         return [i for i, item in enumerate(items) if item.files]
 
-    monkeypatch.setattr(chats, "_MAX_SHOWN", 8_000)
+    monkeypatch.setattr(service, "MAX_SHOWN", 8_000)
     chat = Chat(model=make_model())
     firsts = [look(chat, 1_000)[0] for _ in range(16)]
     # Two at a time, so every other new picture leaves the cached prefix alone.
@@ -176,7 +175,8 @@ def test_pictures_leave_in_steps_and_never_come_back(monkeypatch: pytest.MonkeyP
     assert look(chat, 9_000) == []
 
     # Many small ones count too: Claude takes only so many in a request.
-    monkeypatch.setattr(chats, "_MAX_SHOWN_CLAUDE", 8_000)
+    monkeypatch.setattr(anthropic, "_MAX_SHOWN", 8_000)
+    monkeypatch.setattr(anthropic, "MAX_SHOWN", 8_000)
     for context, most in ((200_000, 90), (1_000_000, 500)):
         chat = Chat(model=make_model(provider=Provider.ANTHROPIC, context_len=context))
         counts = [len(look(chat, *[1] * 30)) for _ in range(most // 30 + 4)]

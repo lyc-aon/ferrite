@@ -6,7 +6,7 @@ It caches by itself. What is cached belongs to one effort level, and is lost if
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -14,13 +14,11 @@ from pydantic import BaseModel
 
 from ferrite.backends import anthropic, cache
 from ferrite.backends.http import MODELS_TIMEOUT, LazyClient, check
-from ferrite.keys import KeyAuth
-from ferrite.models import Effort, Json, Model, Provider, Request, UserText
+from ferrite.backends.service import MAX_SHOWN, Traits, asking_on, single
+from ferrite.keys import KeyAuth, KeyService
+from ferrite.models import Effort, Json, Model, Provider
 
-URL = "https://api.deepseek.com"
 _LEVELS = [effort for effort in Effort if effort not in (Effort.AUTO, Effort.OFF)]
-_THINKING_ROOM = 32_768
-"""Thinking counts toward the length of a reply."""
 _EXPLANATIONS = {"authentication_error": "DeepSeek does not accept the key; use /login"}
 
 
@@ -41,8 +39,16 @@ class _Models(BaseModel):
 
 
 class Client(anthropic.Client):
+    url = "https://api.deepseek.com"
+    service = KeyService(
+        Provider.DEEPSEEK,
+        page="https://platform.deepseek.com/api_keys",
+        check=f"{url}/v1/models",
+        variable="DEEPSEEK_API_KEY",
+    )
+
     def __init__(self, http: httpx.AsyncClient | LazyClient, auth: KeyAuth) -> None:
-        super().__init__(http, URL)
+        super().__init__(http, self.url)
         self.auth = auth
 
     def cache_path(self) -> Path | None:
@@ -56,7 +62,6 @@ class Client(anthropic.Client):
         await check(response, _EXPLANATIONS.get)
 
     async def models(self) -> list[Model]:
-        """None without a key."""
         if not self.auth.find():
             return []
         async with self._send("GET", "/v1/models", timeout=MODELS_TIMEOUT) as response:
@@ -82,13 +87,12 @@ class Client(anthropic.Client):
             yield response
 
 
-def body(request: Request) -> Json:
-    return anthropic.body(request, signed=True)
-
-
-def handoff(request: Request, end: str, instructions: str) -> Json:
-    """Asks for a note at the end of the conversation, leaving all before it as it
-    was. Forbidding tools or lowering the effort would lose what is cached."""
-    instructions += "\nDo not call tools. Return only the note."
-    items = [*request.items, UserText(end), UserText(instructions)]
-    return body(replace(request, items=items, max_tokens=request.max_tokens + _THINKING_ROOM))
+_body = partial(anthropic.body, signed=True)
+TRAITS = Traits(
+    body=_body,
+    with_effort=anthropic.with_effort,
+    decoder=lambda: single(anthropic.Decoder().decode),
+    handoff=asking_on(_body),
+    keeps_thinking=True,
+    pictures=lambda _: (MAX_SHOWN, 600),
+)

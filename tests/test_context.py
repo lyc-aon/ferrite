@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from conftest import STOP, Serve, call, events, make_model, text
+from conftest import STOP, Serve, call, events, make_model, offered, text
 from test_edits import use
 
 from ferrite import sessions, suggest, tools
@@ -190,7 +190,7 @@ def test_suggestions_keep_recent_style_constraints_and_last_question(provider: P
     aside = chat.aside(suggest.PROMPT)
     assert aside and aside[0] == provider
     body = aside[1]
-    assert not body["tools"]
+    assert not offered(body)
     data = json.dumps(body)
     assert len(data) < 7000
     for included in ("request 9", "yeah check", "don't commit", "Fixed it.", "Run the tests?"):

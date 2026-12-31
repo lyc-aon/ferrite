@@ -138,7 +138,13 @@ def api_error(
     lower = message.lower()
     code = str(error.get("code") or error.get("type") or "")
     if code == "context_length_exceeded" or any(
-        words in lower for words in ("maximum context length", "prompt is too long")
+        words in lower
+        for words in (
+            "maximum context length",
+            "prompt is too long",
+            "context window",
+            "model token limit",
+        )
     ):
         return TooLongError(message)
     if explanation := explain(code):

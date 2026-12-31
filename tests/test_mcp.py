@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from conftest import STOP, Serve, call, events, make_model, text
+from conftest import STOP, Serve, call, events, make_model, offered, text
 from test_tui import answer, running, until, write
 
 from ferrite import store, tools
@@ -183,7 +183,7 @@ async def test_mcp_in_settings(serve: Serve):
         for provider in Provider:
             chat = Chat(model=make_model(provider=provider))
             body = chat.ask(Prompt(prompt="hi"), extra=(tool,)).body
-            assert body["tools"][-1]["name"].removeprefix("mcp__") == tool.name
+            assert offered(body)[-1] == tool.name
         await write(user, tui, "/mcp remove demo")
         assert not hub.connections
         await hub.finish()

@@ -26,6 +26,7 @@ from ferrite.backends.http import (
     parse,
     transport_error,
 )
+from ferrite.backends.service import Source, Traits, single
 from ferrite.errors import FerriteError
 from ferrite.models import (
     Answer,
@@ -111,7 +112,7 @@ class _Models(BaseModel):
     models: list[_Entry]
 
 
-class Client:
+class Client(Source):
     def __init__(
         self,
         http: httpx.AsyncClient | LazyClient,
@@ -352,7 +353,7 @@ def body(request: Request) -> Json:
     return body
 
 
-def handoff(request: Request, end: str, instructions: str) -> Json:
+def handoff(request: Request, end: str, instructions: str, _: Effort) -> Json:
     """Asks for a note at the end of the conversation, leaving what is cached of
     it as it was. `tool_choice` is not part of that, but the effort is, and
     ChatGPT plans refuse the `configuration_update` that would lower it."""
@@ -363,6 +364,10 @@ def handoff(request: Request, end: str, instructions: str) -> Json:
         {"role": "developer", "content": instructions},
     ]
     return payload
+
+
+def with_effort(body: Json, effort: Effort) -> Json:
+    return body | {"reasoning": {**body["reasoning"], "effort": effort}}
 
 
 def _input(items: Iterable[Item]) -> list[Json]:
@@ -490,3 +495,12 @@ def _done(response: Json, *, cut_off: bool = False, steered: bool = False) -> Do
         cached_tokens=inputs.get("cached_tokens") or 0,
         steered=steered,
     )
+
+
+TRAITS = Traits(
+    body=body,
+    with_effort=with_effort,
+    decoder=lambda: single(Decoder().decode),
+    handoff=handoff,
+    verbatim=True,
+)
