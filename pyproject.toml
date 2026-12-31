@@ -49,6 +49,8 @@ addopts = "--numprocesses=auto --maxprocesses=12 --dist=worksteal"
 [tool.pyright]
 include = ["src", "tests"]
 typeCheckingMode = "strict"
+# The oldest one ferrite runs on.
+pythonVersion = "3.12"
 
 [tool.ruff]
 line-length = 100
