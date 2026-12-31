@@ -24,7 +24,7 @@ Repository = "https://github.com/lyc-aon/ferrite"
 ferrite = "ferrite.cli:main"
 
 [dependency-groups]
-dev = ["pyright>=1.1.400", "pytest>=8.4", "pytest-asyncio>=1.0", "ruff>=0.12"]
+dev = ["pyright>=1.1.400", "pytest>=8.4", "pytest-asyncio>=1.0", "pytest-xdist>=3.8", "ruff>=0.12"]
 
 [build-system]
 requires = ["hatchling"]
@@ -43,6 +43,8 @@ include = ["src", "tests", "README.md", "LICENSE"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# Most tests wait more than they compute. Add -n0 to run them one by one.
+addopts = "--numprocesses=auto --maxprocesses=12 --dist=worksteal"
 
 [tool.pyright]
 include = ["src", "tests"]
