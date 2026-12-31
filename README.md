@@ -1,35 +1,62 @@
 # ferrite
 
-A small, experimental agent harness in Python, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal and as text in any other. It talks to local models, OpenAI, Anthropic and DeepSeek.
+A small, experimental agent harness in Python, drawn natively in the [Tern](https://github.com/stencil-hq/tern) terminal and as text in any other. Use it with your ChatGPT or Claude plan, DeepSeek, OpenCode Go or a model on your own machine.
 
-![ferrite reading its own source to explain how compaction works](docs/chat.png)
+![ferrite made four slow functions faster, and shows their times before and after in a table and a chart](docs/chat.png)
 
 > [!WARNING]
 > The model changes files and runs shell commands and Python code without asking first, with everything your user account may do. A mistake can delete or change files. Use it where you can live with that. Web pages and files it reads can also try to talk it into something.
 
+## Models
+
+| Provider | How you sign in | |
+|---|---|---|
+| **OpenAI** | ChatGPT plan, in the browser | Uses the same service as Codex, but says that it is ferrite. No Codex installation is needed, and one you have keeps its own sign-in. OpenAI does not document this service for other apps, so it can change. |
+| **Anthropic** | Claude plan, in the browser | An unofficial integration that sends requests the way Claude Code does. [Anthropic does not allow third-party applications to use Claude subscription credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and may reject requests. |
+| **DeepSeek** | [API key](https://platform.deepseek.com/api_keys) | Billed by use. Flash sees pictures; Pro does not. |
+| **OpenCode Go** | [API key](https://opencode.ai/console) | A subscription to GLM, Kimi, Qwen, MiniMax and others. New, and not yet tried with a real subscription: please [report](https://github.com/lyc-aon/ferrite/issues) what does not work. |
+| **Your own server** | `--url` | Any server with the Anthropic Messages API. Tested with SGLang and Qwen4 35B. |
+
+Is yours missing? Most services with an API key take [one short file](CONTRIBUTING.md#add-a-provider).
+
 ## What it does
 
-- **Local models** on any server that speaks the Anthropic Messages API. Tested with SGLang and Qwen4 35B.
-- **OpenAI models** on your ChatGPT plan. Ferrite signs in the way Codex does and uses the same service, but says that it is ferrite, as [Hermes Agent](https://github.com/NousResearch/hermes-agent) and [Oh My Pi](https://github.com/can1357/oh-my-pi) do. No Codex installation is needed, and one you have keeps its own sign-in. Usage counts toward your plan, and the composer shows how much is left. OpenAI does not document this service for other apps, so it can change.
-- **Anthropic models** through direct browser OAuth and the Messages API, without a Claude Code installation. Ferrite uses the same native OAuth request format as [Hermes Agent](https://github.com/NousResearch/hermes-agent): Claude Code betas and headers, the Claude Code system marker, and `mcp__` tool names mapped back to Ferrite's tools. This is an unofficial integration. [Anthropic does not allow third-party applications to use Claude subscription credentials](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) and may reject requests.
-- **DeepSeek models** with your own [API key](https://platform.deepseek.com/api_keys), billed by use. Flash sees pictures; Pro does not.
-- **Shell commands**, with their output live in the chat. Esc stops a command and everything it started.
-- **Python**, in a session that stays open for the whole chat, so what the model has loaded or defined is still there for its next step. It sees the charts and pictures its code makes. It uses the project's own Python if there is a `.venv`, and otherwise yours. Esc stops the code but keeps the session.
-- **Background jobs** for servers and long builds. When one ends, the model is told and goes on with its work, unless you had stopped it. `/jobs` lists and stops them; they end when ferrite closes or the chat is left.
-- **Reading files and folders**, in parts sized to the model's context. Ferrite always reads the file again when asked. If the same complete text is still in context, it can send a short reminder instead of a second copy. The full result stays in the chat. Models that can see also look at pictures and PDFs this way, such as a screenshot they just made. ferrite also knows where its own source is, so you can ask it about itself.
-- **Parallel reads.** When the model requests independent file reads, folder listings, web pages or searches together, up to four run at once. Results appear as they finish and go back to the model in request order. Edits, writes, shell commands, Python and job controls still run one call at a time, in order.
-- **Searching the web and reading pages** as plain text. Searches go to [Exa](https://exa.ai), which allows some without a key; set `EXA_API_KEY` to use your own.
-- **Interactive pages** through [Python's `browser` helper](#interactive-pages). Watch the model use a native picture-in-picture browser in Tern, or run it headlessly.
-- **Editing and writing files**, with a diff of every change in the chat. Edits replace exact text, and are refused if it is missing or not unique.
-- **A to-do list** for longer work, which the model keeps while you watch, as in [Oh My Pi](https://github.com/can1357/oh-my-pi). It stands over the composer: in Tern as a pill that opens to the whole list, elsewhere with the tasks at hand. It survives compaction, `/resume` and rewinding. If the model stops with tasks left, it is asked once to go on, unless it asked you something.
-- **Questions in a form.** When a choice is yours, the model can ask, several questions at once if need be. One is open at a time, and an answer opens the next. Pick with ↑/↓ and Enter or a click, tick several with Space, go back with Tab and ⇧Tab, or just type an answer of your own. The last answer sends them; Submit sends what there is.
-- **Attachments.** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
-- **Diagrams, sketches and math** in replies, in Tern. The model writes them as Mermaid, SVG and TeX, and Tern draws them in your theme's colors.
+**Tools**
+
+- **Shell commands**, with their output live in the chat, and **background jobs** for servers and long builds. When a job ends, the model is told and goes on with its work.
+- **Python**, in a session that stays open for the whole chat, so what the model has loaded or defined is still there for its next step. It sees the charts and pictures its code makes. It uses the project's own Python if there is a `.venv`, and otherwise yours.
+- **Reading and editing files**, with a diff of every change in the chat. Models that can see also look at pictures and PDFs, such as a screenshot they just made.
+- **Searching the web and reading pages.** Searches go to [Exa](https://exa.ai), which allows some without a key; set `EXA_API_KEY` to use your own.
+- **[Interactive pages](#interactive-pages)**: the model uses a browser you can watch in a picture-in-picture in Tern, or a headless one elsewhere.
+- **[MCP servers](#mcp-tool-servers)**, with each tool allowed one by one.
+- Up to four reads and searches run at once. Everything that changes something runs in order.
+
+**Working together**
+
+- **[Steer it while it works](#while-ferrite-works).** A message does not have to wait for a long command to finish, and commands such as `/usage` work at any time.
+- **A to-do list** for longer work, which the model keeps while you watch. It survives compaction, `/resume` and rewinding. If the model stops with tasks left, it is asked once to go on.
+- **Questions in a form.** When a choice is yours, the model can ask, several questions at once if need be. Pick with ↑/↓ and Enter or a click, tick several with Space, go back with ⇧Tab, or just type an answer of your own.
+- **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. `/suggest` turns them off.
+
+![A form with three questions, the first one open](docs/questions.png)
+
+**Long chats**
+
+- **Compaction.** At 80% full by default, the model writes a handoff with the task, the evidence and the next steps. Recent turns stay as they are, and it can still look up any earlier tool result.
+- **Saved chats.** `/resume` lists those of all folders, this one's first. Each gets a name and, in Tern, an icon from a model. A chat open in another ferrite is locked.
+- **[Rewind](#rewind-a-conversation)** to an earlier message in a separate chat, or type `.` to [go on](#continue-a-task) after a stop.
+- **[Prompt caching](#prompt-caching)** with every provider that has it, so long chats stay quick and cheap.
+
+**In the window**
+
+- **Diagrams, sketches and math** in replies, in Tern, in your theme's colors.
 - **Charts under tables**, in Tern. If a table compares numbers of one kind, ferrite adds bars, or lines where the rows follow each other in time. They come from the table itself, not from the model.
-- **Compaction.** At 80% full by default, the model writes a handoff with the task, technical evidence and next steps. Ferrite keeps recent turns and records earlier requests, file operations, commands and Python assignments. The model gets the whole older history to judge what still matters. For local models, Ferrite folds runs of passing tests. If that no longer fits its context, it is summarized in pieces and the last message is sent again.
-- **Saved chats.** Tern and the text interface share the same chats. `/resume` lists all folders, with this folder's chats first and the newest first in each group. Press Tab to switch between this folder and all folders. A lock marks a chat open in another Ferrite; use `/new` there or quit it before resuming here. Each chat gets a name from a model, which also shows on the tab, and an icon in Tern: GPT-6 Luna names chats with OpenAI models, and a local model names its own.
-- **Suggested messages.** After a reply, the model guesses what you might say next; Tab takes the guess. Each guess is an extra request with excerpts from up to four recent exchanges, without attachments or tool results. `/suggest` turns them off.
-- **Effort levels** that match what each model really has, plus `auto`. Auto asks the same model to rate just the new request (not the chat or file contents), from low through xhigh where supported. Choose max explicitly for maximum reasoning. A single available level or a repeated rating in the same run needs no extra request. If rating fails or takes over four seconds, Ferrite uses high or the closest available level.
+- **[Attachments](#sending-files).** Tern shows zoomable images, PDF previews and native audio and video players. Text terminals show color thumbnails, first pages, waveforms and sampled frames.
+- **Effort levels** that match what each model really has, plus `auto`, which asks the same model to rate each new request, from low through xhigh. Choose max yourself. If the rating takes over four seconds, ferrite uses high.
+
+Ferrite also knows where its own source is, so you can ask it about itself.
+
+The to-do list and the question form follow [Oh My Pi](https://github.com/can1357/oh-my-pi), and the Anthropic sign-in follows [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
 ## Install
 
@@ -48,7 +75,7 @@ ferrite                          # chat
 ferrite login                    # choose a provider or saved account
 ferrite login chatgpt            # sign in with ChatGPT
 ferrite login anthropic          # sign in with Anthropic
-ferrite login deepseek           # add a DeepSeek API key
+ferrite login deepseek           # add an API key; also: opencode
 ferrite logout                   # sign out of one account
 ferrite --tui                    # chat drawn as text, even in Tern
 ferrite "What does this do?"     # one answer
@@ -65,7 +92,7 @@ Choose **Add account** to keep another login, or use `ferrite login chatgpt new`
 
 Signing out clears the selected account's tokens locally. For ChatGPT it also requests revocation. Anthropic sign-out is local only.
 
-Ferrite checks a DeepSeek key before saving it to `deepseek.json` in its config folder, which only your user can read. Without a saved key it uses `DEEPSEEK_API_KEY`. `/logout deepseek` removes the saved one.
+Ferrite checks an API key before saving it to a file of its own in the config folder, which only your user can read. Without a saved key it uses `DEEPSEEK_API_KEY` or `OPENCODE_API_KEY`. `/logout deepseek` removes the saved one.
 
 | Command | |
 |---|---|
@@ -99,7 +126,7 @@ Services charge far less for the part of a request they have seen before. Ferrit
 
 Chats with GPT models keep a connection open, so that each step only sends what is new. That is quicker, and what lets a message through while the model works. If the connection is lost or cannot be made, Ferrite sends the whole chat again, which finds the same cache.
 
-DeepSeek caches by itself, and Ferrite sends its earlier thinking back unchanged so that it can. Each effort level has its own cache there, so the first message after a change of effort, also by Auto, is read anew.
+DeepSeek and the services behind OpenCode Go cache by themselves, and Ferrite sends earlier thinking back unchanged so that they can. DeepSeek has a cache for each effort level, so the first message after a change of effort, also by Auto, is read anew.
 
 A handoff reuses the same tools, instructions and older messages, even passing test logs, and adds its directions at the end. GPT models and newer Claude models are kept from using tools for it. Ferrite never runs calls from a summary. After compaction, the new note starts a new message prefix.
 
@@ -240,11 +267,10 @@ Everything runs on one asyncio event loop.
 | [`compact.py`](src/ferrite/compact.py), [`handoff.py`](src/ferrite/handoff.py) | writing the note that replaces older turns, folding passing tests and recording facts |
 | [`tools.py`](src/ferrite/tools.py), [`shell.py`](src/ferrite/shell.py), [`edits.py`](src/ferrite/edits.py), [`python.py`](src/ferrite/python.py), [`jobs.py`](src/ferrite/jobs.py), [`web.py`](src/ferrite/web.py) | what the model can do |
 | [`kernel.py`](src/ferrite/kernel.py), [`browser.py`](src/ferrite/browser.py) | the separate process that runs the model's Python code, and the browser pages it opens |
-| [`backends/`](src/ferrite/backends) | the Anthropic Messages (also for DeepSeek) and OpenAI Responses APIs, as one stream of events |
+| [`backends/`](src/ferrite/backends) | the providers, one file each, and their formats: Anthropic Messages, OpenAI Responses and Chat Completions, as one stream of events |
 | [`auth.py`](src/ferrite/auth.py), [`keys.py`](src/ferrite/keys.py), [`login.py`](src/ferrite/login.py) | browser sign-in, API keys and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |
 | [`app.py`](src/ferrite/app.py) | commands, and what goes on beside the chat |
-| [`tern/charts.py`](src/ferrite/tern/charts.py) | which tables get a chart, and which |
 | [`tern/`](src/ferrite/tern), [`tui/`](src/ferrite/tui) | the two ways to show it |
 
 ## Tests
@@ -256,7 +282,7 @@ uv run ruff check
 uv run ruff format --check
 ```
 
-They need no network access, model or account.
+They need no network access, model or account. To change something, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
