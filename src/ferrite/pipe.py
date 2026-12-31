@@ -8,6 +8,7 @@ has to keep the last `state`, and the last version of each `turn` by its number:
     turn     a reply so far, with what led to it and the tools it used
     note     the older turns were compacted into this
     models   those there are to choose from
+    chats    the saved ones of this folder, newest first
     new      another chat began, so forget the turns
     unsent   a message comes back, as nobody got it
     problem  an order made no sense
@@ -20,11 +21,12 @@ import json
 import signal
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from ferrite import rewind, tools
+from ferrite import rewind, sessions, store, tools
 from ferrite.app import App, Start
 from ferrite.attachments import prepare
 from ferrite.chat import Failed, Prompt, Seen, Turn
@@ -72,11 +74,19 @@ class Pick(BaseModel, extra="forbid"):
     id: str
 
 
+class Open(BaseModel, extra="forbid"):
+    """Goes on with an earlier chat."""
+
+    do: Literal["open"]
+    chat: str = Field(pattern=r"^\d+$")
+    """Its `id` among the `chats`."""
+
+
 class Stop(BaseModel, extra="forbid"):
     do: Literal["stop"]
 
 
-type Order = Send | Answers | Pick | Stop
+type Order = Send | Answers | Pick | Open | Stop
 _orders: TypeAdapter[Order] = TypeAdapter(Annotated[Order, Field(discriminator="do")])
 
 
@@ -98,6 +108,8 @@ class Pipe:
         """The chat this is, as `App.chats` counts."""
         self._last: dict[str, Json] = {}
         """What was reported last, by kind."""
+        self._listed: object = None
+        """What the list of chats depends on, when it was last made."""
 
     async def run(self, start: Start) -> None:
         """Runs the chat until the other program is done with it."""
@@ -153,6 +165,13 @@ class Pipe:
                 if not (model := app.catalog.find(order.provider, order.id)):
                     raise FerriteError(f"there is no model {order.id}")
                 app.pick_model(model)
+            case Open():
+                path = store.own("sessions") / f"{order.chat}.jsonl"
+                if app.is_busy:
+                    raise FerriteError("this one is still working; stop it or wait")
+                if not path.exists():
+                    raise FerriteError("that chat is gone")
+                app.open_chat(path)
             case Stop():
                 app.interrupt()
 
@@ -165,6 +184,7 @@ class Pipe:
         while True:
             await self._frames.wait()
             self._look()
+            await self._look_at_chats()
             if self._lines:
                 lines, self._lines = self._lines, []
                 text = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
@@ -202,6 +222,24 @@ class Pipe:
         )
         self._tell(self._state())
 
+    async def _look_at_chats(self) -> None:
+        app = self._app
+        listed = app.chats, app.session.path, app.session.name, app.is_busy
+        if listed == self._listed:
+            return
+        self._listed = listed
+        chats = await asyncio.to_thread(sessions.summaries, current=app.session.path)
+        self._tell(
+            {
+                "is": "chats",
+                "chats": [
+                    {"id": chat.path.stem, "title": chat.title, "changed": round(chat.changed)}
+                    for chat in chats
+                    if chat.folder == Path.cwd()
+                ],
+            }
+        )
+
     def _tell(self, what: Json) -> None:
         if self._last.get(what["is"]) != what:
             self._last[what["is"]] = what
@@ -215,6 +253,7 @@ class Pipe:
             "busy": app.is_busy,
             "doing": app.agent.working_label if app.is_busy else "",
             "title": app.session.name,
+            "chat": app.session.path.stem if app.session.path else None,
             "notice": app.notice,
             "model": _model(model) if model else None,
             "effort": app.effort[0],

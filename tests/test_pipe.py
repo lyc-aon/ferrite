@@ -85,8 +85,17 @@ async def test_a_task_and_going_on_with_it(serve: Serve, monkeypatch: pytest.Mon
     async with driven(again, monkeypatch, Start.CONTINUE) as program:
         await until(lambda: len(program.turns) == 2)
         assert program.turns[0]["prompt"] == "use tools"
+        first = program.state["chat"]
         program.tell(do="send", text="/new")
         await until(lambda: len(program.heard("new")) == 2 and not again.chat.turns)
+        program.tell(do="send", text="hello")
+        await until(lambda: len(program.heard("chats")[-1]["chats"]) == 2)
+        await until(lambda: not program.state["busy"])
+        assert program.state["chat"] == program.heard("chats")[-1]["chats"][0]["id"] != first
+        program.tell(do="open", chat=first)
+        await until(lambda: program.state["chat"] == first and len(again.chat.turns) == 2)
+        program.tell(do="open", chat="123")
+        await until(lambda: "gone" in str(program.heard("problem")))
 
 
 async def test_steering_and_what_comes_back(serve: Serve, monkeypatch: pytest.MonkeyPatch):
@@ -101,6 +110,8 @@ async def test_steering_and_what_comes_back(serve: Serve, monkeypatch: pytest.Mo
         program.tell(do="send", text="one")
         program.tell(do="send", text="two", follow_up=True)
         await until(lambda: program.state["queued"] == ["one", "two"])
+        program.tell(do="open", chat=program.state["chat"] or "1")
+        await until(lambda: "still working" in str(program.heard("problem")))
         program.tell(do="stop")
         await until(lambda: len(program.heard("unsent")) == 2)
         assert {line["text"] for line in program.heard("unsent")} == {"one", "two"}
