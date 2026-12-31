@@ -454,8 +454,8 @@ class App:
                 self._pick_message()
             case "/rewind", _:
                 self.notice = "Use **/rewind** on its own, then type to search."
-            case "/compact", "":
-                self._compact()
+            case "/compact", focus:
+                self._compact(focus)
             case "/jobs", what:
                 self.show_jobs(what)
             case "/usage", "":
@@ -644,9 +644,9 @@ class App:
         self.agent.waiting = waiting
         self._start_work(lambda: self.agent.run(waiting))
 
-    def _compact(self) -> None:
+    def _compact(self, focus: str) -> None:
         try:
-            plan = self.chat.plan_compaction(extra=self.agent.mcp.available)
+            plan = self.chat.plan_compaction(extra=self.agent.mcp.available, focus=focus)
         except FerriteError as error:
             self.notice = f"Nothing done: {error}."
         else:

@@ -1,16 +1,20 @@
 """Summarization may omit recoverable noise, but it must not edit the transcript."""
 
+import asyncio
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from conftest import STOP, Serve, events, make_model, text
 from test_edits import use
 
 from ferrite import compact, handoff, sessions
+from ferrite.app import App, Start
 from ferrite.backends import KEYED
 from ferrite.chat import RESULTS, Chat, Input, Prompt
 from ferrite.models import Answer, Call, CallMade, Done, Json, Output, Provider, ToolResult
+from ferrite.preferences import Settings
 
 
 def result(body: str, **kwargs: object) -> Output:
@@ -235,3 +239,40 @@ async def test_piecewise_instructions_and_record_are_applied_once(serve: Serve):
     note = await plan.write_note(serve(respond))
     assert len(asked) > 1 and all(body["system"] == compact.SYSTEM for body in asked)
     assert note.count("## Recorded history") == 1 and "a.py" in note and "b.py" not in note
+
+
+async def test_the_user_can_say_what_to_keep(serve: Serve):
+    wish = "every port number"
+    chat = Chat(model=make_model())
+    add(chat, Prompt(prompt="Go"), read("a.py", "lines\n" * 16000))
+    add(chat, RESULTS, read("b.py", "last\n" * 1000))
+    asked: list[str] = []
+
+    def respond(body: Json) -> str:
+        asked.append(json.dumps(body))
+        return events(text("note"), STOP)
+
+    # In every piece, as each one replaces the note before it.
+    await chat.plan_compaction(too_long=True, focus=wish).write_note(serve(respond))
+    assert len(asked) > 1 and all(wish in body for body in asked)
+
+    app = App(serve(respond), chat, Settings(suggest=False))
+    asked.clear()
+    chat.used = 30_000
+    app.start(Mock(draft=""), Start.NEW)
+    app.submit(f"/compact keep {wish}")
+    async with asyncio.timeout(5):
+        while not chat.compactions:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+    assert f"keep {wish}" in asked[0] and wish not in str(chat.turns)
+    app.close()
+
+
+@pytest.mark.parametrize("provider", list(Provider))
+def test_what_to_keep_reaches_every_provider(provider: Provider):
+    chat = Chat(model=make_model(provider=provider, context_len=100_000))
+    add(chat, Prompt(prompt="Go"), read("a.py", "lines\n" * 3000))
+    add(chat, RESULTS, read("b.py", "last\n" * 1000))
+    plan = chat.plan_compaction(focus="every port number")
+    assert "every port number" in json.dumps(plan.handoff)
+    assert "<focus>" not in json.dumps(chat.plan_compaction().handoff)

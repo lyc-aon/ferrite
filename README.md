@@ -103,7 +103,7 @@ Ferrite checks an API key before saving it to a file of its own in the config fo
 | `/mcp` | connect tool servers, check their status and allow individual tools |
 | `/model` | choose a model; so does ^L |
 | `/effort` | how hard to think; ⇧⇥ moves to the next level |
-| `/compact` | shorten a long chat now |
+| `/compact`, `/compact WISH` | shorten a long chat now; you can say what to keep, such as `/compact keep the database details` |
 | `/agents` | list loaded AGENTS.md files · `/agents reload` reread |
 | `/jobs`, `/jobs stop N` | what runs in the background; stop one, or all without a number |
 | `/suggest` | suggested messages on or off |

@@ -53,13 +53,18 @@ Include still-relevant evidence from the previous note, not just the last exchan
 Never attribute this maintenance step to the user or include it in the note."""
 
 
-def handoff_prompt(model: Model) -> str:
+def handoff_prompt(model: Model, focus: str = "") -> str:
     """A short target for routine work; allow more when there's more to remember."""
     words = note_tokens(model) // 2
+    wish = (
+        "\n\nThe user asked for this handoff and said what matters most in it. Follow that, but "
+        f"do not leave out the current task:\n<focus>\n{focus}\n</focus>"
+    )
     return (
         "Write the handoff note for the conversation, excluding these summary instructions. "
         "Keep simple tasks brief. For technical work include enough exact evidence for another "
         f"assistant to continue without repeating the investigation. At most {words} words."
+        + (wish if focus else "")
     )
 
 
@@ -80,6 +85,8 @@ class Plan:
     """How much room that takes in the chat, with pictures and documents, in bytes."""
     record: str = ""
     """Short exact facts to append once, after the model has finished."""
+    focus: str = ""
+    """What the user said to keep above all."""
 
     async def write_note(self, backends: Backends, *, notify: retry.Notify | None = None) -> str:
         replaced = self.size + len(self.earlier)
@@ -107,7 +114,7 @@ class Plan:
         while rest:
             piece = _first_piece(rest, size)
             prompt = f"""\
-Update the earlier note with this part of the conversation. {handoff_prompt(self.model)}
+Update the earlier note with this part of the conversation. {handoff_prompt(self.model, self.focus)}
 
 <note>
 {note}

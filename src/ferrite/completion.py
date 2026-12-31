@@ -27,7 +27,7 @@ COMMANDS = {
     "/attach": "Attach files by path",
     "/detach": "Remove one or all attachments",
     "/agents": "Review AGENTS.md instructions",
-    "/compact": "Shorten the conversation history",
+    "/compact": "Shorten the history, and say what to keep if you like",
     "/jobs": "Show background jobs",
     "/suggest": "Toggle suggested messages",
     "/settings": "Change preferences",

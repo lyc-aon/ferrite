@@ -833,10 +833,10 @@ class Chat:
         return self.used + _estimate(self._pending_size(input)) > limit
 
     def plan_compaction(
-        self, *, too_long: bool = False, extra: tuple[Tool, ...] = ()
+        self, *, too_long: bool = False, extra: tuple[Tool, ...] = (), focus: str = ""
     ) -> compact.Plan:
         """Prepares to replace the older turns by a note. `too_long` says that
-        the chat no longer fits the model."""
+        the chat no longer fits the model, `focus` what the user cares about."""
         model = self._need_model()
         start = self.compactions[-1].until if self.compactions else 0
         turns = self._context()
@@ -877,7 +877,7 @@ class Chat:
         needed = max(self.used - _estimate(kept), 0) + room + 1024
         body = None
         if not too_long and (model.context_len is None or needed <= model.context_len):
-            instructions = compact.SYSTEM + "\n\n" + compact.handoff_prompt(model)
+            instructions = compact.SYSTEM + "\n\n" + compact.handoff_prompt(model, focus)
             items = self.items(cut)
             effort = Effort.OFF.on(model)
             if write_handoff := TRAITS[model.provider].handoff:
@@ -908,6 +908,7 @@ class Chat:
             text=text,
             size=size,
             record=record,
+            focus=focus,
         )
 
     def compacted(self, note: str, until: int) -> None:
