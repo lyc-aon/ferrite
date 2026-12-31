@@ -22,6 +22,16 @@ _NUDGES = {12, 36, 84, 180}
 """After how many of those without a word on the to-do list the model hears of it."""
 
 
+_CUT_OFF = Prompt(
+    prompt="Your last reply reached the length limit, which includes your reasoning. If you were "
+    "in the middle of a tool call, it did not run and is lost. Go on from there in smaller "
+    "steps: write a long file in several calls, one part at a time.",
+    label="The reply got too long · going on in smaller steps",
+)
+_MOST_CUT_OFF = 3
+"""After how many of those in a row it is no use."""
+
+
 def _ignore(_: object) -> None:
     pass
 
@@ -188,8 +198,12 @@ class Agent:
                 return
             resent = False
             if self.chat.turns[-1].phase == Phase.CUT_OFF:
-                # The task did not finish. Give back the queue as on failure.
-                return
+                phases = [turn.phase for turn in self.chat.turns[-_MOST_CUT_OFF:]]
+                if phases == [Phase.CUT_OFF] * _MOST_CUT_OFF:
+                    # The task did not finish. Give back the queue as on failure.
+                    return
+                self.waiting = _CUT_OFF
+                continue
             if self.chat.pending_calls:
                 await self._call_tools()
                 self.waiting = RESULTS

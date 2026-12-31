@@ -49,8 +49,8 @@ from ferrite.models import (
     Verbatim,
 )
 
-_MAX_REPLY_TOKENS = 16_384
-"""Room for the longest reasoning; the hardest effort can pass 7k tokens."""
+_REPLY_TOKENS = 16_384
+"""How long a reply may get, reasoning included, if the service does not say."""
 _MIN_REPLY_TOKENS = 1024
 _KEEP_TOKENS = 20_000
 """Compaction keeps up to this many tokens of the latest turns as they are."""
@@ -169,8 +169,8 @@ class Turn(BaseModel, defer_build=True):
     @property
     def is_usable(self) -> bool:
         """Whether it can be sent back to the model."""
-        if self.phase == Phase.STEERED:
-            # The correction may refer to the question even before the first token.
+        if self.phase in (Phase.STEERED, Phase.CUT_OFF):
+            # What follows refers to the question, even if there is no answer yet.
             return True
         return bool(self.answer or self.calls) and not isinstance(self.phase, Failed)
 
@@ -991,10 +991,11 @@ class Chat:
         """Servers reject a request whose input plus `max_tokens` exceeds the
         context, so shrink the reply limit as the conversation fills up. The
         new prompt is estimated. Some servers hang when it fills up exactly."""
+        most = model.max_tokens or _REPLY_TOKENS
         if model.context_len is None:
-            return _MAX_REPLY_TOKENS
+            return most
         left = model.context_len - self.used - _estimate(self._pending_size(input)) - 256
-        return min(max(left, _MIN_REPLY_TOKENS), _MAX_REPLY_TOKENS)
+        return min(max(left, _MIN_REPLY_TOKENS), most)
 
 
 def _reference(call: Call, reads: dict[str, str]) -> str | None:

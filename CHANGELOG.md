@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **Fixed: "Cut off at the length limit".** Replies may now be as long as the model allows, 128,000 tokens with current Claude models instead of 16,384. If one still gets too long, ferrite goes on by itself in smaller steps.
 - **Profiles.** `ferrite --profile tester` starts it in a role you wrote, with settings, tools and chats of its own.
 - **For other programs:** `ferrite --json` works without a window, and `FERRITE_BROWSER` lets it use a browser that is already running.
 

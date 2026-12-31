@@ -1,7 +1,9 @@
 """The agent loop against a model server that is a function."""
 
 import asyncio
+import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -9,7 +11,7 @@ import pytest
 from conftest import STOP, TOO_LONG, Serve, call, events, make_model, text, thinking, usage
 
 from ferrite.agent import Agent, Queued
-from ferrite.chat import Chat, Failed, Phase, Prompt
+from ferrite.chat import RESULTS, Chat, Failed, Phase, Prompt
 from ferrite.models import Effort, Json, Output
 
 
@@ -176,20 +178,46 @@ async def test_failure_returns_the_queue_instead_of_running_it(serve: Serve):
     assert not agent.queued
 
 
-async def test_a_truncated_reply_does_not_start_a_follow_up(serve: Serve):
-    later = Prompt(prompt="once that works, commit")
+def cut_off(*parts: Json) -> str:
+    start, limit = usage(10, 5)
+    limit["delta"]["stop_reason"] = "max_tokens"
+    return events(start, *parts, limit, STOP)
 
-    def answer(_: Json) -> str:
-        assert len(agent.chat.turns) == 1
-        agent.queued.append(Queued(later, follow_up=True))
-        start, limit = usage(10, 5)
-        limit["delta"]["stop_reason"] = "max_tokens"
-        return events(start, text("incomplete"), limit, STOP)
+
+async def test_a_task_goes_on_after_a_reply_that_got_too_long(serve: Serve):
+    sent: list[Json] = []
+
+    def answer(body: Json) -> str:
+        sent.append(body)
+        # The first one has not even begun to answer, and loses the call it was making.
+        unfinished = call("c", "write", {"path": "x", "content": "y"})[:2]
+        return cut_off(thinking("hm"), *unfinished) if len(sent) == 1 else events(text("ok"), STOP)
 
     agent = Agent(serve(answer), Chat(model=make_model()))
+    await agent.run(Prompt(prompt="build it"))
+    assert [turn.phase for turn in agent.chat.turns] == [Phase.CUT_OFF, Phase.DONE]
+    told = json.dumps(sent[1]["messages"])
+    assert "build it" in told and "smaller steps" in told and "tool_use" not in told
+    assert agent.chat.turns[1].input != RESULTS and not agent.chat.turns[0].calls
+
+
+async def test_replies_that_are_always_too_long_end_the_task(serve: Serve):
+    later = Prompt(prompt="once that works, commit")
+    agent = Agent(serve(lambda _: cut_off(text("incomplete"))), Chat(model=make_model()))
+    agent.queued.append(Queued(later, follow_up=True))
     await agent.run(Prompt(prompt="go"))
-    assert agent.chat.turns[-1].phase == Phase.CUT_OFF
+    assert [turn.phase for turn in agent.chat.turns] == [Phase.CUT_OFF] * 3
     assert agent.stop() == [later]
+
+
+def test_a_reply_may_be_as_long_as_the_model_allows():
+    def room(context_len: int | None, max_tokens: int | None) -> int:
+        model = replace(make_model(context_len=context_len), max_tokens=max_tokens)
+        return Chat(model=model).ask(Prompt(prompt="go")).body["max_tokens"]
+
+    assert room(1_000_000, 128_000) == 128_000
+    assert room(1_000_000, None) == room(None, None) == 16_384
+    assert 10_000 < room(20_000, 128_000) < 20_000
 
 
 async def test_a_chat_that_no_longer_fits_is_compacted_and_sent_again(serve: Serve):
