@@ -31,7 +31,7 @@ from ferrite.chat import Failed, Prompt, Seen, Turn
 from ferrite.errors import FerriteError
 from ferrite.frames import Frames
 from ferrite.login import Choice, Menu
-from ferrite.models import Call, Json, Provider
+from ferrite.models import Call, Json, Model, Provider
 from ferrite.preferences import Panel
 from ferrite.questions import Form
 from ferrite.usage import Usage
@@ -197,15 +197,7 @@ class Pipe:
         self._tell(
             {
                 "is": "models",
-                "models": [
-                    {
-                        "provider": model.provider,
-                        "source": model.provider.source,
-                        "id": model.id,
-                        "name": model.name,
-                    }
-                    for model in app.catalog.models
-                ],
+                "models": [_model(model) for model in app.catalog.models],
             }
         )
         self._tell(self._state())
@@ -224,8 +216,7 @@ class Pipe:
             "doing": app.agent.working_label if app.is_busy else "",
             "title": app.session.name,
             "notice": app.notice,
-            "provider": model.provider if model else None,
-            "model": model.name if model else None,
+            "model": _model(model) if model else None,
             "effort": app.effort[0],
             "used": app.chat.used,
             "context": model.context_len if model else None,
@@ -275,6 +266,11 @@ class Pipe:
 def _write(text: str) -> None:
     sys.stdout.write(text)
     sys.stdout.flush()
+
+
+def _model(model: Model) -> Json:
+    source = model.provider.source
+    return {"provider": model.provider, "source": source, "id": model.id, "name": model.name}
 
 
 def _questions(form: Form) -> list[Json]:
