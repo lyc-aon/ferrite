@@ -79,6 +79,7 @@ ferrite login deepseek           # add an API key; also: opencode
 ferrite logout                   # sign out of one account
 ferrite --tui                    # chat drawn as text, even in Tern
 ferrite "What does this do?"     # one answer
+git diff | ferrite "Review this" # the same, with the output of another command
 ferrite -a photo.jpg -a notes.txt "Compare these"
 ferrite -c                       # go on with the last chat in this folder
 ferrite --url http://HOST:PORT   # another model server

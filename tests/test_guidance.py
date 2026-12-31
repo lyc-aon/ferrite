@@ -1,8 +1,10 @@
 """Project instructions load automatically and never become part of a saved turn."""
 
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryFile
 
 import pytest
 from conftest import STOP, Serve, events, make_model, text
@@ -129,6 +131,46 @@ def test_one_shot_loads_automatically_and_keeps_stdout_clean(
     assert "personal rules" in prompts[0] and "project rules" in prompts[0]
     assert cli.main(["--system", "custom", "hello"]) == 0
     assert prompts[1] == "custom"
+
+
+def test_what_is_piped_in_goes_with_the_question(
+    serve: Serve, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    asked: list[str] = []
+
+    def reply(body: Json) -> str:
+        asked.append(body["messages"][-1]["content"][-1]["text"])
+        return events(text("ok"), STOP)
+
+    @asynccontextmanager
+    async def backends(url: str) -> AsyncGenerator[Backends]:
+        yield serve(reply)
+
+    def run(data: bytes, *args: str) -> int:
+        with TemporaryFile() as file:
+            file.write(data)
+            file.seek(0)
+            saved = os.dup(0)
+            os.dup2(file.fileno(), 0)
+            try:
+                return cli.main(list(args))
+            finally:
+                os.dup2(saved, 0)
+                os.close(saved)
+
+    monkeypatch.setattr(cli, "_backends", backends)
+    assert run(b"  a caf\xc3\xa9\n", "Review", "this") == 0
+    assert run(b"What is 1+1?\n") == 0
+    # Nothing in it, as from a script that runs without a terminal.
+    assert run(b" \n", "hello") == 0
+    assert asked == [
+        "<stdin>\n  a caf\u00e9\n</stdin>\n\nReview this",
+        "What is 1+1?",
+        "hello",
+    ]
+    assert run(b"\x89PNG\0", "What is it?") == run(b"a" * 4_000_001, "Sum it up") == 1
+    errors = capsys.readouterr().err
+    assert "not text" in errors and "over 4 MB" in errors and len(asked) == 3
 
 
 async def test_commands_new_chat_and_resume(serve: Serve, project: Path):

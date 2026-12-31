@@ -3,6 +3,8 @@
 import argparse
 import asyncio
 import os
+import select
+import stat
 import sys
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
@@ -19,6 +21,7 @@ from ferrite.login import Menu, Operation, choices
 from ferrite.models import Answer, Event
 
 DEFAULT_URL = "http://127.0.0.1:30000"
+_MOST_PIPED = 4_000_000
 
 _KEYS = [client.service for client in KEYED]
 _LOGINS = "|".join(["chatgpt", "anthropic", *(key.provider for key in _KEYS)])
@@ -33,7 +36,8 @@ Uses an Anthropic-compatible server, a ChatGPT or Claude plan, or a service with
 Run ferrite login [{_LOGINS}]
 or ferrite logout, or type /login in chat.
 
-Without a prompt, opens a chat. With one, prints the reply and exits."""
+Without a prompt, opens a chat. With one, prints the reply and exits. Text piped in goes with
+the prompt, or is the prompt."""
 
 EPILOG = f"""\
 FERRITE_API_KEY is sent to that server as x-api-key when set.
@@ -106,12 +110,36 @@ def main(args: Sequence[str] | None = None) -> int:
         if argv and argv[0] in ("login", "logout"):
             return asyncio.run(_account_command(argv[0], argv[1:]))
         options = _parser().parse_args(argv)
-        return asyncio.run(_run(options))
+        question = " ".join(options.prompt)
+        # Here, as Ctrl+C does not get through to a wait inside of the event loop.
+        if piped := _piped():
+            question = f"<stdin>\n{piped}\n</stdin>\n\n{question}" if question else piped
+        return asyncio.run(_run(options, question))
     except FerriteError as error:
         print(f"Error: {error}", file=sys.stderr)
     except KeyboardInterrupt:
         print("Error: stopped", file=sys.stderr)
     return 1
+
+
+def _piped(input: int = 0, patience: float = 2) -> str:
+    """What another command or a file hands over on this file descriptor."""
+    mode = os.fstat(input).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISREG(mode) or stat.S_ISSOCK(mode)):
+        # A terminal, or nothing at all.
+        return ""
+    if not select.select([input], [], [], patience)[0]:
+        # It may be slow, or a script left it open. Skipping it would go unnoticed.
+        print("Waiting for piped input (Ctrl+C stops, < /dev/null skips it)", file=sys.stderr)
+    data = bytearray()
+    while part := os.read(input, 65_536):
+        data += part
+        if len(data) > _MOST_PIPED:
+            raise FerriteError("piped input is over 4 MB; save it to a file and name that instead")
+    if b"\0" in data:
+        raise FerriteError("piped input is not text; save it to a file and use --attach")
+    text = data.decode(errors="replace")
+    return text.strip("\r\n") if text.strip() else ""
 
 
 def _pick(menu: Menu) -> int | None:
@@ -159,7 +187,7 @@ async def _account_command(command: str, args: list[str]) -> int:
     return 0
 
 
-async def _run(options: argparse.Namespace) -> int:
+async def _run(options: argparse.Namespace, question: str) -> int:
     settings = store.read(store.path(SETTINGS), Settings)
     if options.url:
         # Naming a server means wanting its models, not the last one used.
@@ -167,7 +195,7 @@ async def _run(options: argparse.Namespace) -> int:
     chat = Chat(system=options.system, settings=settings, wanted=settings.effort)
     files = attachments.prepare(options.attach)
     async with _backends(options.url or DEFAULT_URL) as backends:
-        if options.prompt:
+        if question:
             if chat.system is None:
                 chat.guidance = guidance.discover()
                 if notice := chat.guidance.report(brief=True):
@@ -181,9 +209,7 @@ async def _run(options: argparse.Namespace) -> int:
                     chat.model = (await refresh).choose(options.model, settings)
                 if options.effort:
                     chat.set_effort(options.effort)
-                await _print_reply(
-                    backends, chat, Prompt(prompt=" ".join(options.prompt), attachments=files)
-                )
+                await _print_reply(backends, chat, Prompt(prompt=question, attachments=files))
             finally:
                 refresh.cancel()
                 with suppress(asyncio.CancelledError):
