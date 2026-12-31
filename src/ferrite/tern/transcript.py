@@ -8,9 +8,10 @@ from tern_sdk import Node, Session, View, span, ui
 from tern_sdk.wire import Op
 
 from ferrite import tools
-from ferrite.app import App, tokens
+from ferrite.app import App
 from ferrite.attachments import Attachment
 from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
+from ferrite.formats import tokens
 from ferrite.models import Call
 from ferrite.preferences import Settings
 from ferrite.tern import charts

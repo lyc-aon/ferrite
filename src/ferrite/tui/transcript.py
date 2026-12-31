@@ -16,8 +16,9 @@ from textual.widget import Widget
 from textual.widgets import Markdown, Static
 
 from ferrite import tools
-from ferrite.app import App, tokens
+from ferrite.app import App
 from ferrite.chat import Compaction, Failed, Phase, Prompt, Seen, Turn
+from ferrite.formats import tokens
 from ferrite.models import Call
 from ferrite.tui.ask import replies
 from ferrite.tui.attachments import preview

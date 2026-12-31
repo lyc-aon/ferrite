@@ -14,7 +14,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Protocol
 
-from ferrite import clipboard, guidance, naming, rewind, sessions, store, suggest
+from ferrite import clipboard, guidance, mcp_panel, naming, rewind, sessions, store, suggest
 from ferrite.agent import Agent, Queued
 from ferrite.attachments import Attachment, dropped, paths, prepare
 from ferrite.backends import Backends, Catalog, Settings
@@ -22,6 +22,7 @@ from ferrite.backends.responses import USAGE_URL
 from ferrite.chat import CONTINUE, Chat, Phase, Prompt
 from ferrite.completion import COMMANDS
 from ferrite.errors import FerriteError
+from ferrite.formats import short_path
 from ferrite.login import Choice, Menu, Operation, choices
 from ferrite.models import Answer, Effort, Event, Json, Model, Provider, Thinking
 from ferrite.preferences import Panel, Row
@@ -77,6 +78,8 @@ class View(Protocol):
         ...
 
     def put_draft(self, text: str) -> None: ...
+
+    def quit(self) -> None: ...
 
     def changed(self, *, transcript_only: bool = False) -> None:
         """A streamed chunk needn't invalidate the composer and controls."""
@@ -143,7 +146,7 @@ class App:
             backends,
             chat,
             on_event=self._on_event,
-            on_problem=self._tell,
+            on_problem=self.tell,
             on_job_end=self._job_ended,
             on_mcp_change=lambda: self.view.changed(),
             attended=True,
@@ -399,15 +402,12 @@ class App:
         files, self.attachments = self.attachments, ()
         return Prompt(prompt=text, attachments=files)
 
-    def submit(self, text: str) -> bool:
-        """Runs a command or sends a message. Returns `False` to quit."""
+    def submit(self, text: str) -> None:
+        """Runs a command or sends a message."""
         text = text.strip()
-        if self._login and text not in ("/quit", "/exit"):
+        if self.preparing or (self._login and text not in ("/quit", "/exit")):
             self.view.put_draft(text)
-            return True
-        if self.preparing:
-            self.view.put_draft(text)
-            return True
+            return
         if self._before_attach is not None:
             self._restore_draft()
             text = "/attach " + text.removeprefix("/attach").strip()
@@ -417,7 +417,7 @@ class App:
         if self.is_busy and command in _REPLACE_THE_CHAT:
             self.notice = f"**{command}** has to wait until Ferrite is done. **esc** stops it."
             self.view.changed()
-            return True
+            return
         match command, argument.strip():
             case ".", "" if not self.attachments:
                 self._continue_task()
@@ -434,13 +434,13 @@ class App:
                 else:
                     self.notice = "Use **/detach N** with a file number, or **/detach** for all."
             case "/quit" | "/exit", "":
-                return False
+                self.view.quit()
             case "/help", "":
                 self.notice = f"{HELP}\n\n{self.view.more_help}".strip()
             case "/settings", "":
                 self.view.show_panel(Panel("Settings", self._preferences))
             case "/mcp", action:
-                self._mcp(action)
+                mcp_panel.run(self, action)
             case "/agents", action:
                 self._agents(action)
             case "/new", "":
@@ -482,18 +482,37 @@ class App:
             case _:
                 self._ask(text)
         self.view.changed()
-        return True
 
     def can_send(self, text: str) -> bool:
         if self._login:
             return text.strip() in ("/quit", "/exit")
         return not self.preparing and bool(text.strip() or self.attachments)
 
-    def send(self, text: str, *, follow_up: bool = False) -> bool:
-        """Submits what the user wrote, if `can_send`. Returns `False` to quit."""
+    def enter(self, text: str, take: Callable[[], object]) -> bool:
+        """What Enter does with the text in the message field: answer a question,
+        send it, or if there is none, send what waits at once. `take` empties the
+        field. Returns `False` if the text has to stay."""
+        if self.answer(text):
+            if text:
+                take()
+        elif text or self.attachments:
+            return self.send(text, take)
+        else:
+            self.steer_now()
+        return True
+
+    def send(
+        self, text: str, take: Callable[[], object] = lambda: None, *, follow_up: bool = False
+    ) -> bool:
+        """Submits what the user wrote, or queues it during a reply. Returns whether
+        that is possible now."""
+        if not self.can_send(text):
+            return False
+        # First, as commands can leave something in the field.
+        take()
         if not self.is_busy or _is_command(text):
-            return self.submit(text)
-        if text.strip() == "." and not self.attachments:
+            self.submit(text)
+        elif text.strip() == "." and not self.attachments:
             self._continue_task()
         else:
             self.agent.queue(Queued(self._prompt(text.strip()), follow_up))
@@ -775,7 +794,7 @@ class App:
         try:
             selected = choices(self._backends.accounts, command, args or [])
         except FerriteError as error:
-            self._tell(str(error))
+            self.tell(str(error))
             return
         if isinstance(selected, Menu):
             self.view.show_models(selected)
@@ -784,7 +803,7 @@ class App:
 
     def connect(self, choice: Choice, key: str | None = None) -> None:
         if self._login or self.is_busy:
-            self._tell("Stop the current operation before changing accounts.")
+            self.tell("Stop the current operation before changing accounts.")
             return
         if choice.operation == Operation.KEY and key is None:
             self.view.ask_key(choice)
@@ -797,7 +816,7 @@ class App:
 
     async def _connect(self, choice: Choice, key: str) -> None:
         def launch(url: str) -> None:
-            self._tell(f"Continue in the browser: <{url}> · **esc** cancel")
+            self.tell(f"Continue in the browser: <{url}> · **esc** cancel")
             open_browser(url)
 
         # As in `_find_models`. It could end before `_login` is set.
@@ -805,7 +824,7 @@ class App:
         try:
             notice = await choice.run(launch, key)
         except (FerriteError, OSError) as error:
-            self._tell(f"Could not change accounts: {error}")
+            self.tell(f"Could not change accounts: {error}")
             return
         finally:
             if self._login is asyncio.current_task():
@@ -819,7 +838,7 @@ class App:
             self.choose_model()
             if provider == Provider.CHATGPT:
                 notice += f" Usage counts toward your plan. [Manage usage]({USAGE_URL})"
-        self._tell(notice)
+        self.tell(notice)
 
     # Suggestions
 
@@ -1041,71 +1060,6 @@ class App:
         self._suggest()
         self.view.changed()
 
-    # MCP servers
-
-    def _mcp(self, action: str = "") -> None:
-        hub = self.agent.mcp
-        if action == "help":
-            self._mcp_help()
-            return
-        try:
-            if action == "reload":
-                hub.reload()
-            elif action:
-                hub.configure(action)
-        except (FerriteError, OSError) as error:
-            self._tell(str(error))
-            return
-        if hub.problem:
-            self._tell(hub.problem)
-            return
-        if not hub.servers:
-            self._mcp_help()
-            return
-        if self._settings.access == "Full":
-            hub.start()
-        self.view.show_panel(Panel("MCP servers & tools", self._mcp_rows))
-        self.view.changed()
-
-    def _mcp_help(self) -> None:
-        self._tell(
-            "**/mcp add NAME COMMAND [ARGS…]** local · **/mcp add NAME HTTPS_URL** remote\n\n"
-            "**/mcp auth NAME ENV_VAR** bearer token from environment · **/mcp remove NAME** · "
-            "**/mcp reload** reconnect\n\n"
-            "Only enable servers you trust. Local commands run as you. "
-            "Select a server to turn it on, then allow individual tools. Requires Full access."
-        )
-
-    def _mcp_rows(self) -> list[Row]:
-        hub = self.agent.mcp
-        full = self._settings.access == "Full"
-
-        def toggle(name: str, tool: str | None = None) -> Callable[[int], None]:
-            def change(step: int) -> None:
-                try:
-                    hub.change(name, tool)
-                except (FerriteError, OSError) as error:
-                    self._tell(str(error))
-                    return
-                if full:
-                    hub.start()
-                self.view.changed()
-
-            return change
-
-        rows: list[Row] = []
-        for name, server in hub.servers.items():
-            link = hub.connections.get(name)
-            status = link.status if link else "Paused" if server.enabled else "Off"
-            kind = "HTTP" if server.url else "Local"
-            rows.append(Row(f"{name} · {kind}", status, toggle(name)))
-            if link:
-                for tool in link.tools:
-                    state = "Allowed" if tool in server.tools else "Blocked"
-                    rows.append(Row(f"  ↳ {tool}", state, toggle(name, tool)))
-        rows.append(Row("Setup & permissions", "Help", open=self._mcp_help))
-        return rows
-
     # Settings
 
     def _preferences(self) -> list[Row]:
@@ -1145,7 +1099,7 @@ class App:
             option("Parallel reads", "parallel", (1, 2, 4, 8)),
             option("Web search & pages", "web", toggle),
             Row("AGENTS.md", "Review", open=lambda: self.submit("/agents")),
-            Row("MCP servers", "Manage", open=self._mcp),
+            Row("MCP servers", "Manage", open=lambda: mcp_panel.run(self)),
         ]
 
     def _remember(self, **changes: object) -> None:
@@ -1158,7 +1112,7 @@ class App:
         except (FerriteError, OSError) as error:
             self.notice = f"Could not save the settings: {error}"
 
-    def _tell(self, notice: str) -> None:
+    def tell(self, notice: str) -> None:
         self.notice = notice
         self.view.changed()
 
@@ -1202,31 +1156,3 @@ def open_browser(url: str) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-
-
-def tokens(count: int) -> str:
-    if count < 1000:
-        return str(count)
-    return f"{count / 1000:.1f}k" if count < 10_000 else f"{count // 1000}k"
-
-
-def short_age(seconds: float) -> str:
-    minutes = int(seconds) // 60
-    if minutes < 1:
-        return "now"
-    if minutes < 60:
-        return f"{minutes}m"
-    return f"{minutes // 60}h" if minutes < 1440 else f"{minutes // 1440}d"
-
-
-def short_size(size: int) -> str:
-    return f"{size / 1e3:.1f}KB" if size < 1_000_000 else f"{size / 1e6:.1f}MB"
-
-
-def short_path(path: Path) -> str:
-    """The path with `~` for the home folder."""
-    try:
-        rest = path.relative_to(Path.home())
-    except ValueError:
-        return str(path)
-    return "~" if rest == Path() else f"~/{rest}"

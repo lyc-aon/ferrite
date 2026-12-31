@@ -17,8 +17,9 @@ from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from ferrite import rewind, sessions
-from ferrite.app import App, short_age, short_path, short_size, tokens
+from ferrite.app import App
 from ferrite.errors import FerriteError
+from ferrite.formats import short_age, short_path, short_size, tokens
 from ferrite.keys import KeyService
 from ferrite.login import Choice, Menu
 from ferrite.models import Model

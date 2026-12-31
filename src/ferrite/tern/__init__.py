@@ -15,11 +15,12 @@ import tern_sdk
 from tern_sdk import Key, Node, Session, Surface, span, ui
 
 from ferrite import __version__
-from ferrite.app import App, Start, tokens
+from ferrite.app import App, Start
 from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
 from ferrite.completion import Completions
 from ferrite.errors import FerriteError
+from ferrite.formats import tokens
 from ferrite.frames import Frames
 from ferrite.keys import KeyService
 from ferrite.login import Choice, Menu
@@ -133,6 +134,9 @@ class Window:
     def draft(self) -> str:
         return self._composer.text
 
+    def quit(self) -> None:
+        self._ended.set()
+
     def put_draft(self, text: str) -> None:
         self._composer.clear()
         self._composer.insert(text)
@@ -181,7 +185,7 @@ class Window:
         self._poll()
         # At the end of input, the terminal is gone.
         if self._session._eof:  # pyright: ignore[reportPrivateUsage]
-            self._ended.set()
+            self.quit()
         # The Escape key looks like the start of a sequence until nothing follows.
         asyncio.get_running_loop().call_later(_FLUSH_AFTER, self._poll)
 
@@ -189,8 +193,8 @@ class Window:
         if self._session.closed:
             return
         while item := self._session.poll(0):
-            if isinstance(item, Key) and not self._key(item):
-                self._ended.set()
+            if isinstance(item, Key):
+                self._key(item)
             self.changed()
         if self._deferred and not self._surface.blocked:
             self._deferred = False
@@ -213,8 +217,7 @@ class Window:
                 self._interactive(child)
         return node
 
-    def _key(self, key: Key) -> bool:
-        """Returns `False` to quit."""
+    def _key(self, key: Key) -> None:
         # Two ESC bytes before the SDK flushes the first arrive as Alt+Esc.
         double = chord(key) == "alt+escape"
         if double:
@@ -223,35 +226,30 @@ class Window:
             self._app.reset_escape()
         if self._controls:
             self._controls.key(key)
-            return True
+            return
         if self._chats:
             try:
                 self._chats.key(key)
             except FerriteError as error:
                 self._chats = None
                 self._app.notice = f"Could not do that: {error}"
-            return True
+            return
         if self._picker is not None and self._picker_key(key, self._picker):
-            return True
+            return
         app, composer = self._app, self._composer
         self._completions.update(composer.text, composer.caret)
         if self._completions.key(chord(key)):
-            return True
+            return
         match chord(key):
             case name if app.form_key(name):
                 self._used = key.text or ""
             case "tab" | "right" if app.suggestion:
                 # Into the composer, to be sent or changed.
                 composer.insert(app.suggestion)
-            case "enter" if app.answer(composer.text):
-                if composer.text:
-                    composer.take()
-            case "enter" if not composer.text and not app.attachments:
-                app.steer_now()
             case "enter":
-                return self._send_draft()
+                app.enter(composer.text, composer.take)
             case "ctrl+enter" | "ctrl+q":
-                return self._send_draft(follow_up=True)
+                app.send(composer.text, composer.take, follow_up=True)
             case "alt+up" | "shift+up":
                 app.dequeue()
             case "paste" if app.paste(key.text or ""):
@@ -272,10 +270,9 @@ class Window:
                 composer.clear()
                 app.attachments = ()
             case "ctrl+c" | "ctrl+d" if not composer.text:
-                return False
+                self.quit()
             case _:
                 composer.key(key)
-        return True
 
     def _picker_key(self, key: Key, row: int) -> bool:
         """Returns whether the key was for the list of models."""
@@ -297,12 +294,6 @@ class Window:
                 return name in ("escape", "ctrl+c")
         return True
 
-    def _send_draft(self, *, follow_up: bool = False) -> bool:
-        """Returns `False` to quit."""
-        if not self._app.can_send(self._composer.text):
-            return True
-        return self._app.send(self._composer.take(), follow_up=follow_up)
-
     def _send(self, text: str) -> None:
         # Native submit can arrive instead of a key event.
         self._completions.update(text, len(text))
@@ -311,21 +302,8 @@ class Window:
             self._composer.caret = len(text)
             if self._completions.key("enter"):
                 return
-        if self._app.answer(text):
-            return
-        if not text and not self._app.attachments:
-            self._app.steer_now()
-            return
-        if not self._app.can_send(text):
+        if not self._app.enter(text, lambda: self._composer.remember(text)):
             self.put_draft(text)
-            return
-        self._composer.remember(text)
-        if not self._app.send(text):
-            self._ended.set()
-
-    def _click_send(self) -> None:
-        if not self._send_draft():
-            self._ended.set()
 
     def _open_chat(self, path: Path) -> None:
         self._chats = None
@@ -600,7 +578,7 @@ class Window:
                 key="send",
                 role="omp.composer.send",
                 title="Send  ⏎",
-                on_click=lambda _: self._click_send(),
+                on_click=lambda _: app.enter(self._composer.text, self._composer.take),
             )
         return ui.row(
             ui.text(

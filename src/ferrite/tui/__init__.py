@@ -18,10 +18,11 @@ from textual.css.query import NoMatches
 from textual.widget import Widget
 from textual.widgets import Markdown, Static, TextArea
 
-from ferrite.app import App, Start, open_browser, tokens
+from ferrite.app import App, Start, open_browser
 from ferrite.attachments import Attachment
 from ferrite.backends.responses import USAGE_URL
 from ferrite.errors import FerriteError
+from ferrite.formats import tokens
 from ferrite.frames import Frames
 from ferrite.keys import KeyService
 from ferrite.login import Choice, Menu
@@ -127,6 +128,9 @@ class Tui(textual.app.App[None]):
     def draft(self) -> str:
         return self._composer.text
 
+    def quit(self) -> None:
+        self.exit()
+
     def put_draft(self, text: str) -> None:
         self._composer.clear()
         self._composer.insert(text)
@@ -200,28 +204,11 @@ class Tui(textual.app.App[None]):
 
     @on(Composer.Sent)
     def _send(self) -> None:
-        if self._core.answer(self.draft):
-            if self.draft:
-                self._composer.take()
-            return
-        if not self.draft and not self._core.attachments:
-            self._core.steer_now()
-            return
-        self._send_draft(follow_up=False)
+        self._core.enter(self.draft, self._composer.take)
 
     def action_follow_up(self) -> None:
         if self.screen is self.screen_stack[0]:
-            self._send_draft(follow_up=True)
-
-    def _send_draft(self, *, follow_up: bool) -> None:
-        if self._core.can_send(self._composer.text) and not self._core.send(
-            self._composer.take(), follow_up=follow_up
-        ):
-            self.exit()
-
-    @on(Composer.Quit)
-    def _quit(self) -> None:
-        self.exit()
+            self._core.send(self.draft, self._composer.take, follow_up=True)
 
     @on(TextArea.Changed)
     @on(TextArea.SelectionChanged)
@@ -257,7 +244,7 @@ class Tui(textual.app.App[None]):
             self._core.attachments = ()
             self.changed()
         else:
-            self.exit()
+            self.quit()
 
     def action_interrupt(self) -> None:
         self._core.escape()

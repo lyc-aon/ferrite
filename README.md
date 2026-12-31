@@ -272,7 +272,7 @@ Everything runs on one asyncio event loop.
 | [`backends/`](src/ferrite/backends) | the providers, one file each, and their formats: Anthropic Messages, OpenAI Responses and Chat Completions, as one stream of events |
 | [`auth.py`](src/ferrite/auth.py), [`keys.py`](src/ferrite/keys.py), [`login.py`](src/ferrite/login.py) | browser sign-in, API keys and account selection |
 | [`sessions.py`](src/ferrite/sessions.py) | saved chats, one line of JSON for everything that happened |
-| [`app.py`](src/ferrite/app.py) | commands, and what goes on beside the chat |
+| [`app.py`](src/ferrite/app.py), [`mcp_panel.py`](src/ferrite/mcp_panel.py) | commands, and what goes on beside the chat; the same for both interfaces |
 | [`tern/`](src/ferrite/tern), [`tui/`](src/ferrite/tui) | the two ways to show it |
 
 ## Tests

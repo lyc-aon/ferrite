@@ -1,10 +1,12 @@
-"""A text field whose drawing and selection are Tern's: the text, caret, undo and
-history are kept here."""
+"""A text field whose drawing and selection are Tern's: the text, caret and undo are
+kept here."""
 
 import re
 from dataclasses import dataclass, field
 
 from tern_sdk import EditEvent, Key
+
+from ferrite.history import History
 
 
 def chord(key: Key) -> str:
@@ -21,10 +23,7 @@ class Composer:
     """Earlier states, newest last."""
     _typing: bool = False
     """Whether the last change was typing, which extends its undo step."""
-    _history: list[str] = field(default_factory=list[str])
-    """Sent messages, oldest first."""
-    _browsing: tuple[int, str] | None = None
-    """The history entry shown, with the draft it replaced."""
+    _history: History = field(default_factory=History)
 
     @property
     def cursor(self) -> int:
@@ -41,9 +40,7 @@ class Composer:
         self.caret = len(self.text)
         self._undo.clear()
         self._typing = False
-        self._browsing = None
-        if text.strip() != "." and self._history[-1:] != [text]:
-            self._history.append(text)
+        self._history.add(text)
 
     def clear(self) -> None:
         self.replace(0, len(self.text), "")
@@ -136,12 +133,8 @@ class Composer:
         self._typing = False
 
     def _browse(self, step: int) -> None:
-        at, draft = self._browsing or (len(self._history), self.text)
-        to = min(max(at + step, 0), len(self._history))
-        if to != at:
-            text = self._history[to] if to < len(self._history) else draft
+        if (text := self._history.step(step, self.text)) is not None:
             self.replace(0, len(self.text), text)
-        self._browsing = (to, draft) if to < len(self._history) else None
 
     def _word_left(self) -> int:
         words = re.finditer(r"\S+", self.text[: self.caret])

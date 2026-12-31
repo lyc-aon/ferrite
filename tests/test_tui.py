@@ -349,7 +349,7 @@ async def test_earlier_chats(serve: Serve):
 
 
 async def test_commands(serve: Serve):
-    async with running(serve(answer)) as (_, app, _):
+    async with running(serve(answer)) as (user, app, tui):
         app.submit("/nonsense")
         assert app.notice is not None
         assert "Unknown command" in app.notice
@@ -363,7 +363,6 @@ async def test_commands(serve: Serve):
         assert app.title == "Porto trip"
         app.submit("/suggest")
         assert "off" in app.notice
-        assert not app.submit("/quit")
         # A path is a message.
         app.submit("/etc/hosts is what?")
         assert app.is_busy
@@ -394,6 +393,9 @@ async def test_commands(serve: Serve):
         app.agent.queued.clear()
         app.stop()
         assert app.view.draft == "/etc/hosts is what?"
+        tui.put_draft("")
+        await write(user, tui, "/quit")
+        await until(user, lambda: not tui.is_running)
 
 
 @pytest.mark.parametrize("size", [(20, 5), (300, 90)])

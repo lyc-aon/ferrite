@@ -10,6 +10,7 @@ from textual.widgets.text_area import Document
 
 from ferrite.app import App
 from ferrite.completion import Completions
+from ferrite.history import History
 
 
 class Composer(TextArea):
@@ -26,18 +27,12 @@ class Composer(TextArea):
     class Sent(Message):
         """The user wants to send what is in the field."""
 
-    class Quit(Message):
-        """The user wants to leave."""
-
     def __init__(self, core: App) -> None:
         super().__init__(placeholder="Message", highlight_cursor_line=False)
         self._core = core
         self.completions = Completions(lambda: core.view.changed(), self._complete)
         self._guess: str | None = None
-        self._history: list[str] = []
-        """Sent messages, oldest first."""
-        self._browsing: tuple[int, str] | None = None
-        """The history entry shown, with the draft it replaced."""
+        self._history = History()
 
     def suggest(self, guess: str | None) -> None:
         """Offers a guess at the message while the field is empty."""
@@ -48,9 +43,7 @@ class Composer(TextArea):
         """Empties the field and returns the message, remembering it."""
         text = self.text
         self.clear()
-        self._browsing = None
-        if text.strip() != "." and self._history[-1:] != [text]:
-            self._history.append(text)
+        self._history.add(text)
         return text
 
     def on_unmount(self) -> None:
@@ -87,7 +80,7 @@ class Composer(TextArea):
             case "shift+enter" | "alt+enter" | "ctrl+j":
                 self.insert("\n")
             case "ctrl+d" if not self.text:
-                self.post_message(self.Quit())
+                self._core.view.quit()
             case _:
                 await super()._on_key(event)
                 return
@@ -135,9 +128,6 @@ class Composer(TextArea):
             super().action_cursor_down(select)
 
     def _browse(self, step: int) -> None:
-        at, draft = self._browsing or (len(self._history), self.text)
-        to = min(max(at + step, 0), len(self._history))
-        if to != at:
-            self.text = self._history[to] if to < len(self._history) else draft
+        if (text := self._history.step(step, self.text)) is not None:
+            self.text = text
             self.move_cursor(self.document.end)
-        self._browsing = (to, draft) if to < len(self._history) else None

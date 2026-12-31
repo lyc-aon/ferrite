@@ -11,8 +11,9 @@ from test_tui import answer, running, until
 from textual.widgets import OptionList
 
 from ferrite import sessions
-from ferrite.app import Start, short_path
+from ferrite.app import Start
 from ferrite.errors import FerriteError
+from ferrite.formats import short_path
 from ferrite.tern.chats import Chats
 from ferrite.tui.dialogs import ChatDialog
 
