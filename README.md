@@ -278,13 +278,10 @@ Everything runs on one asyncio event loop.
 ## Tests
 
 ```sh
-uv run pytest
-uv run pyright
-uv run ruff check
-uv run ruff format --check
+uv run python scripts/check.py
 ```
 
-They need no network access, model or account. To change something, see [CONTRIBUTING.md](CONTRIBUTING.md).
+This runs the tests, the type checker and the linter, in about ten seconds. They need no network access, model or account. To change something, see [CONTRIBUTING.md](CONTRIBUTING.md), and [AGENTS.md](AGENTS.md) if an agent does it for you.
 
 ## License
 

@@ -10,7 +10,7 @@ cd ferrite
 uv run ferrite
 ```
 
-Before you open a pull request, run what is under [Tests](README.md#tests). There is no CI, so say in the pull request that they passed.
+Before you open a pull request, run `uv run python scripts/check.py`. There is no CI, so say in the pull request that it passed. [AGENTS.md](AGENTS.md) says what must stay true whatever you change. Ferrite and other agents read it by themselves.
 
 ## Add a provider
 
