@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.3.0 · 2026-12-30
+
 - **Versions.** The install command now gets the last release instead of whatever was pushed last. If you installed ferrite before this, run the command in the [README](README.md#install) once more to switch.
 - **Fixed: ferrite did not start on Python 3.12 and 3.13** if you installed or upgraded it on December 30.
 - **Providers:** DeepSeek and OpenCode Go with an API key. Adding another one now takes [one short file](CONTRIBUTING.md#add-a-provider).
