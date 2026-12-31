@@ -3,7 +3,8 @@
     uv run python scripts/release.py 0.4.0
 
 The install command in the README follows the branch `stable`. This moves it to main, after
-it checked everything once more, also on the oldest Python. What is new has to be under
+it checked everything once more, also on the oldest Python, and with the oldest and the
+newest dependencies, as installing ferrite does not go by uv.lock. What is new has to be under
 "Unreleased" in CHANGELOG.md. It pushes, so only run it when a release is wanted.
 """
 
@@ -17,6 +18,7 @@ ROOT = Path(__file__).parent.parent
 CHANGES = ROOT / "CHANGELOG.md"
 VERSION = ROOT / "src/ferrite/__init__.py"
 OLDEST = "3.12"
+TOOLS = "pytest>=8.4,pytest-asyncio>=1.0,pytest-xdist>=3.8"
 
 
 def run(*command: str) -> str:
@@ -51,7 +53,10 @@ def main() -> None:
 
     print("Checking…")
     run(sys.executable, "scripts/check.py")
-    run("uv", "run", "--isolated", "--python", OLDEST, "pytest", "--quiet", "--tb=short")
+    for which in ("lowest-direct", "highest"):
+        alone = ("--isolated", "--no-project", "--python", OLDEST, "--resolution", which)
+        packages = ("--with-editable", ".", "--with", TOOLS)
+        run("uv", "run", *alone, *packages, "pytest", "--quiet", "--tb=short")
     # As a user gets it: from git, with nothing that only lies around here.
     run("uvx", "--python", OLDEST, "--from", f"git+{ROOT.as_uri()}@main", "ferrite", "--version")
 

@@ -268,7 +268,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=11.3" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "tern-sdk", specifier = ">=1.0.2" },
-    { name = "textual", specifier = ">=8.2" },
+    { name = "textual", specifier = ">=8.2.5" },
     { name = "websockets", specifier = ">=15" },
 ]
 
