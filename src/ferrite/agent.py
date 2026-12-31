@@ -203,7 +203,8 @@ class Agent:
         """Has the model go on if it ends its reply with work left on its to-do
         list. Once per message from the user, and not when it asks something."""
         chat = self.chat
-        if not chat.settings.allows("todo") or not todo.is_open(chat.todo) or self.jobs.running:
+        usable = tools.allowed(chat.settings, "todo")
+        if not usable or not todo.is_open(chat.todo) or self.jobs.running:
             return None
         if chat.turns[-1].phase != Phase.DONE or "?" in chat.turns[-1].answer[-300:]:
             return None
@@ -326,12 +327,10 @@ class Agent:
 
         remaining = len(calls)
         until = self.chat.compactions[-1].until if self.chat.compactions else 0
-        running = tools.run(
-            calls,
-            self.chat.model,
-            self.jobs,
-            self.python,
-            on_output,
+        work = tools.Work(
+            model=self.chat.model,
+            jobs=self.jobs,
+            python=self.python,
             settings=self.chat.settings,
             mcp=self.mcp,
             history=self.chat.turns[:until],
@@ -339,6 +338,7 @@ class Agent:
             ask=self._ask if self._attended else None,
             aside=self._aside,
         )
+        running = tools.run(calls, work, on_output)
         async with aclosing(running):
             async for index, output in running:
                 # Reads can finish out of order. Attach news only once the whole

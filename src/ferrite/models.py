@@ -122,10 +122,10 @@ class Output(BaseModel, defer_build=True):
 
     text: str
     """What the model gets to see."""
-    summary: str
+    summary: str = ""
     """A few words for the user."""
-    failed: bool
-    took: Seconds
+    failed: bool = False
+    took: Seconds = 0
     diff: str = ""
     """What changed in a file, for the user."""
     files: tuple[Attachment, ...] = ()

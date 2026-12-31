@@ -184,7 +184,7 @@ async def test_nobody_to_ask(serve: Serve):
     agent = Agent(serve(lambda _: events(*usage(9, 1), *replies.pop(0), STOP)), chat)
     await agent.run(Prompt(prompt="go"))
     assert "nobody is there" in chat.turns[0].calls[0].result
-    assert Settings(access="Read only").allows("ask")
+    assert tools.allowed(Settings(access="Read only"), "ask")
 
 
 @pytest.mark.parametrize("lines", [80, 36, 24])

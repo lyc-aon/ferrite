@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from conftest import STOP, Serve, call, events, make_model, text
+from conftest import STOP, Serve, call, events, text
 from test_tui import running, until, write
 from textual.widgets import Static
 
@@ -25,7 +25,7 @@ async def use(
     def ignore(index: int, text: str) -> None:
         pass
 
-    running = tools.run(calls, make_model(), jobs or Jobs(), python or Python(), ignore)
+    running = tools.run(calls, tools.Work(jobs=jobs or Jobs(), python=python or Python()), ignore)
     [output] = [each async for _, each in running]
     return output
 

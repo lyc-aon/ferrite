@@ -221,7 +221,9 @@ async def test_anthropic_login_refresh_and_stream(config: Path):
             {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
             {"type": "text", "text": "You are ferrite."},
         ]
-        assert [t["name"] for t in sent[0]["tools"]] == [f"mcp__{t.name}" for t in tools.ALL]
+        assert [t["name"] for t in sent[0]["tools"]] == [
+            f"mcp__{t.name}" for t in tools.definitions()
+        ]
         assert sent[0]["max_tokens"] == 256
         assert sent[0]["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert refreshed == 1

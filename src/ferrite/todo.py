@@ -47,7 +47,7 @@ class Stage(BaseModel, frozen=True):
 type List = tuple[Stage, ...]
 
 
-class Group(BaseModel):
+class Group(BaseModel, json_schema_extra={"required": ["phase", "items"]}):
     phase: str = ""
     items: list[str]
 
@@ -56,10 +56,18 @@ class Change(BaseModel, defer_build=True):
     """The arguments of a call."""
 
     op: Literal["init", "append", "start", "done", "drop", "view"]
-    groups: list[Group] | None = Field(default=None, alias="list")
-    items: list[str] | None = None
-    task: str | list[str] | None = None
-    phase: str | None = None
+    groups: list[Group] | None = Field(
+        default=None, alias="list", description="For init: the tasks, in phases"
+    )
+    items: list[str] | None = Field(
+        default=None, description="For append, or an init without phases: the tasks"
+    )
+    task: str | list[str] | None = Field(
+        default=None, description="For start, done and drop: the task, or several"
+    )
+    phase: str | None = Field(
+        default=None, description="Where to append; or done and drop for all that is open in it"
+    )
 
     @model_validator(mode="before")
     @classmethod

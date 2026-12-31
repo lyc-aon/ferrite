@@ -1,4 +1,5 @@
-"""What the model can do besides talking."""
+"""What the model can do besides talking. Each tool is a class: its text is what the
+model is told, its fields are the arguments, and the rest is for the user."""
 
 import asyncio
 import io
@@ -6,425 +7,425 @@ import json
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from functools import cache, partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ferrite import attachments, edits, questions, todo, web
 from ferrite.attachments import Attachment
 from ferrite.errors import FerriteError
 from ferrite.jobs import Jobs
 from ferrite.mcp_client import Hub
-from ferrite.models import Call, Model, Output, Tool
+from ferrite.models import Call, Json, Model, Output, Request, Tool
 from ferrite.preferences import Settings
 from ferrite.python import Python
 
 if TYPE_CHECKING:
     from ferrite.chat import Turn
 
-_READ_ONLY = {"read", "search"}
-"""Everything else, including job inspection (which consumes output), runs alone."""
 _MAX_OUTPUT = 50_000
 """The most one call returns, in bytes."""
 _MIN_OUTPUT = 2_000
 _CONTEXT_LEN = 32_768
 """Assumed for models that do not say."""
+_TIMEOUT = Field(default=None, description="Seconds before it is stopped; 120 if left out")
 
 
-ALL = (
-    Tool(
-        name="read",
-        description=(
-            "Reads files and web pages or lists folders. Text has added line numbers (`12: text`) "
-            "and long results give the next offset. Use offset and limit to read just what you "
-            "need, especially to verify edits. Shows pictures, PDFs, video frames and audio "
-            "waveforms. For one PDF page, use pdftoppm."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": (
-                        "File or folder, absolute or relative to the working directory, or an "
-                        "https address"
-                    ),
-                },
-                "offset": {
-                    "type": "integer",
-                    "description": "First line to read, counting from 1",
-                },
-                "limit": {"type": "integer", "description": "How many lines to read"},
-            },
-            "required": ["path"],
-        },
-    ),
-    Tool(
-        name="search",
-        description=(
-            "Searches the web, and gives addresses with excerpts. Read a page itself where the "
-            "excerpt leaves something open."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "What the page you want would be about, in a few words or more",
-                }
-            },
-            "required": ["query"],
-        },
-    ),
-    Tool(
-        name="edit",
-        description=(
-            "Changes part of a text file by replacing `old` with `new`. `old` has to match the "
-            "file exactly, indentation included, and be there only once: take in enough lines "
-            "around the change. Use this rather than shell commands to change files."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "old": {"type": "string", "description": "The text to replace"},
-                "new": {"type": "string", "description": "What to put there; may be empty"},
-                "all": {
-                    "type": "boolean",
-                    "description": "Replace every place `old` is found; false if left out",
-                },
-            },
-            "required": ["path", "old", "new"],
-        },
-    ),
-    Tool(
-        name="write",
-        description=(
-            "Makes a text file, and the folders it needs, or replaces everything in one. Change "
-            "a part of a file with edit instead."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string", "description": "All of the file"},
-            },
-            "required": ["path", "content"],
-        },
-    ),
-    Tool(
-        name="bash",
-        description=(
-            "Runs a fresh bash shell in the working directory. No input or terminal; `cd` and "
-            "variables do not carry over. Returns stdout and stderr together, only the start and "
-            "end if long. Prefer concise output (e.g. quiet tests) without hiding warnings or "
-            "failures. Run servers and long commands in the background; they stop on exit."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "timeout": {
-                    "type": "integer",
-                    "description": "Seconds before it is stopped; 120 if left out",
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": (
-                        "Make it a job: go on at once, without a time limit, and be told when it "
-                        "ends"
-                    ),
-                },
-            },
-            "required": ["command"],
-        },
-    ),
-    Tool(
-        name="python",
-        description=(
-            "Runs Python code in a session that stays open: variables, functions and imports are "
-            "still there the next time, so do not load or define things twice. Good for working "
-            "with data, and for trying things out in steps. It is the project's own Python if "
-            "there is a .venv, without API keys in its environment. You get what is printed and "
-            "the value of the last line. Pictures and charts you get to see if they are the last "
-            "line or go through `display(…)`; pyplot charts come by themselves. A module stays as "
-            "it was when imported, so reload it once its file has changed. There is no input. "
-            "Long output is cut as for bash."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "code": {"type": "string"},
-                "timeout": {
-                    "type": "integer",
-                    "description": "Seconds before it is stopped; 120 if left out",
-                },
-                "fresh": {
-                    "type": "boolean",
-                    "description": "Start a new session first, without the old variables",
-                },
-            },
-            "required": ["code"],
-        },
-    ),
-    Tool(
-        name="job",
-        description=(
-            "Looks at a background job: its state, and the output since you last looked. If all "
-            "that is left is for a job to end, do not wait for it here, as the user cannot write "
-            "to you meanwhile. End your reply; you get to go on once the job has ended."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "id": {"type": "integer", "description": "Which job; lists all if left out"},
-                "wait": {
-                    "type": "integer",
-                    "description": (
-                        "Seconds to wait for its end first, for jobs about to end; 0 if left out"
-                    ),
-                },
-                "stop": {"type": "boolean", "description": "Stop it first"},
-            },
-        },
-    ),
-    Tool(
-        name="todo",
-        description=(
-            "Keeps a to-do list that the user sees while you work. It NEVER takes a turn of its "
-            "own: emit it in the same response as your next real tool call (parallel tool calls), "
-            "`init` beside the first read or command, `done` beside the first call for the task "
-            "after it. Make a list for work of three or more steps, or when the user asks for "
-            "several things: list each of those on its own. Not for a question or a quick change. "
-            "Mark each task done as soon as it is, not several at the end; the next one then "
-            "starts by itself. Name tasks by their exact text, about 5 to 10 words each. `init` "
-            "starts a new list, `append` adds `items`, `drop` is for what is no longer needed."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "op": {
-                    "type": "string",
-                    "enum": ["init", "append", "start", "done", "drop", "view"],
-                },
-                "list": {
-                    "type": "array",
-                    "description": "For init: the tasks, in phases",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "phase": {"type": "string"},
-                            "items": {"type": "array", "items": {"type": "string"}},
-                        },
-                        "required": ["phase", "items"],
-                    },
-                },
-                "items": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "For append, or an init without phases: the tasks",
-                },
-                "task": {
-                    "type": ["string", "array"],
-                    "items": {"type": "string"},
-                    "description": "For start, done and drop: the task, or several",
-                },
-                "phase": {
-                    "type": "string",
-                    "description": "Where to append; or done and drop for all that is open in it",
-                },
-            },
-            "required": ["op"],
-        },
-    ),
-    Tool(
-        name="ask",
-        description=(
-            "Asks the user questions in a form, and waits for the answers. Only for a choice "
-            "that is theirs to make and changes what you do. What you can find out from code, "
-            "files or the web, find out. If several ways are fine, take the usual one and say "
-            "so. Put all you need to know now in one call: a few short questions with 2 to 5 "
-            "options each. Options are short labels; what speaks for or against one goes in its "
-            "description. Each option has to be a full answer by itself. The user can always type "
-            "an answer instead, so add no option for that: neither `Other` nor `I will write it`. "
-            "If you need words from the user, such as a name or an exact text, leave out "
-            "`options`, and they type it. Never ask for passwords or keys."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "questions": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "question": {"type": "string"},
-                            "options": {
-                                "type": "array",
-                                "description": "2 to 5 full answers; left out, the user types one",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "label": {"type": "string"},
-                                        "description": {"type": "string"},
-                                        "preview": {
-                                            "type": "string",
-                                            "description": (
-                                                "Markdown to show with it, such as some code; "
-                                                "rarely needed"
-                                            ),
-                                        },
-                                        "recommended": {
-                                            "type": "boolean",
-                                            "description": "The one you would take, if any",
-                                        },
-                                    },
-                                    "required": ["label"],
-                                },
-                            },
-                            "multi": {
-                                "type": "boolean",
-                                "description": "Several options can be taken; false if left out",
-                            },
-                        },
-                        "required": ["question"],
-                    },
-                }
-            },
-            "required": ["questions"],
-        },
-    ),
-)
+@dataclass(frozen=True, kw_only=True)
+class Work:
+    """What the tools need from the chat they work for."""
+
+    jobs: Jobs
+    python: Python
+    model: Model | None = None
+    settings: Settings = field(default_factory=Settings)
+    mcp: Hub | None = None
+    history: Sequence["Turn"] = ()
+    """What a note stands in for by now."""
+    todos: Callable[[], todo.List] = lambda: ()
+    ask: Callable[[list[questions.Question]], Awaitable[list[questions.Answer]]] | None = None
+    """`None` if nobody is there."""
+    aside: asyncio.Event | None = None
+    """Once it is set, commands go on in the background."""
+    pages: dict[str, asyncio.Lock] = field(default_factory=dict[str, asyncio.Lock])
+    room: int = _MAX_OUTPUT
+    """How much the call may return, in bytes."""
+    show: Callable[[str], object] = lambda _: None
+    """Hears what the call has written so far."""
 
 
-class Read(BaseModel, defer_build=True):
+class Action(BaseModel, defer_build=True):
+    title: ClassVar[str]
+    """What the user sees of a call: a verb, and the argument it is about, if any one is."""
+    subject: ClassVar[str]
+    kind: ClassVar[Literal["path", "query", "command", "text"]] = "text"
+    access: ClassVar[Literal["read", "write", "execute"]] = "read"
+    overlaps: ClassVar[bool] = False
+    """Several can run at once. All else runs alone, in order."""
+
+    async def run(self, work: Work) -> Output:
+        raise NotImplementedError
+
+    @classmethod
+    def about(cls, given: Json) -> str:
+        """What a call does it to, for the user. May fail if the model wrote nonsense."""
+        target = given[cls.subject]
+        if not isinstance(target, str):
+            raise TypeError
+        return target
+
+
+class Read(Action):
+    """Reads files and web pages or lists folders. Text has added line numbers (`12: text`) and
+    long results give the next offset. Use offset and limit to read just what you need,
+    especially to verify edits. Shows pictures, PDFs, video frames and audio waveforms. For one
+    PDF page, use pdftoppm."""
+
+    title, subject, kind = "Read", "path", "path"
+    overlaps = True
+
+    path: str = Field(
+        description="File or folder, absolute or relative to the working directory, or an "
+        "https address"
+    )
+    offset: int | None = Field(default=None, description="First line to read, counting from 1")
+    limit: int | None = Field(default=None, description="How many lines to read")
+
+    async def run(self, work: Work) -> Output:
+        if self.path.startswith("history://"):
+            return _history(self, work)
+        if self.path.startswith(("https://", "http://")):
+            if not work.settings.web:
+                raise FerriteError("web pages are disabled by /settings")
+            # A continuation depends on the first read filling the page cache.
+            async with work.pages.setdefault(self.path, asyncio.Lock()):
+                page = await web.page(self.path, again=self.offset is not None)
+            return _part(io.BytesIO(page.encode()), self.path, self, work.room)
+        return await asyncio.to_thread(read, self, work.room)
+
+
+class Search(Action):
+    """Searches the web, and gives addresses with excerpts. Read a page itself where the excerpt
+    leaves something open."""
+
+    title, subject, kind = "Search", "query", "query"
+    overlaps = True
+
+    query: str = Field(description="What the page you want would be about, in a few words or more")
+
+    async def run(self, work: Work) -> Output:
+        found = await web.search(self.query)
+        if not found:
+            return Output(text="[nothing found]", summary="nothing found")
+        count = found.count("\nURL: ")
+        text = found.encode()[: work.room].decode(errors="ignore")
+        return Output(text=text, summary="1 result" if count == 1 else f"{count} results")
+
+
+class Edit(Action):
+    """Changes part of a text file by replacing `old` with `new`. `old` has to match the file
+    exactly, indentation included, and be there only once: take in enough lines around the
+    change. Use this rather than shell commands to change files."""
+
+    title, subject, kind, access = "Edit", "path", "path", "write"
+
     path: str
-    offset: int | None = None
-    limit: int | None = None
+    old: str = Field(description="The text to replace")
+    new: str = Field(description="What to put there; may be empty")
+    all: bool = Field(
+        default=False, description="Replace every place `old` is found; false if left out"
+    )
+
+    async def run(self, work: Work) -> Output:
+        path = _locate(self.path)
+        change = await asyncio.to_thread(edits.edit, path, self.old, self.new, everywhere=self.all)
+        return Output(text=change.text, summary=change.summary, diff=change.diff)
 
 
-class Search(BaseModel, defer_build=True):
-    query: str
+class Write(Action):
+    """Makes a text file, and the folders it needs, or replaces everything in one. Change a part
+    of a file with edit instead."""
 
+    title, subject, kind, access = "Write", "path", "path", "write"
 
-class Edit(BaseModel, defer_build=True):
     path: str
-    old: str
-    new: str
-    all: bool = False
+    content: str = Field(description="All of the file")
+
+    async def run(self, work: Work) -> Output:
+        change = await asyncio.to_thread(edits.write, _locate(self.path), self.content)
+        return Output(text=change.text, summary=change.summary, diff=change.diff)
 
 
-class Write(BaseModel, defer_build=True):
-    path: str
-    content: str
+class Bash(Action):
+    """Runs a fresh bash shell in the working directory. No input or terminal; `cd` and variables
+    do not carry over. Returns stdout and stderr together, only the start and end if long. Prefer
+    concise output (e.g. quiet tests) without hiding warnings or failures. Run servers and long
+    commands in the background; they stop on exit."""
 
+    title, subject, kind, access = "Run", "command", "command", "execute"
 
-class Bash(BaseModel, defer_build=True):
     command: str
-    timeout: int | None = None
-    background: bool = False
+    timeout: int | None = _TIMEOUT
+    background: bool = Field(
+        default=False,
+        description="Make it a job: go on at once, without a time limit, and be told when it ends",
+    )
+
+    async def run(self, work: Work) -> Output:
+        if self.background:
+            text, failure = await work.jobs.start(self.command)
+            return Output(
+                text=text, summary=failure or "in the background", failed=failure is not None
+            )
+        text, failure, summary = await work.jobs.run(
+            self.command,
+            seconds=_seconds(self.timeout),
+            room=work.room,
+            on_output=work.show,
+            aside=work.aside,
+        )
+        return Output(text=text, summary=summary, failed=failure is not None)
 
 
-class Code(BaseModel, defer_build=True):
+class Code(Action):
+    """Runs Python code in a session that stays open: variables, functions and imports are still
+    there the next time, so do not load or define things twice. Good for working with data, and
+    for trying things out in steps. It is the project's own Python if there is a .venv, without
+    API keys in its environment. You get what is printed and the value of the last line. Pictures
+    and charts you get to see if they are the last line or go through `display(…)`; pyplot charts
+    come by themselves. A module stays as it was when imported, so reload it once its file has
+    changed. There is no input. Long output is cut as for bash."""
+
+    title, subject, access = "Python", "code", "execute"
+
     code: str
-    timeout: int | None = None
-    fresh: bool = False
+    timeout: int | None = _TIMEOUT
+    fresh: bool = Field(
+        default=False, description="Start a new session first, without the old variables"
+    )
+
+    async def run(self, work: Work) -> Output:
+        ran = await work.python.run(
+            self.code,
+            seconds=_seconds(self.timeout),
+            room=work.room,
+            fresh=self.fresh,
+            on_output=work.show,
+            web=work.settings.web,
+        )
+        count = len(ran.pictures)
+        shown = f"{count} picture{'s' if count > 1 else ''}" if count else ""
+        return Output(
+            text=ran.text,
+            summary=ran.failure or shown,
+            failed=ran.failure is not None,
+            files=ran.pictures,
+        )
+
+    @classmethod
+    def about(cls, given: Json) -> str:
+        """The first line that says something, which may be a comment."""
+        code = super().about(given)
+        lines = [line.strip() for line in code.splitlines() if line.strip()] or [""]
+        telling = (line for line in lines if not line.startswith(("import ", "from ")))
+        return next(telling, lines[0]).removeprefix("# ") + (" …" if len(lines) > 1 else "")
 
 
-class Look(BaseModel, defer_build=True):
-    id: int | None = None
-    wait: int = 0
-    stop: bool = False
+class Look(Action):
+    """Looks at a background job: its state, and the output since you last looked. If all that is
+    left is for a job to end, do not wait for it here, as the user cannot write to you meanwhile.
+    End your reply; you get to go on once the job has ended."""
+
+    title, subject, access = "Job", "id", "execute"
+
+    id: int | None = Field(default=None, description="Which job; lists all if left out")
+    wait: int = Field(
+        default=0,
+        description="Seconds to wait for its end first, for jobs about to end; 0 if left out",
+    )
+    stop: bool = Field(default=False, description="Stop it first")
+
+    async def run(self, work: Work) -> Output:
+        text, summary = await work.jobs.look(
+            self.id,
+            wait=min(max(self.wait, 0), 600),
+            stop=self.stop,
+            on_output=work.show,
+            aside=work.aside,
+        )
+        return Output(text=text, summary=summary)
+
+    @classmethod
+    def about(cls, given: Json) -> str:
+        return str(cls.model_validate(given).id or "")
 
 
-@dataclass(frozen=True)
-class Result:
-    text: str
-    """For the model."""
-    summary: str = ""
-    """A few words for the user."""
-    failed: bool = False
-    diff: str = ""
-    files: tuple[Attachment, ...] = ()
-    full_read: str | None = None
-    todo: todo.List | None = None
-    answers: tuple[questions.Answer, ...] = ()
+class Todo(todo.Change, Action):
+    """Keeps a to-do list that the user sees while you work. It NEVER takes a turn of its own:
+    emit it in the same response as your next real tool call (parallel tool calls), `init` beside
+    the first read or command, `done` beside the first call for the task after it. Make a list for
+    work of three or more steps, or when the user asks for several things: list each of those on
+    its own. Not for a question or a quick change. Mark each task done as soon as it is, not
+    several at the end; the next one then starts by itself. Name tasks by their exact text, about
+    5 to 10 words each. `init` starts a new list, `append` adds `items`, `drop` is for what is no
+    longer needed."""
+
+    title, subject = "To-do", ""
+
+    async def run(self, work: Work) -> Output:
+        stages = todo.apply(work.todos(), self)
+        changed = None if self.op == "view" else stages
+        return Output(text=todo.written(stages), summary=todo.progress(stages), todo=changed)
+
+    @classmethod
+    def about(cls, given: Json) -> str:
+        change = cls.model_validate(given)
+        if change.op == "init":
+            return NEW_LIST
+        verb = {"append": "added", "start": "started", "done": "done", "drop": "dropped"}
+        if change.op not in verb:
+            return ""
+        task = change.task
+        names = [task] if isinstance(task, str) else task or change.items or []
+        what = names[0] if len(names) == 1 else f"{len(names)} tasks" if names else change.phase
+        return f"{verb[change.op]} · {what or ''}"
 
 
-type Asker = Callable[[list[questions.Question]], Awaitable[list[questions.Answer]]]
+class Ask(questions.Ask, Action):
+    """Asks the user questions in a form, and waits for the answers. Only for a choice that is
+    theirs to make and changes what you do. What you can find out from code, files or the web,
+    find out. If several ways are fine, take the usual one and say so. Put all you need to know
+    now in one call: a few short questions with 2 to 5 options each. Options are short labels;
+    what speaks for or against one goes in its description. Each option has to be a full answer by
+    itself. The user can always type an answer instead, so add no option for that: neither `Other`
+    nor `I will write it`. If you need words from the user, such as a name or an exact text, leave
+    out `options`, and they type it. Never ask for passwords or keys."""
+
+    title, subject = "Ask", ""
+
+    async def run(self, work: Work) -> Output:
+        if work.ask is None:
+            raise FerriteError(
+                "nobody is there to answer. Take the option you would recommend and say which, "
+                "or end with your question if you cannot go on without an answer"
+            )
+        answers = await work.ask(self.questions)
+        return Output(text=questions.written(answers), answers=tuple(answers))
+
+    @classmethod
+    def about(cls, given: Json) -> str:
+        asked = cls.model_validate(given).questions
+        more = f" and {len(asked) - 1} more" if len(asked) > 1 else ""
+        return " ".join(asked[0].question.split()) + more
+
+
+ACTIONS: dict[str, type[Action]] = {
+    "read": Read,
+    "search": Search,
+    "edit": Edit,
+    "write": Write,
+    "bash": Bash,
+    "python": Code,
+    "job": Look,
+    "todo": Todo,
+    "ask": Ask,
+}
+
+NEW_LIST = "new list"
+
+
+# What the model is told
+
+
+@cache
+def definitions() -> tuple[Tool, ...]:
+    return tuple(
+        Tool(name, " ".join((action.__doc__ or "").split()), _schema(action))
+        for name, action in ACTIONS.items()
+    )
+
+
+def offered(request: Request) -> Sequence[Tool]:
+    return definitions() if request.definitions is None else request.definitions
+
+
+def allowed(settings: Settings, name: str) -> bool:
+    if name == "search" and not settings.web:
+        return False
+    harmless = name in ACTIONS and ACTIONS[name].access == "read"
+    return settings.access == "Full" or (settings.access == "Read only" and harmless)
+
+
+def _schema(action: type[Action]) -> Json:
+    """The JSON schema of the arguments, without what only takes up room."""
+    whole = action.model_json_schema()
+    parts: Json = whole.pop("$defs", {})
+    del whole["description"]
+
+    def plain(x: Json) -> Json:
+        if "$ref" in x:
+            x = parts[x["$ref"].rpartition("/")[2]]
+        if "anyOf" in x:
+            # Several types, one of which may stand for leaving it out.
+            kinds = [plain(kind) for kind in x["anyOf"] if kind != {"type": "null"}]
+            types = [kind["type"] for kind in kinds]
+            for kind in kinds:
+                x = x | kind
+            x["type"] = types if len(types) > 1 else types[0]
+        made = {k: x[k] for k in ("type", "description", "enum", "required") if k in x}
+        if "items" in x:
+            made["items"] = plain(x["items"])
+        if "properties" in x:
+            made["properties"] = {name: plain(value) for name, value in x["properties"].items()}
+        return made
+
+    return plain(whole)
+
+
+# Running calls
 
 
 async def run(
-    calls: Sequence[Call],
-    model: Model,
-    jobs: Jobs,
-    python: Python,
-    on_output: Callable[[int, str], object],
-    *,
-    settings: Settings | None = None,
-    mcp: Hub | None = None,
-    history: Sequence["Turn"] = (),
-    todos: Callable[[], todo.List] = lambda: (),
-    ask: Asker | None = None,
-    aside: asyncio.Event | None = None,
+    calls: Sequence[Call], work: Work, on_output: Callable[[int, str], object]
 ) -> AsyncGenerator[tuple[int, Output]]:
     """Yield results as they finish, indexed by the model's original call order.
     Only consecutive reads and searches may overlap. `on_output` hears what a
-    call has written so far. The output budget is shared by the whole reply. Once
-    `aside` is set, commands go on in the background."""
-    room = (model.context_len or _CONTEXT_LEN) // 4 * 3 // max(len(calls), 1)
-    room = min(max(room, _MIN_OUTPUT), _MAX_OUTPUT)
-    page_locks: dict[str, asyncio.Lock] = {}
-    policy = settings or Settings()
+    call has written so far. The output budget is shared by the whole reply."""
+    context = (work.model and work.model.context_len) or _CONTEXT_LEN
+    room = min(max(context // 4 * 3 // max(len(calls), 1), _MIN_OUTPUT), _MAX_OUTPUT)
 
     async def one(index: int) -> tuple[int, Output]:
         began = time.monotonic()
         call = calls[index]
         try:
-            if not policy.allows(call.name):
+            if not allowed(work.settings, call.name):
                 raise FerriteError(f"{call.name} is disabled by /settings")
-            if mcp and call.name.startswith("ext_"):
-                result = await external(mcp, call, room)
+            if work.mcp and call.name.startswith("ext_"):
+                output = await external(work.mcp, call, room)
+            elif action := ACTIONS.get(call.name):
+                own = replace(work, room=room, show=partial(on_output, index))
+                output = await _parse(action, call).run(own)
             else:
-                result = await _run(
-                    call,
-                    room,
-                    jobs,
-                    python,
-                    page_locks,
-                    policy,
-                    history,
-                    todos,
-                    ask,
-                    aside,
-                    lambda text: on_output(index, text),
-                )
+                raise FerriteError(f"there is no tool called {call.name}")
         except (FerriteError, OSError) as error:
-            result = Result(f"Error: {_explain(error)}", failed=True)
-        return index, Output(
-            text=result.text,
-            summary=result.summary,
-            failed=result.failed,
-            took=time.monotonic() - began,
-            diff=result.diff,
-            files=result.files,
-            full_read=result.full_read,
-            todo=result.todo,
-            answers=result.answers,
-        )
+            output = Output(text=f"Error: {_explain(error)}", failed=True)
+        output.took = time.monotonic() - began
+        return index, output
+
+    def overlaps(index: int) -> bool:
+        action = ACTIONS.get(calls[index].name)
+        return action is not None and action.overlaps
 
     reads: set[asyncio.Task[tuple[int, Output]]] = set()
     index = 0
     try:
         while index < len(calls) or reads:
             # Fill free slots without looking past a write or other ordered call.
-            while (
-                index < len(calls)
-                and calls[index].name in _READ_ONLY
-                and len(reads) < policy.parallel
-            ):
+            limit = work.settings.parallel
+            while index < len(calls) and len(reads) < limit and overlaps(index):
                 reads.add(asyncio.create_task(one(index)))
                 index += 1
             if not reads:
@@ -443,7 +444,7 @@ async def run(
             await asyncio.gather(*reads, return_exceptions=True)
 
 
-async def external(mcp: Hub, call: Call, room: int) -> Result:
+async def external(mcp: Hub, call: Call, room: int) -> Output:
     result = await mcp.call(call)
     parts: list[str] = []
     files: list[Attachment] = []
@@ -465,118 +466,16 @@ async def external(mcp: Hub, call: Call, room: int) -> Result:
     data = text.encode()
     if len(data) > room:
         text = data[: room - 16].decode(errors="ignore") + "\n[truncated]"
-    return Result(text, failed=result.isError, files=tuple(files))
-
-
-async def _run(
-    call: Call,
-    room: int,
-    jobs: Jobs,
-    python: Python,
-    page_locks: dict[str, asyncio.Lock],
-    policy: Settings,
-    history: Sequence["Turn"],
-    todos: Callable[[], todo.List],
-    ask: Asker | None,
-    aside: asyncio.Event | None,
-    on_output: Callable[[str], object],
-) -> Result:
-    match call.name:
-        case "read":
-            args = _arguments(call, Read)
-            if args.path.startswith("history://"):
-                return _history(args, room, history, policy)
-            if args.path.startswith(("https://", "http://")):
-                if not policy.web:
-                    raise FerriteError("web pages are disabled by /settings")
-                # A continuation depends on the first read filling the page cache.
-                async with page_locks.setdefault(args.path, asyncio.Lock()):
-                    page = await web.page(args.path, again=args.offset is not None)
-                return _part(io.BytesIO(page.encode()), args.path, args, room)
-            return await asyncio.to_thread(read, args, room)
-        case "search":
-            found = await web.search(_arguments(call, Search).query)
-            if not found:
-                return Result("[nothing found]", "nothing found")
-            count = found.count("\nURL: ")
-            text = found.encode()[:room].decode(errors="ignore")
-            return Result(text, "1 result" if count == 1 else f"{count} results")
-        case "edit":
-            args = _arguments(call, Edit)
-            change = await asyncio.to_thread(
-                edits.edit, _locate(args.path), args.old, args.new, everywhere=args.all
-            )
-            return Result(change.text, change.summary, diff=change.diff)
-        case "write":
-            args = _arguments(call, Write)
-            change = await asyncio.to_thread(edits.write, _locate(args.path), args.content)
-            return Result(change.text, change.summary, diff=change.diff)
-        case "bash":
-            args = _arguments(call, Bash)
-            if args.background:
-                text, failure = await jobs.start(args.command)
-                return Result(text, summary=failure or "in the background", failed=bool(failure))
-            text, failure, summary = await jobs.run(
-                args.command,
-                seconds=_seconds(args.timeout),
-                room=room,
-                on_output=on_output,
-                aside=aside,
-            )
-            return Result(text, summary=summary, failed=failure is not None)
-        case "python":
-            args = _arguments(call, Code)
-            ran = await python.run(
-                args.code,
-                seconds=_seconds(args.timeout),
-                room=room,
-                fresh=args.fresh,
-                on_output=on_output,
-                web=policy.web,
-            )
-            count = len(ran.pictures)
-            shown = f"{count} picture{'s' if count > 1 else ''}" if count else ""
-            return Result(
-                ran.text,
-                summary=ran.failure or shown,
-                failed=ran.failure is not None,
-                files=ran.pictures,
-            )
-        case "job":
-            args = _arguments(call, Look)
-            text, summary = await jobs.look(
-                args.id,
-                wait=min(max(args.wait, 0), 600),
-                stop=args.stop,
-                on_output=on_output,
-                aside=aside,
-            )
-            return Result(text, summary)
-        case "todo":
-            change = _arguments(call, todo.Change)
-            stages = todo.apply(todos(), change)
-            changed = None if change.op == "view" else stages
-            return Result(todo.written(stages), todo.progress(stages), todo=changed)
-        case "ask":
-            asked = _arguments(call, questions.Ask).questions
-            if ask is None:
-                raise FerriteError(
-                    "nobody is there to answer. Take the option you would recommend and say which, "
-                    "or end with your question if you cannot go on without an answer"
-                )
-            answers = await ask(asked)
-            return Result(questions.written(answers), answers=tuple(answers))
-        case name:
-            raise FerriteError(f"there is no tool called {name}")
+    return Output(text=text, failed=result.isError, files=tuple(files))
 
 
 def _seconds(timeout: int | None) -> int:
     return max(timeout or 120, 1)
 
 
-def _arguments[T: BaseModel](call: Call, kind: type[T]) -> T:
+def _parse(action: type[Action], call: Call) -> Action:
     try:
-        return kind.model_validate_json(call.arguments)
+        return action.model_validate_json(call.arguments)
     except ValidationError as error:
         problems = (
             f"{'.'.join(map(str, problem['loc']))}: {problem['msg']}".removeprefix(": ")
@@ -591,76 +490,21 @@ def _explain(error: Exception) -> str:
     return str(error)
 
 
-_TITLES = {
-    "read": ("Read", "path"),
-    "search": ("Search", "query"),
-    "edit": ("Edit", "path"),
-    "write": ("Write", "path"),
-    "bash": ("Run", "command"),
-    "python": ("Python", "code"),
-    "job": ("Job", "id"),
-    "todo": ("To-do", "op"),
-    "ask": ("Ask", "questions"),
-}
-"""What the user sees of a call: a verb, and the argument it is about."""
+# What the user is told
 
 
 def describe(call: Call) -> tuple[str, str]:
     """What a call does, for the user, and what it does it to."""
     if call.name.startswith("ext_"):
         return "MCP · " + call.name[4:].replace("__", " / ", 1), call.arguments
-    title, argument = _TITLES.get(call.name, (call.name, ""))
+    if not (action := ACTIONS.get(call.name)):
+        return call.name, call.arguments
     try:
-        target = json.loads(call.arguments)[argument]
+        target = action.about(json.loads(call.arguments))
     except (ValueError, LookupError, TypeError):
-        target = None
-    if call.name == "job":
-        if target is None and call.arguments.strip() in ("", "{}"):
-            return "Jobs", ""
-        if isinstance(target, int):
-            target = str(target)
-    if call.name == "python" and isinstance(target, str):
-        target = _gist(target)
-    if call.name == "todo":
-        return title, _todo_gist(call)
-    if call.name == "ask":
-        return title, _first_question(call)
-    # Shown as written if it is not what it should be.
-    return title, target if isinstance(target, str) else call.arguments
-
-
-def _first_question(call: Call) -> str:
-    try:
-        asked = questions.Ask.model_validate_json(call.arguments).questions
-    except ValidationError:
-        return ""
-    more = f" and {len(asked) - 1} more" if len(asked) > 1 else ""
-    return " ".join(asked[0].question.split()) + more
-
-
-NEW_LIST = "new list"
-
-
-def _todo_gist(call: Call) -> str:
-    try:
-        change = todo.Change.model_validate_json(call.arguments)
-    except ValidationError:
-        return ""
-    names = [change.task] if isinstance(change.task, str) else change.task or change.items or []
-    if change.op == "init":
-        return NEW_LIST
-    verb = {"append": "added", "start": "started", "done": "done", "drop": "dropped"}
-    if change.op not in verb:
-        return ""
-    what = names[0] if len(names) == 1 else f"{len(names)} tasks" if names else change.phase or ""
-    return f"{verb[change.op]} · {what}"
-
-
-def _gist(code: str) -> str:
-    """The first line that says something, which may be a comment."""
-    lines = [line.strip() for line in code.splitlines() if line.strip()] or [""]
-    telling = (line for line in lines if not line.startswith(("import ", "from ")))
-    return next(telling, lines[0]).removeprefix("# ") + (" …" if len(lines) > 1 else "")
+        # As written if it is not what it should be.
+        target = call.arguments if action.subject else ""
+    return "Jobs" if action is Look and not target else action.title, target
 
 
 def code(call: Call) -> str:
@@ -671,8 +515,12 @@ def code(call: Call) -> str:
     return ""
 
 
-def _history(args: Read, room: int, turns: Sequence["Turn"], policy: Settings) -> Result:
+# Reading
+
+
+def _history(args: Read, work: Work) -> Output:
     """Read only recorded text from the compacted prefix. Never resolve a filesystem path."""
+    turns, room, settings = work.history, work.room, work.settings
 
     def entries() -> Iterable[tuple[str, str, Call]]:
         for i in range(len(turns), 0, -1):
@@ -680,14 +528,14 @@ def _history(args: Read, room: int, turns: Sequence["Turn"], policy: Settings) -
             if not turn.is_usable:
                 continue
             for j, call in enumerate(turn.calls, 1):
-                if not call.result or not policy.allows(call.name):
+                if not call.result or not allowed(settings, call.name):
                     continue
                 target = ""
                 if call.name in ("read", "bash", "search", "edit", "write"):
                     target = describe(call)[1]
                 if call.name == "read" and (
                     target.startswith("history://")
-                    or (not policy.web and target.startswith(("https://", "http://")))
+                    or (not settings.web and target.startswith(("https://", "http://")))
                 ):
                     continue
                 label = call.name
@@ -704,9 +552,9 @@ def _history(args: Read, room: int, turns: Sequence["Turn"], policy: Settings) -
             available = room - len(header.encode())
             data = call.result.encode()
             if args.offset is None and args.limit is None and len(data) <= available:
-                return Result(header + call.result, "saved output")
+                return Output(text=header + call.result, summary="saved output")
             part = _part(io.BytesIO(data), uri, args, available)
-            return Result(header + part.text, part.summary)
+            return Output(text=header + part.text, summary=part.summary)
     raise FerriteError("no such saved result; read history:// to list available results")
 
 
@@ -718,7 +566,7 @@ def _locate(name: str) -> Path:
     return path.expanduser() if path.parts[:1] == ("~",) else path
 
 
-def read(args: Read, room: int) -> Result:
+def read(args: Read, room: int) -> Output:
     path = _locate(args.path)
     if path.is_dir():
         return _list(path, room)
@@ -735,7 +583,7 @@ def read(args: Read, room: int) -> Result:
         return _part(file, path, args, room)
 
 
-def _part(content: Iterable[bytes], source: object, args: Read, room: int) -> Result:
+def _part(content: Iterable[bytes], source: object, args: Read, room: int) -> Output:
     """The lines asked for, as far as there is room."""
     first = max(args.offset or 1, 1)
     end = first + args.limit if args.limit is not None else None
@@ -759,7 +607,7 @@ def _part(content: Iterable[bytes], source: object, args: Read, room: int) -> Re
         else:
             cut = number
     if not number:
-        return Result("[the file is empty]", "empty")
+        return Output(text="[the file is empty]", summary="empty")
     if first > number:
         raise FerriteError(f"{source} has only {number} lines")
     last = first + len(lines) - 1
@@ -771,19 +619,19 @@ def _part(content: Iterable[bytes], source: object, args: Read, room: int) -> Re
     unrestricted = args.offset is None and args.limit is None
     complete = whole and cut is None and isinstance(source, Path) and unrestricted
     full_read = args.path if complete else None
-    return Result("".join(lines), summary, full_read=full_read)
+    return Output(text="".join(lines), summary=summary, full_read=full_read)
 
 
-def _look(path: Path, room: int) -> Result:
+def _look(path: Path, room: int) -> Output:
     [file] = attachments.prepare([str(path)])
     if not file.encoded:
         raise FerriteError(f"{path} is not text, nor a picture or document that can be shown")
     file = file.model_copy(update={"text": file.text.encode()[:room].decode(errors="ignore")})
     _, text = next(file.parts(documents=False))
-    return Result(text, file.detail, files=(file,))
+    return Output(text=text, summary=file.detail, files=(file,))
 
 
-def _list(path: Path, room: int) -> Result:
+def _list(path: Path, room: int) -> Output:
     entries: list[str] = []
     for entry in path.iterdir():
         # Follows links; broken ones have no size.
@@ -794,7 +642,7 @@ def _list(path: Path, room: int) -> Result:
         else:
             entries.append(f"{entry.name}/" if entry.is_dir() else f"{entry.name}  {size} bytes")
     if not entries:
-        return Result("[the folder is empty]", "empty")
+        return Output(text="[the folder is empty]", summary="empty")
     entries.sort()
     shown: list[str] = []
     used = 0
@@ -806,4 +654,4 @@ def _list(path: Path, room: int) -> Result:
     summary = "1 entry" if len(entries) == 1 else f"{len(entries)} entries"
     if len(shown) < len(entries):
         shown.append(f"[{len(entries) - len(shown)} more entries]")
-    return Result("".join(shown), summary)
+    return Output(text="".join(shown), summary=summary)

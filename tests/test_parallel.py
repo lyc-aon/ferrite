@@ -23,7 +23,7 @@ def tool(name: str, **args: str | int) -> Call:
 
 
 async def collect(calls: list[Call]) -> dict[int, Output]:
-    running = tools.run(calls, make_model(), Jobs(), Python(), lambda index, text: None)
+    running = tools.run(calls, tools.Work(jobs=Jobs(), python=Python()), lambda index, text: None)
     return {index: output async for index, output in running}
 
 
@@ -36,7 +36,7 @@ async def test_local_reads_overlap_but_never_cross_a_write(
     barrier = threading.Barrier(2, timeout=5)
     original = tools.read
 
-    def read(args: tools.Read, room: int) -> tools.Result:
+    def read(args: tools.Read, room: int) -> Output:
         barrier.wait()  # Each pair of reads must run at the same time.
         return original(args, room)
 

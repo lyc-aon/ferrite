@@ -251,18 +251,7 @@ def _call(
 ) -> Node:
     """A tool call, unfolding to its output."""
     title, target = tools.describe(call)
-    kinds: dict[str, tuple[ui.TargetKind, str]] = {
-        "read": ("path", "read"),
-        "search": ("query", "read"),
-        "edit": ("path", "write"),
-        "write": ("path", "write"),
-        "bash": ("command", "execute"),
-        "python": ("text", "execute"),
-        "job": ("text", "execute"),
-        "todo": ("text", "read"),
-        "ask": ("text", "read"),
-    }
-    kind, access = kinds.get(call.name, ("text", "execute"))
+    action = tools.ACTIONS.get(call.name)
     done = call.output
     status: Literal["running", "cancelled", "error", "done"]
     if done is None:
@@ -303,7 +292,7 @@ def _call(
         name=call.name,
         title=title,
         target=target,
-        target_kind=kind,
+        target_kind=action.kind if action else "text",
         status=status,
         age=None if done else 0,
         meta=[done.summary] if done else None,
@@ -311,7 +300,7 @@ def _call(
         collapsible=True,
         collapsed=not expand,
         preview=preview,
-        props={"access": access},
+        props={"access": action.access if action else "execute"},
     )
 
 

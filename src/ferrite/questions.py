@@ -15,14 +15,20 @@ UNANSWERED = "(no answer)"
 class Option(BaseModel):
     label: str
     description: str = ""
-    preview: str = ""
-    recommended: bool = False
+    preview: str = Field(
+        default="", description="Markdown to show with it, such as some code; rarely needed"
+    )
+    recommended: bool = Field(default=False, description="The one you would take, if any")
 
 
 class Question(BaseModel):
     question: str = Field(min_length=1)
-    options: list[Option] = []
-    multi: bool = False
+    options: list[Option] = Field(
+        default=[], description="2 to 5 full answers; left out, the user types one"
+    )
+    multi: bool = Field(
+        default=False, description="Several options can be taken; false if left out"
+    )
 
 
 class Ask(BaseModel, defer_build=True):

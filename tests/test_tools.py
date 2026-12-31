@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import make_model
 
 from ferrite import tools
 from ferrite.errors import FerriteError
@@ -70,7 +69,7 @@ async def test_what_goes_wrong_is_told_to_the_model():
     def ignore(index: int, text: str) -> None:
         pass
 
-    running = tools.run(calls, make_model(), Jobs(), Python(), ignore)
+    running = tools.run(calls, tools.Work(jobs=Jobs(), python=Python()), ignore)
     outputs = {index: output async for index, output in running}
     assert all(output.failed for output in outputs.values())
     assert "/no/such: No such file" in outputs[0].text

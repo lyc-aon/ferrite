@@ -24,12 +24,6 @@ class Settings(BaseModel):
     def suggests(self) -> bool:
         return self.suggest is not False
 
-    def allows(self, name: str) -> bool:
-        if name == "search" and not self.web:
-            return False
-        harmless = ("read", "search", "todo", "ask")
-        return self.access == "Full" or (self.access == "Read only" and name in harmless)
-
 
 @dataclass(frozen=True)
 class Row:

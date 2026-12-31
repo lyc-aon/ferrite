@@ -169,7 +169,8 @@ def test_a_note_carries_the_list():
 
 
 def test_read_only_access_leaves_it_on():
-    assert Settings(access="Read only").allows("todo") and not Settings(access="Off").allows("todo")
+    assert tools.allowed(Settings(access="Read only"), "todo")
+    assert not tools.allowed(Settings(access="Off"), "todo")
     assert tools.describe(Call(id="1", name="todo", arguments='{"op":"done","task":"x"}')) == (
         "To-do",
         "done · x",

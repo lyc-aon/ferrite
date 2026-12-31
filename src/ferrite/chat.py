@@ -507,7 +507,11 @@ class Chat:
             system=system,
             items=items,
             tools=self.settings.access != "Off",
-            definitions=tuple(t for t in (*tools.ALL, *extra) if self.settings.allows(t.name)),
+            definitions=tuple(
+                tool
+                for tool in (*tools.definitions(), *extra)
+                if tools.allowed(self.settings, tool.name)
+            ),
             effort=first or effort,
             max_tokens=max_tokens,
             cache=self._cache_key,
@@ -667,7 +671,7 @@ class Chat:
             last = self.compactions[-1]
             first = last.until
             message = last.message
-            if self.settings.allows("read"):
+            if tools.allowed(self.settings, "read"):
                 message = (
                     "For missing evidence from this chat, use read on history:// to list saved "
                     "tool results, then read a listed history://turn/call for its original text. "

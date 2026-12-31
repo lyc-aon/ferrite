@@ -151,7 +151,7 @@ def body(request: Request, *, reasoning: str | None = "reasoning_content") -> Js
         "stream_options": {"include_usage": True},
         _SESSION: request.cache,
     }
-    definitions = tools.ALL if request.definitions is None else request.definitions
+    definitions = tools.offered(request)
     if request.tools and definitions:
         # Many models only know the default `tool_choice`, so there is never another.
         body["tools"] = [

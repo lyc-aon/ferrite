@@ -19,15 +19,9 @@ from ferrite.python import Python
 async def lookup(chat: Chat, path: str, **kwargs: int) -> Output:
     args = json.dumps({"path": path, **kwargs})
     calls = [Call(id="lookup", name="read", arguments=args)]
-    batch = tools.run(
-        calls,
-        make_model(),
-        Jobs(),
-        Python(),
-        lambda i, s: None,
-        settings=chat.settings,
-        history=chat.turns[: chat.compactions[-1].until],
-    )
+    history = chat.turns[: chat.compactions[-1].until]
+    work = tools.Work(jobs=Jobs(), python=Python(), settings=chat.settings, history=history)
+    batch = tools.run(calls, work, lambda i, s: None)
     [output] = [out async for _, out in batch]
     return output
 
