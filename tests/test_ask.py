@@ -184,7 +184,7 @@ async def test_nobody_to_ask(serve: Serve):
     assert Settings(access="Read only").allows("ask")
 
 
-@pytest.mark.parametrize("lines", [80, 24])
+@pytest.mark.parametrize("lines", [80, 36, 24])
 async def test_the_card_in_tern(lines: int, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LINES", str(lines))
     monkeypatch.setenv("COLUMNS", "80")
@@ -192,7 +192,7 @@ async def test_the_card_in_tern(lines: int, monkeypatch: pytest.MonkeyPatch):
     form.enter()
     body = card(form, "dock.stack", lambda: None).children[0]
     # Only what does not fit scrolls.
-    assert (body.kind == "scroll") == (lines == 24)
+    assert (body.kind == "scroll") == (lines < 80)
     assert len(replies((Answer(question="A?", chosen=("x",)),), "answers").children) == 1
 
 

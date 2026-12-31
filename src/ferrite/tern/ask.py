@@ -10,6 +10,8 @@ from ferrite.questions import UNANSWERED, Answer, Form
 
 _AROUND = 16
 """Lines that the message field, the buttons and a bit of the chat take."""
+_WIDTH = 90
+"""About how many characters fit into one."""
 _PILLS = 4
 """How many options of a folded question show."""
 _PILL = 24
@@ -55,12 +57,19 @@ def card(form: Form, path: str, stop: Callable[[], object]) -> Node:
     )
 
 
-def _height(form: Form) -> int:
-    """About how many lines the questions take."""
-    options = form.current.question.options
-    previews = [4 + option.preview.count("\n") for option in options if option.preview]
-    rows = sum(3 if option.description else 2 for option in options)
-    return 5 + rows + max(previews, default=0) + 3 * (len(form.entries) - 1)
+def _height(form: Form) -> float:
+    """About how many lines the questions take, as Tern draws them."""
+    question = form.current.question
+    # The question itself and the last row, for an answer in the user's own words.
+    lines = 7.4 + len(question.question) // _WIDTH
+    for option in question.options:
+        lines += 2.2 + (1.2 + len(option.description) // _WIDTH if option.description else 0)
+    lines += max(
+        (6 + option.preview.count("\n") for option in question.options if option.preview),
+        default=0,
+    )
+    folded = (entry for entry in form.entries if entry is not form.current)
+    return lines + sum(4.6 if entry.question.options else 2.6 for entry in folded)
 
 
 def _button(label: str, key: str, title: str, act: Callable[[], object]) -> Node:
