@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
 from getpass import getpass
 
-from ferrite import attachments, guidance, naming, sessions, store
+from ferrite import __version__, attachments, guidance, naming, sessions, store
 from ferrite.agent import Agent
 from ferrite.app import SETTINGS, App, Start, open_browser
 from ferrite.auth import ANTHROPIC, CHATGPT, Auth
@@ -101,6 +101,7 @@ def _parser() -> argparse.ArgumentParser:
         "the model has them",
     )
     add("--tui", action="store_true", help="draw the chat as text, even in Tern")
+    add("--version", action="version", version=f"ferrite {__version__}")
     return parser
 
 

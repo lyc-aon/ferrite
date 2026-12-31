@@ -1,0 +1,18 @@
+# What is new
+
+`uv tool upgrade ferrite` gets you the latest version, `ferrite --version` says which one you have.
+
+## Unreleased
+
+- **Versions.** The install command now gets the last release instead of whatever was pushed last. If you installed ferrite before this, run the command in the [README](README.md#install) once more to switch.
+- **Fixed: ferrite did not start on Python 3.12 and 3.13** if you installed or upgraded it on December 30.
+- **Providers:** DeepSeek and OpenCode Go with an API key. Adding another one now takes [one short file](CONTRIBUTING.md#add-a-provider).
+- **Questions.** The model can ask you things in a form, and goes on with your answers.
+- **To-do list.** For longer work, the model keeps one that you can follow.
+- **Steer at any time.** Commands and messages work while tools run. A shell command goes on in the background if your message cannot wait.
+- **Rewind.** Press Esc twice to edit an earlier message in a new chat.
+- **From the shell:** pipe text into a question, and use `ferrite -c "…"` to go on with the last chat.
+- **`/usage`** shows what is left of your plans, and `/compact …` takes a wish for what to keep.
+- **Cheaper long chats.** Claude and ChatGPT plans reuse what they have already read, also for compaction.
+- **A browser for the model**, from its Python session.
+- The list of chats opens three times faster, and long chats take less memory.

@@ -63,8 +63,10 @@ The to-do list and the question form follow [Oh My Pi](https://github.com/can135
 You need [uv](https://docs.astral.sh/uv/). It gets Python 3.12 or newer if you do not have it.
 
 ```sh
-uv tool install git+https://github.com/lyc-aon/ferrite
+uv tool install git+https://github.com/lyc-aon/ferrite@stable
 ```
+
+`uv tool upgrade ferrite` gets you the next release, and [CHANGELOG.md](CHANGELOG.md) says what is new in it. Leave out `@stable` for the newest code, which may have rough edges.
 
 The chat looks best in Tern, but works in any modern terminal on macOS and Linux.
 

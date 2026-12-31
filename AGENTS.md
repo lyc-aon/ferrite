@@ -33,7 +33,11 @@ uv run pytest -n0 tests/test_window.py -k settings  # some of the tests; -s show
 - **A tool** is a class in `tools.py`, listed in `ACTIONS`. Its docstring is what the model is told, its fields are the arguments.
 - **A command** is in `COMMANDS` in `completion.py`, and in `App.submit` in `app.py`.
 - **A setting** is a field of `Settings` in `preferences.py`, with a row in `App._preferences`.
-- If users will notice the change, update the README too.
+- If users will notice the change, update the README too, and add a line under "Unreleased" in `CHANGELOG.md`.
+
+## Release
+
+`main` is where work goes, `stable` is what users install. `uv run python scripts/release.py 0.4.0` checks everything, writes the version, tags it, moves `stable` and pushes. Only do that when the maintainer asks for a release. A fix is `0.3.1`, something new is `0.4.0`.
 
 ## Keep it small
 
