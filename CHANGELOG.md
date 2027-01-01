@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.4.1 · 2026-12-31
+
 - **Fixed: Claude chats got stuck on “400 Bad Request … `is_error` is true”** after a tool failed but had already made pictures. Stuck chats work again once you restart ferrite.
 
 ## 0.4.0 · 2026-12-31
