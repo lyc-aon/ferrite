@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Fixed: Claude chats got stuck on “400 Bad Request … `is_error` is true”** after a tool failed but had already made pictures. Stuck chats work again once you restart ferrite.
+
 ## 0.4.0 · 2026-12-31
 
 - **Fixed: "Cut off at the length limit".** Replies may now be as long as the model allows, 128,000 tokens with current Claude models instead of 16,384. If one still gets too long, ferrite goes on by itself in smaller steps.

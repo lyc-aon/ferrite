@@ -1,9 +1,11 @@
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
 import pytest
 from conftest import STOP, TOO_LONG, Serve, call, events, make_model, text
 
+from ferrite.attachments import Attachment
 from ferrite.backends import Backends, anthropic, request_body, responses, sse, with_effort
 from ferrite.errors import FerriteError, TooLongError
 from ferrite.models import (
@@ -81,6 +83,24 @@ async def test_tool_use_goes_both_ways(serve: Serve):
     # Whatever the model wrote, only an object will do.
     odd = Call(id="c", name="read", arguments='["a"]')
     assert anthropic.messages([ToolUse(odd)])[0]["content"][0]["input"] == {}
+
+
+def test_a_failed_call_keeps_its_pictures():
+    """The service refuses pictures in a result marked as an error, and with
+    that every later request of the chat."""
+    picture = Attachment(
+        path=Path("1.png"), size=1, modified=0, mime="image/png", detail="1×1", images=("eA==",)
+    )
+    output = Output(text="RuntimeError", summary="", failed=True, took=0, files=(picture,))
+    made = Call(id="c1", name="python", arguments="{}", output=output)
+    shown, dropped = (
+        anthropic.messages([ToolResult(made, files)])[0]["content"][0] for files in ((picture,), ())
+    )
+    assert [block["type"] for block in shown["content"]] == ["text", "image"]
+    assert shown["content"][0]["text"] == made.result
+    assert not shown["is_error"]
+    assert isinstance(dropped["content"], str)
+    assert dropped["is_error"]
 
 
 async def test_failures_are_reported(serve: Serve):

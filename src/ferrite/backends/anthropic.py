@@ -430,7 +430,8 @@ def messages(
                     "type": "tool_result",
                     "tool_use_id": call.id,
                     "content": _blocks(item.parts(documents=subscription)) if files else item.text,
-                    "is_error": call.output is not None and call.output.failed,
+                    # An error may only have text. With pictures, the text has to say it.
+                    "is_error": call.output is not None and call.output.failed and not files,
                 }
         if messages and messages[-1]["role"] == role:
             messages[-1]["content"].append(block)
